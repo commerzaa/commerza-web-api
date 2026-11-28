@@ -232,12 +232,12 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   let memberusername = UserName;
   const memberofparent = '';
 
-  {
-    const mem = await queryOne('affiliate', 'select * from member_master where regno = @regno limit 1', { regno: Plid });
-    let memberofparentt = mem.rootid; // null mem => TypeError (NullReferenceException)
-    const memm = await queryOne('affiliate', 'select * from member_master where loginid = @l limit 1', { l: memberofparentt });
-    memberofparentt = memm.username;
-  }
+  // PORT-NOTE: legacy looked up the buyer's placement parent here (memberofparentt) and never used it; it threw for any
+  // member without a parent (ROOTID null), so the lookup is dropped.
+  // The buyer pays: Plid is pinned to the signed-in member (0-member-scope.js). Legacy later reassigned Plid to the member
+  // being bought for and passed that as @FROMREGNO, so a purchase for another member debited THEIR wallet after the balance
+  // check had been made against the buyer's. The payer is kept separately.
+  const PayerRegNo = Plid;
 
   {
     if (PaymentMode === '14') {
@@ -388,7 +388,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
         processingfee: '0.00',
         noofatccoin: TotalPayableAmount,
         investmentinr: InvestMentInINR,
-        fromregno: toInt32(Plid),
+        fromregno: toInt32(PayerRegNo),
         incometype: 0,
         memberofdirectincome,
         sides: side,
@@ -402,7 +402,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
       const Orderid = out1.tranids == null ? '' : String(out1.tranids);
       if (Orderid !== '' && UserName !== '') {
         const pf = await proc('affiliate', 'USP_MANAGEPAYITFORWARD', {
-          fromregno: toInt32(Plid),
+          fromregno: toInt32(PayerRegNo),
           toregno: RegNo,
           transaction_id: Orderid,
         });
