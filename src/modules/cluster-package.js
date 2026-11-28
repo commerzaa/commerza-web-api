@@ -10,6 +10,7 @@ const UtilityClass = require('../lib/UtilityClass');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
 const BlockChainAPI = require('../lib/BlockChainAPI');
 const Security_Key = require('../lib/Security_Key');
+const { checkTransactionPassword } = require('../lib/member/transactionPassword');
 
 const router = express.Router();
 
@@ -238,6 +239,13 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   // being bought for and passed that as @FROMREGNO, so a purchase for another member debited THEIR wallet after the balance
   // check had been made against the buyer's. The payer is kept separately.
   const PayerRegNo = Plid;
+
+  // Transaction password of the payer (legacy collected it on the Buy page but never checked it). Checked for member
+  // tokens, before any balance lookup or write; answers in the legacy "Error^message" form.
+  if (req.user && req.user.userType === 'member') {
+    const tp = await checkTransactionPassword(PayerRegNo, TransactionPassword);
+    if (!tp.ok) return res.json('Error^' + tp.message);
+  }
 
   {
     if (PaymentMode === '14') {
