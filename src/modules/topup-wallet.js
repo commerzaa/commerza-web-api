@@ -16,6 +16,7 @@ const DataUtility = require('../lib/DataUtility');
 const ATCAPI = require('../lib/ATCAPI');
 const Security_Key = require('../lib/Security_Key');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
+const { checkTransactionPassword } = require('../lib/member/transactionPassword');
 
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage() });
@@ -336,6 +337,11 @@ router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
   // Password, OTPCODE, hfauthenticated are accepted but unused (security check call is commented out in legacy)
   const PaymentMode = 14;
   const responseData = [];
+  // Transaction password of the sender (not checked by legacy), for member tokens, before anything is read or written.
+  if (req.user && req.user.userType === 'member') {
+    const tp = await checkTransactionPassword(Plid, req.p.TransactionPassword);
+    if (!tp.ok) return res.json([{ status: 'true', data: 'Error^' + tp.message }]);
+  }
   const IsSecuritySuccess = 'success';
   if (IsSecuritySuccess !== 'success') {
     return res.json(IsSecuritySuccess);
