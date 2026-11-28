@@ -10,6 +10,7 @@ const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const UtilityClass = require('../lib/UtilityClass');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
+const { findShoppingCustomer } = require('../lib/member/shoppingAccount');
 
 const router = express.Router();
 
@@ -165,11 +166,11 @@ router.post('/api/OrderList', auth, asyncHandler(async (req, res) => {
   const page = toInt32Nullable(p.page);
   // PORT-NOTE (security): the order list is filtered by the shopping LOGINID, which legacy took from the request (loginID),
   // so any caller could read another customer's orders. For a member token it is now the shopping account of the signed-in
-  // member (TBL_CUSTOMERLOGIN with the member's user name); the client value is ignored.
+  // member (lib/member/shoppingAccount.js); the client value is ignored.
   let loginID = p.loginID;
   if (req.user && req.user.userType === 'member') {
-    const username = await db.scalar('affiliate', 'select username from member_master where regno = @plid limit 1', { plid: Number(req.user.plid) });
-    loginID = username ? ((await db.scalar('shopping', 'select loginid from dbo.tbl_customerlogin where username = @u limit 1', { u: username })) || '') : '';
+    const customer = await findShoppingCustomer(req.user.plid);
+    loginID = customer ? customer.loginid : '';
   }
   const list = await orderListCore(p.Plid, p.SearchField, loginID, p.SearchValue, page, p.fromDate, p.toDate, p.Orderid);
   res.json([{ status: 'true', message: 'success', data: groupOrders(list) }]);

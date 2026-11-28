@@ -10,6 +10,7 @@ const config = require('../../config');
 const { auth } = require('../../middleware/auth');
 const asyncHandler = require('../../middleware/asyncHandler');
 const UtilityClass = require('../../lib/member/UtilityClass');
+const { findShoppingCustomer } = require('../../lib/member/shoppingAccount');
 
 const router = express.Router();
 const DB = 'affiliate';
@@ -22,11 +23,10 @@ const isEmpty = (v) => v === undefined || v === null || v === '';
 
 // PORT-NOTE: AFFILIATE_SHARE_REPORT and USP_GET_AFFILIATE_PRODUCTS (Db_Affiliate) read only DB_SHOPPING tables through
 // cross-database names, which PostgreSQL cannot do. Both are plain queries against the shopping database here; the member is
-// matched to their shopping customer (TBL_CUSTOMERLOGIN) by user name, as in T-SQL.
+// matched to their shopping customer by lib/member/shoppingAccount.js (user name, then mobile, then e-mail; T-SQL: user name).
 async function shoppingCustomerId(plid) {
-  const username = await scalar('affiliate', 'select username from member_master where regno = @plid limit 1', { plid });
-  if (!username) return 0;
-  return (await scalar('shopping', 'select clid from dbo.tbl_customerlogin where username = @u limit 1', { u: username })) || 0;
+  const customer = await findShoppingCustomer(plid);
+  return customer ? customer.clid : 0;
 }
 
 /** AFFILIATE_SHARE_REPORT: links this member shared and what each earned. status '' = all, otherwise COMPLETE_FLAG. */
