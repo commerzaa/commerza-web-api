@@ -4,7 +4,7 @@
  * Prefix: /member   DB: affiliate (DataBaseContext => Db_Affiliate)
  */
 const express = require('express');
-const { proc } = require('../../db');
+const { query, scalar } = require('../../db');
 const { mapRows } = require('../../utils/shape');
 const config = require('../../config');
 const { auth } = require('../../middleware/auth');
@@ -20,6 +20,61 @@ const PRODUCT_PROPS = ['PRODUCT_TITLE', 'SPRID', 'SellMRP', 'PRODUCTCODE', 'MPRI
 const toInt = (v, d) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n; };
 const isEmpty = (v) => v === undefined || v === null || v === '';
 
+// PORT-NOTE: AFFILIATE_SHARE_REPORT and USP_GET_AFFILIATE_PRODUCTS (Db_Affiliate) read only DB_SHOPPING tables through
+// cross-database names, which PostgreSQL cannot do. Both are plain queries against the shopping database here; the member is
+// matched to their shopping customer (TBL_CUSTOMERLOGIN) by user name, as in T-SQL.
+async function shoppingCustomerId(plid) {
+  const username = await scalar('affiliate', 'select username from member_master where regno = @plid limit 1', { plid });
+  if (!username) return 0;
+  return (await scalar('shopping', 'select clid from dbo.tbl_customerlogin where username = @u limit 1', { u: username })) || 0;
+}
+
+/** AFFILIATE_SHARE_REPORT: links this member shared and what each earned. status '' = all, otherwise COMPLETE_FLAG. */
+async function affiliateShareReport({ page, maxrow, plid, searchtext, clickedDate, status }) {
+  const clid = await shoppingCustomerId(plid);
+  return query('shopping', `
+    select asl.share_by_id, asl.share_to_id, asl.share_to_name, coalesce(asl.bonus_value, 0) as bonus_value,
+           coalesce(asl.admin_receive_amt, 0) as admin_receive_amt, coalesce(asl.user_receive_amt, 0) as user_receive_amt, asl.sprid,
+           to_char(asl.created_on, 'DD-Mon-YY HH12:MI:SS AM') as created_on, to_char(asl.last_updated_on, 'DD-Mon-YY HH12:MI:SS AM') as last_updated_on,
+           asl.complete_flag, asl.remark, (case when coalesce(asl.redeem_flag, false) then 1 else 0 end) as redeem_flag, mp.producttitle,
+           cl.fname, '' as link, to_char(asl.ready_for_redeem_on, 'DD-Mon-YY HH12:MI:SS AM') as ready_for_redeem_on
+    from dbo.affiliate_share_link_info asl
+    join dbo.ims_subproduct sp on sp.sprid = asl.sprid
+    join dbo.ims_masterproduct mp on mp.mprid = sp.mprid
+    join dbo.tbl_customerlogin cl on cl.clid = asl.share_to_id
+    where asl.share_by_id = @clid::int
+      and (@searchtext::text = '' or asl.share_to_name ilike '%' || @searchtext || '%' or mp.producttitle ilike '%' || @searchtext || '%')
+      and (@clicked::text = '' or asl.created_on::date = nullif(@clicked::text, '')::date)
+      and (@status::text = '' or asl.complete_flag::text = @status::text)
+    order by asl.last_updated_on desc nulls last
+    offset @skip::int limit @take::int`,
+  { clid, searchtext, clicked: /^\d{4}-\d{2}-\d{2}$/.test(clickedDate) ? clickedDate : '', status: /^\d+$/.test(status) ? status : '',
+    skip: (page - 1) * maxrow, take: maxrow });
+}
+
+/** USP_GET_AFFILIATE_PRODUCTS: active products with an affiliate bonus. searchBy 1 = price up to ProductPrice, 2 = at least. */
+async function affiliateProducts({ page, maxrow, productprice, productname, searchby }) {
+  const adminPer = Number(await scalar('shopping', "select config_value from dbo.configuration_master where config_name = 'ADMIN_AFFILIATE_CHARGE' limit 1")) || 0;
+  return query('shopping', `
+    with rows as (
+      select mp.producttitle, mp.productcode, mp.mprid, sp.sellmrp, sp.sprid, abp.bonus_type, abp.redeem_after_days, abp.bonus_value
+      from dbo.affiliate_bonus_on_product abp
+      join dbo.ims_subproduct sp on sp.sprid = abp.sprid
+      join dbo.ims_masterproduct mp on mp.mprid = sp.mprid
+      where abp.status = 'A' and abp.is_active is true
+        and (@name::text = '' or mp.producttitle ilike '%' || @name || '%')
+        and (@price::numeric <= 0 or (@searchby::int = 2 and sp.sellmrp >= @price::numeric) or (@searchby::int <> 2 and sp.sellmrp <= @price::numeric))
+    )
+    select regexp_replace(replace(replace(replace(r.producttitle, ' ', '_'), '/', '_'), '|', '_'), '[:.%]', '', 'g') as product_title,
+           r.sellmrp, r.sprid, r.productcode, r.mprid, r.bonus_type, r.redeem_after_days as redeem_days,
+           round(case when r.bonus_type = 'F' then r.bonus_value - (r.bonus_value * @adminper::numeric / 100) else r.bonus_value end, 2) as user_bonus,
+           r.bonus_value, count(*) over () as totalrecord
+    from rows r
+    order by r.sprid desc
+    offset @skip::int limit @take::int`,
+  { name: productname, price: productprice, searchby, adminper: adminPer, skip: (page - 1) * maxrow, take: maxrow });
+}
+
 // ---- ShareReport ---------------------------------------------------------------------------------------
 // auth
 router.all('/member/AffiliateShare/ShareReport{/:id}', auth, asyncHandler(async (req, res) => {
@@ -29,9 +84,9 @@ router.all('/member/AffiliateShare/ShareReport{/:id}', auth, asyncHandler(async 
   let MaxRows = ddlcustpage === null ? 0 : ddlcustpage; // Convert.ToInt32(int?) => 0 when null
   if (page === null) page = 1;
   if (MaxRows === 0) MaxRows = 50;
-  const rows = await proc(DB, 'affiliate_share_report', {
+  const rows = await affiliateShareReport({
     page, maxrow: MaxRows, plid: Number(req.user.plid), searchtext: SearchText === undefined || SearchText === null ? '' : String(SearchText).trim(),
-    clicked_date: ClickDate === undefined || ClickDate === null ? '' : String(ClickDate).trim(), status: SearchBy === undefined || SearchBy === null ? '' : String(SearchBy),
+    clickedDate: ClickDate === undefined || ClickDate === null ? '' : String(ClickDate).trim(), status: SearchBy === undefined || SearchBy === null ? '' : String(SearchBy),
   });
   const AllFreeEpinList = mapRows(rows, SHARE_PROPS);
   const TotalRecord = 0;
@@ -63,8 +118,8 @@ router.all('/member/AffiliateShare/Products{/:id}', auth, asyncHandler(async (re
     searchBy = parseInt(SearchBy, 10);
     if (Number.isNaN(searchBy)) throw new Error('Input string was not in a correct format.');
   }
-  const rows = await proc(DB, 'usp_get_affiliate_products', {
-    page, maxrow: MaxRows, plid: Plid, productprice: price, productname: isEmpty(ProductName) ? '' : String(ProductName).trim(), searchby: searchBy,
+  const rows = await affiliateProducts({
+    page, maxrow: MaxRows, productprice: price, productname: isEmpty(ProductName) ? '' : String(ProductName).trim(), searchby: searchBy,
   });
   let AllFreeEpinList = mapRows(rows, PRODUCT_PROPS);
   const baseUrl = String(config.app.ShoppingSite || '');
