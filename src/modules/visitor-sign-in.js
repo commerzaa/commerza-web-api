@@ -245,7 +245,7 @@ router.post('/api/BINDSTATEONCID', asyncHandler(async (req, res) => {
 router.post('/api/BindCITy', asyncHandler(async (req, res) => {
   const SID = toInt(req.p.SID);
   const rows = await query('affiliate',
-    'select ctid, cid, sid, cityname, active from city where sid = @SID and active = true order by cityname', { SID });
+    'select ctid_col as ctid, cid, sid, cityname, active from city where sid = @SID and active = true order by cityname', { SID });
   return res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'CITYNAME', 'ACTIVE']));
 }));
 

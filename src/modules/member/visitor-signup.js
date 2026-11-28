@@ -364,7 +364,7 @@ router.all(`${BASE}/BINDSTATEONCID{/:id}`, asyncHandler(async (req, res) => {
 // BindCITy(int SID)
 // public
 router.all(`${BASE}/BindCITy{/:id}`, asyncHandler(async (req, res) => {
-  const rows = await query(DB, 'select ctid, cid, sid, cityname, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
+  const rows = await query(DB, 'select ctid_col as ctid, cid, sid, cityname, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
   res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'CITYNAME', 'ACTIVE']));
 }));
 

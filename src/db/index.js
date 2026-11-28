@@ -109,15 +109,68 @@ async function scalar(db, sql, params) {
  * Output parameters (@x OUT) should be columns of the function's result row.
  * >>> If your migrated functions use another naming/positional convention change ONLY this function. <<<
  */
-function procSql(name, params = {}) {
+const procName = (name) => name.replace(/^\[?dbo\]?\.\[?|\]$/gi, '').replace(/[\[\]]/g, '').toLowerCase();
+
+function procSql(name, params = {}, sig = null) {
   const keys = Object.keys(params);
+  const names = keys.map((k) => mapArgName(k.replace(/^@/, '').toLowerCase(), sig));
+  const values = keys.map((k) => normalise(params[k]));
+  // INOUT parameters the caller did not pass (T-SQL OUTPUT params) but that have no default: pass NULL
+  if (sig) {
+    for (const a of sig.required) if (a.mode === 'b' && !names.includes(a.name)) { names.push(a.name); values.push(null); }
+  }
   // Parameter names are double-quoted so reserved words (e.g. "check") work in named notation
-  const args = keys.map((k, i) => `"${k.replace(/^@/, '').toLowerCase()}" => $${i + 1}`).join(', ');
-  return { text: `select * from ${name.replace(/^\[?dbo\]?\.\[?|\]$/gi, '').replace(/[\[\]]/g, '').toLowerCase()}(${args})`, values: keys.map((k) => normalise(params[k])) };
+  const args = names.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
+  return { text: `select * from ${procName(name)}(${args})`, values };
 }
+
+/**
+ * Signature lookup for named-notation calls. Hand-ported functions use the legacy parameter names (mode, regno, ...);
+ * the bulk-converted db_shopping functions (dbshopping_procedures_postgresql.sql) prefix every parameter with "v_"
+ * (v_mode, v_regno, ...) and turn T-SQL OUTPUT parameters into INOUT v_xxx. The signature is read once per function and
+ * cached, so callers keep passing the legacy names. Functions that do not exist yet are not cached (they may be created later).
+ */
+const sigCache = new Map();
+async function procSignature(db, name) {
+  const key = `${db}:${name}`;
+  if (sigCache.has(key)) return sigCache.get(key);
+  const { rows } = await getPool(db).query(
+    `select p.proargnames as names, p.proargmodes::text[] as modes, p.pronargs as nargs, p.pronargdefaults as ndefaults
+       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+      where p.proname = $1 and n.nspname in ('dbo', 'public')
+      order by (n.nspname = 'dbo') desc`, [name]);
+  if (!rows.length) return null;
+  // Several overloads are rare here; the first (dbo first, as in search_path) is used.
+  const r = rows[0];
+  const all = (r.names || []).map((n, i) => ({ name: n, mode: r.modes ? r.modes[i] : 'i' }));
+  const inputs = all.filter((a) => a.mode === 'i' || a.mode === 'b' || a.mode === 'v');
+  const sig = {
+    inputNames: new Set(inputs.map((a) => a.name)),
+    required: inputs.slice(0, r.nargs - r.ndefaults),
+    outNames: all.filter((a) => a.mode === 'b' || a.mode === 'o' || a.mode === 't').map((a) => a.name),
+  };
+  sigCache.set(key, sig);
+  return sig;
+}
+function mapArgName(n, sig) {
+  if (!sig || sig.inputNames.has(n)) return n;
+  for (const p of ['v_', 'p_']) if (sig.inputNames.has(p + n)) return p + n;
+  return n;
+}
+/** OUTPUT columns of v_-prefixed functions are also returned without the prefix (row.v_result -> row.result). */
+function unprefixRows(rows, sig) {
+  if (!sig || !rows.length) return rows;
+  const pairs = sig.outNames.filter((n) => n.startsWith('v_')).map((n) => [n, n.slice(2)]);
+  if (!pairs.length) return rows;
+  for (const row of rows) for (const [from, to] of pairs) if (from in row && !(to in row)) row[to] = row[from];
+  return rows;
+}
+
 async function proc(db, name, params = {}, client) {
-  const { text, values } = procSql(name, params);
-  try { return (await (client || getPool(db)).query(text, values)).rows; }
+  let sig = null;
+  try { sig = await procSignature(db, procName(name)); } catch (_) { /* catalog lookup is best-effort */ }
+  const { text, values } = procSql(name, params, sig);
+  try { return unprefixRows((await (client || getPool(db)).query(text, values)).rows, sig); }
   catch (e) { e.sql = text; throw e; }
 }
 const procOne = async (db, name, params, client) => (await proc(db, name, params, client))[0] || null;

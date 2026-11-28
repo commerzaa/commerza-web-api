@@ -27,6 +27,83 @@ const PackagePurchaseProps = ['SNO', 'TotalPayableAmount', 'AllPackageName', 'Pu
 
 const mainMemberDate = ['DOB', 'REGDATE', 'DOC', 'NOMDOB'];
 
+// ---- Plain-SQL replacements for the dashboard procedures (see PORT-NOTE in the route) -----------------------------------
+
+/** USP_GET_PACKAGEPURCHASE */
+const dashboardPackages = (regno) => query('affiliate', `
+  select row_number() over (order by tasmid desc) as sno, totalpayableamount, allpackagename, puchasedate, isordercanceled, isactive
+  from tbl_allsubscriptionmaster where regno = @regno order by tasmid desc`, { regno: Math.trunc(regno) });
+
+/**
+ * USP_ALL_LIFE_TIMEREWARDACHIVERS (first 100 rows). Legacy built this from FUN_BINARYREWARDS, which recomputes every reward
+ * slab from monthly payout totals; here it lists the slabs the member has achieved (TBL_REWARDSACHIVERS) with their targets.
+ */
+const dashboardRewards = (regno) => query('affiliate', `
+  select row_number() over (order by r.ewrid) as rownumber, coalesce(w.rewardname, r.rewardname) as rewardname,
+         coalesce(w.frombusiness, 0) as achvedmatching, coalesce(r.clbv, 0) as leftbusiness, coalesce(r.crbv, 0) as rightbusiness,
+         coalesce(r.matchamount, 0) as matchvolumne, r.rewardname as achivereward,
+         greatest(coalesce(w.frombusiness, 0) - coalesce(r.matchamount, 0), 0) as remaining, r.achivedate, null::varchar as rankname,
+         coalesce(r.clbv, 0) as clbv, coalesce(r.crbv, 0) as crbv, coalesce(r.matchamount, 0) as rewardmatchbv,
+         coalesce(r.claimed, 0) as claimed, r.raid, r.approveddate
+  from tbl_rewardsachivers r left join tbl_ewalletrewards w on w.ewrid = r.ewrid
+  where r.regno = @regno and coalesce(r.status::int, 0) = 1
+  order by r.ewrid limit 100`, { regno: Math.trunc(regno) });
+
+/** USP_SCALERDATANEW mode 6: KYC step statuses as words. */
+const kycWord = (col) => `case coalesce(k.${col}, 0) when 0 then 'PENDING' when 1 then 'INPROCESS' when 2 then 'APPROVED' when 3 then 'REJECTED' end as ${col}`;
+const dashboardKyc = (regno) => query('affiliate', `
+  select ${['photostatus', 'idfruntimgstatus', 'panstatus', 'bankstatus', 'allstatus', 'isprofilestatus'].map(kycWord).join(', ')}
+  from tbl_member_kyc_details k inner join member_master mm on mm.regno = k.regno
+  where k.regno = @regno`, { regno: Math.trunc(regno) });
+
+/**
+ * USP_DASHBOARD_MYCOMMUNITY_MEMBERDETAILS: business volumes plus left/right team counts.
+ * Left/right team = the member's left (right) child and everyone placed below it (legacy Fun_All_Downline_MemberList_Left_Side_COUNT /
+ * Fun_RIGHT_Side_COUNT); "paid" = active. Legacy joined every MEMBER_PAYOUT row; here the carry-forward comes from the latest payout.
+ */
+const dashboardCommunity = (regno) => query('affiliate', `
+  with recursive me as (
+    select mm.regno, mm.loginid, mm.leftid, mm.rightid from member_master mm where mm.regno = @regno
+  ),
+  team as (
+    select c.loginid, 1 as leg from member_master c, me where c.loginid = me.leftid
+    union
+    select c.loginid, 2 from member_master c, me where c.loginid = me.rightid
+    union
+    select e.loginid, t.leg from member_master e join team t on e.rootid = t.loginid where e.loginid <> e.rootid
+  ),
+  teamstat as (
+    select t.leg, count(*) as total, count(*) filter (where coalesce(m.active, false)) as active
+    from team t join member_master m on m.loginid = t.loginid group by t.leg
+  ),
+  directs as (
+    select d.side, count(*) as total, count(*) filter (where coalesce(d.active, false)) as active
+    from member_master d, me where d.sponserid = me.loginid group by d.side
+  ),
+  lastpay as (
+    select p.cflbv, p.cfrbv from member_payout p, me where p.regno = me.regno order by p.payid desc limit 1
+  )
+  select coalesce(mp.pbv, 0) as pbv, coalesce(mp.drbv, 0) as drbv, coalesce(mp.dlbv, 0) as dlbv,
+         coalesce(mp.tlbv, 0) as tlbv, coalesce(mp.trbv, 0) as trbv,
+         coalesce((select cflbv from lastpay), 0) as cflbv, coalesce((select cfrbv from lastpay), 0) as cfrbv,
+         coalesce(mp.paidbv, 0) as paidbv, coalesce(mp.tlbv, 0) as total_lbv, coalesce(mp.trbv, 0) as total_rbv,
+         coalesce(mp.flushincome, 0) as flushbv, coalesce(mp.clbv, 0) as current_lbv, coalesce(mp.crbv, 0) as current_rbv,
+         coalesce((select active from teamstat where leg = 1), 0)::int as totalleftpaid,
+         coalesce((select active from teamstat where leg = 2), 0)::int as totalrightpaid,
+         coalesce((select total - active from teamstat where leg = 2), 0)::int as totalrightdeactivecount,
+         coalesce((select total - active from teamstat where leg = 1), 0)::int as totalleftdeactivecount,
+         coalesce((select total from teamstat where leg = 1), 0)::int as totalleftmember,
+         coalesce((select total from teamstat where leg = 2), 0)::int as totalrightmember,
+         coalesce((select total from directs where side = 1), 0)::int as totalleftdirectmmeber,
+         coalesce((select total from directs where side = 2), 0)::int as totalrightdirectmember,
+         coalesce((select active from directs where side = 1), 0)::int as activeleftdirectmmeber,
+         coalesce((select active from directs where side = 2), 0)::int as activerightdirectmember,
+         coalesce((select total - active from directs where side = 1), 0)::int as inactiveleftdirectmmeber,
+         coalesce((select total - active from directs where side = 2), 0)::int as inactiverightdirectmember,
+         coalesce((select sum(p.matchbv) from member_payout p, me where p.loginid = me.loginid), 0) as mlbv,
+         coalesce((select sum(p.matchbv) from member_payout p, me where p.loginid = me.loginid), 0) as mrbv
+  from me left join member_performance mp on mp.regno = me.regno`, { regno: Math.trunc(regno) });
+
 // auth
 router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
   const p = req.p;
@@ -45,56 +122,21 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       Plid = parseFloat(t);
     }
 
-    // ONLINE KYC APPROVED/ REJECT CALL FOR PROCEDURE
-    if (Plid > 0) {
-      await proc('affiliate', 'usp_memberkyc_statusimg', { mode: 0, regno: Plid });
-    }
+    // PORT-NOTE (rewrite): the legacy action called 12 stored procedures (USP_MEMBERKYC_STATUSIMG, USP_GETDYNAMICDASHBORD_WIDGET,
+    // USP_SPONSERANDACHIVELEVEL, USP_GETNOFODIRECTMEMBER_ANDDOWNLINEMEMBER x7, USP_INSERTMEMBERKYCIMAGES, USP_GET_NEWSFORDASHBOARD x2,
+    // USP_LOGINDETAILS, USP_GET2FASECURITY, ...) that are not ported to PostgreSQL. Their results were discarded except the four
+    // below, which are now plain queries (see dashboardPackages / dashboardRewards / dashboardKyc / dashboardCommunity).
+    // Dropped side effects: USP_MEMBERKYC_STATUSIMG mode 0 (online-KYC auto approve/reject) and USP_GETDYNAMICDASHBORD_WIDGET.
+    PROCEDURENAME = 'RefferalDashboard';
 
-    PROCEDURENAME = 'USP_GETDYNAMICDASHBORD_WIDGET';
-    // PORT-NOTE: @STRESULT OUT parameter not requested (result variable was unused).
-    await proc('affiliate', 'usp_getdynamicdashbord_widget', { regno: Plid });
-
-    const strcount = req.path.replace(/^\//, ''); // Request.Url.AbsolutePath.Substring(1)
-    await scalar('affiliate', 'select tdid from tbl_dashboards where url = @url and actine = 1 limit 1', { url: strcount });
-    await query('affiliate', 'select * from tbl_flyermanagement where status = 1 and isactive = 1 and contenttype = 2 limit 1');
-
-    await proc('affiliate', 'usp_scalerdata', { mode: 5 });
-
-    await proc('affiliate', 'usp_sponserandachivelevel', { plid: Plid });
-    const dm = (mode) => proc('affiliate', 'usp_getnofodirectmember_anddownlinemember', { mode, regno: Plid });
-    await dm(1); // TotalDownline
-    await dm(2); // TotalDirectMember
-    await dm(3); // LastUpdateEwallet
-    await dm(4); // LastUpdateCommissionWallet
-    await dm(5); // LastUpdatedDepositHistory
-    await dm(6); // LastMakeInvestmentHistory
-    await dm(7); // RankName
-
-    // PORT-NOTE: @RESULT OUT parameter not requested; legacy passed empty-string values for @REGNO/@IMAGENAME.
-    await proc('affiliate', 'usp_insertmemberkycimages', { regno: '', imagename: '', mode: 11 });
-
-    await proc('affiliate', 'usp_get_newsfordashboard', { mode: 1 }); // NewsDetailsforDashboard (not returned)
-
-    const PackagePurchase1 = mapD(await proc('affiliate', 'usp_get_packagepurchase', { regno: Plid }), PackagePurchaseProps, ['PuchaseDate']);
-
-    await proc('affiliate', 'usp_logindetails', { regno: Plid }); // LoginHistory (not returned)
-    await proc('affiliate', 'usp_get2fasecurity', {}); // TwoFADetails (not returned)
-
-    const Rewardlist1 = mapD(await proc('affiliate', 'usp_all_life_timerewardachivers', {
-      regno: Plid, startrowindex: 1, maxrows: 100, fromdate: '', todate: '',
-    }), RewardProps, ['ACHIVEDATE', 'ApprovedDate']);
-
-    await proc('affiliate', 'usp_get_newsfordashboard', { mode: 2 }); // DashboardColor (not returned)
-
-    const KycTypenew = mapRows(await proc('affiliate', 'usp_scalerdatanew', { mode: 6, regno: Plid }), KycTypeProps);
+    const PackagePurchase1 = mapD(await dashboardPackages(Plid), PackagePurchaseProps, ['PuchaseDate']);
+    const Rewardlist1 = mapD(await dashboardRewards(Plid), RewardProps, ['ACHIVEDATE', 'ApprovedDate']);
+    const KycTypenew = mapRows(await dashboardKyc(Plid), KycTypeProps);
 
     const AvailableCommissionWallet = num(await scalar('affiliate', 'select coalesce(availablecommissionwallet,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
-    await scalar('affiliate', 'select coalesce(sum(income),0) from level_income where isskip=0 and ishold=1 and levelincometype=1 and toid = @liginid', { liginid }); // GenerationIncome (unused)
-    await scalar('affiliate', 'select coalesce(sum(income),0) from directincomes where isskip=0 and toid = @liginid', { liginid }); // DirectIncome (overwritten below)
     const SelfBV = num(await scalar('affiliate', 'select coalesce(sum(package_amt),0) from tbl_tempdirectincomedistribution where status=1 and regno = @plid', { plid: Plid }))
       + num(await scalar('affiliate', 'select coalesce(sum(bv),0) from tbl_repurchasedetails where status=1 and payid=0 and regno = @plid', { plid: Plid }));
     const Availablefund = num(await scalar('affiliate', 'select coalesce(available_fund,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
-    await scalar('affiliate', 'select coalesce(sum(cr_amount),0) from money_statements where regno = @plid', { plid: Plid }); // TotalIncomeAmount (unused)
     const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(tas.totalpayableamount),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where m1.sponserid = @liginid', { liginid }));
     const AvailableWithdrawallWallet = num(await scalar('affiliate', "select coalesce(sum(withdrawamount),0) from tbl_withdrawals where status = 'PAID' and plid = @plid", { plid: Plid }));
 
@@ -102,7 +144,7 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     const mrows = await query('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Math.trunc(Plid) });
     const member_details1 = mrows.length ? mapD(mrows, Member_MasterProps, mainMemberDate)[0] : null;
 
-    const MyCommunityMemberDetails = mapRows(await proc('affiliate', 'usp_dashboard_mycommunity_memberdetails', { regno: Plid }), CommunityProps);
+    const MyCommunityMemberDetails = mapRows(await dashboardCommunity(Plid), CommunityProps);
 
     const widget = [
       { name: 'Top-up Wallet', balance: Availablefund },

@@ -38,10 +38,28 @@ async function logError(req, e, procName) {
   await ut.ErrorInsert(0, e.message, procName, 0, req.path);
 }
 
+// LeftRight filter: the member page sends 'Left' / 'Right' ('' = both); legacy callers sent 0 / 1 / 2.
+const sideCode = (v) => {
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === 'left' || s === '1') return 1;
+  if (s === 'right' || s === '2') return 2;
+  return 0;
+};
+
 // Shared body of DirectRefferalList / AutoPurchaseNode (USP_DIRECT_TREE_LIST)
+// PORT-NOTE: the procedure looks the member up by user name. DirectRefferalList read it from an optional `username` field and
+// AutoPurchaseNode passed the plid, so both returned nothing for the member page; when the value is not a known user name the
+// member is resolved from the (token-pinned) plid instead.
 async function directTreeList(loginId, p, b) {
+  let username = loginId === null || loginId === undefined ? '' : String(loginId);
+  const known = username !== '' && await scalar('affiliate', 'select 1 from member_master where username = @u limit 1', { u: username });
+  if (!known) {
+    const plid = Number(p.plid);
+    username = Number.isFinite(plid) ? (await scalar('affiliate', 'select username from member_master where regno = @r limit 1', { r: plid })) || '' : '';
+  }
+  b.LeftRight = sideCode(b.LeftRight);
   return mapD(await proc('affiliate', 'usp_direct_tree_list', {
-    loginid: loginId,
+    loginid: username,
     startrowindex: b.page,
     maxrows: b.maxRows,
     searchfield: b.SearchField.trim(),
