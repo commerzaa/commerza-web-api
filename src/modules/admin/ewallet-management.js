@@ -14,6 +14,7 @@ const UtilityClass = require('../../lib/admin/UtilityClass');
 const Admin_Security_Key = require('../../lib/admin/Admin_Security_Key');
 const { adminAuth, errorInsert } = require('./_shared/admin-session');
 const B = require('./_shared/batch07-common');
+const D = require('./_shared/batch07-d-common');
 
 const router = express.Router();
 const DB = 'affiliate';
@@ -27,16 +28,6 @@ const FML1_PROPS = ['RowNumber', 'TFHID', 'RegNo', 'Mobile', 'Type', 'Amount', '
 const FML_PROPS = [...FML1_PROPS, 'ANO', 'BK', 'PaymentStatus'];
 
 const nre = () => B.nullRef();
-
-/** tbl_smsaction / tbl_emailaction / member_master FirstOrDefault() helpers (EF LINQ => parameterised SELECT) */
-async function smsAction(id) {
-  const r = await db.queryOne(DB, 'select id, sms_content, sms_send_status, smscategory from tbl_smsaction where id = @id limit 1', { id });
-  return r ? { ID: B.col(r, 'id'), Sms_Content: B.col(r, 'sms_content'), Sms_Send_Status: B.col(r, 'sms_send_status'), SMSCategory: B.col(r, 'smscategory') } : null;
-}
-async function emailAction(eid) {
-  const r = await db.queryOne(DB, 'select eid, email_subject, email_content, email_send_status from tbl_emailaction where eid = @eid limit 1', { eid });
-  return r ? { EID: B.col(r, 'eid'), Email_Subject: B.col(r, 'email_subject'), Email_Content: B.col(r, 'email_content'), Email_Send_Status: B.col(r, 'email_send_status') } : null;
-}
 
 /**
  * public void DownloadExcelForBulkApprovalProcessedOpen(string FromDate, string ToDate, string Paymentmode)
@@ -145,7 +136,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/E-walle
   if (ModeOpen !== '') {
     // legacy: body commented out
   }
-  return res.json({ view: '~/Views/AdminPanel/EwalletManagement/Index.cshtml', Model: Obj, ...ViewBag });
+  return res.json({ view: '~/Views/AdminPanel/EwalletManagement/Index.cshtml', Model: Obj, ...ViewBag, ...(await D.viewData(req, true)) });
 }));
 
 // ---------------------------------------------------------------- public void DownloadExcelForBulkApprovalProcessedOpen(string FromDate, string ToDate, string Paymentmode)
@@ -196,11 +187,8 @@ router.all(`/admin/${C}/AddFunds{/:id}`, adminAuth, asyncHandler(async (req, res
     }
   }
 
-  // Db._Member_Master.Where(a => a.userName == Username).FirstOrDefault()  (EF: null => IS NULL)
-  const md = Username === null
-    ? await db.queryOne(DB, 'select regno, username, emailid, mobile from member_master where username is null limit 1', {})
-    : await db.queryOne(DB, 'select regno, username, emailid, mobile from member_master where username = @Username limit 1', { Username });
-  const MemberDetails = md ? { userName: B.col(md, 'username'), Emailid: B.col(md, 'emailid'), mobile: B.col(md, 'mobile') } : null;
+  const MemberDetails = await D.memberByUserName(Username);
+  if (!MemberDetails || Number(MemberDetails.regNo) !== Id) return res.json('Error^Some error occured.Try typing username again.');
   const Employeeid = EmpID;
   // [USP_Income_TRANSFER] ... (CommandTimeout 1000, TransactionalBehavior.DoNotEnsureTransaction)
   const row = await db.procOne(DB, 'USP_Income_TRANSFER', {
@@ -210,30 +198,7 @@ router.all(`/admin/${C}/AddFunds{/:id}`, adminAuth, asyncHandler(async (req, res
     orderbydate: '', SessionID: '0',
   });
   ret = B.outStr(row, 'strresult');
-  if (ret === 'success') {
-    try {
-      const Frommsg = await smsAction(1048);
-      if (!Frommsg) throw nre();
-      const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(Username, Frommsg.Sms_Content, '', '', 35, Id, 0, '', '', 0, Amount);
-      const Creditemailmsg = await emailAction(1044);
-      if (!Creditemailmsg || !MemberDetails) throw nre();
-      const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', Creditemailmsg.Email_Content, MemberDetails.Emailid, '', 38, '', '', Id, 0, '', '', 0, 0, Amount);
-      if (Frommsg.SMSCategory === 'Transfer') {
-        if (Number(Frommsg.Sms_Send_Status) === 1) {
-          // new Thread(...).Start() => fire and forget
-          Promise.resolve().then(() => UtilityClass.SendSMSWithAPI(MemberDetails.mobile, Frommessg, '1')).catch((e) => console.error('[EwalletManagement] SMS:', e.message));
-        }
-      }
-      if (Number(Creditemailmsg.Email_Send_Status) === 1) {
-        const fileUploader = null;
-        // PORT-NOTE: Emailid.ToLower() ran inside the thread delegate (an NRE there crashed the worker thread); here it only logs.
-        Promise.resolve().then(() => UtilityClass.SendEmailByApiSetting(MemberDetails.userName, '', '', '', '', '', (() => { if (MemberDetails.Emailid === null || MemberDetails.Emailid === undefined) throw nre(); return String(MemberDetails.Emailid).toLowerCase(); })(),
-          Creditemailmsg.Email_Subject, DynamicMsgForCredit, fileUploader)).catch((e) => console.error('[EwalletManagement] Email:', e.message));
-      }
-    } catch (ex) {
-      // legacy: catch (Exception ex) { }
-    }
-  }
+  // PORT-NOTE: nothing is credited here any more (see USP_FUND_TRANSFER mode 1); TopupRequest credits and notifies.
   return res.json(ret);
 }));
 
@@ -251,23 +216,14 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
   const ReferenceNumber = B.nStr(req.p.ReferenceNumber);
   const IFSCCode = B.nStr(req.p.IFSCCode);
   const Username = B.nStr(req.p.Username);
+  const ga = await D.gaCheck(req.user.emp_id, B.nStr(req.p.GAKEY), 1); // PORT-NOTE: legacy checked the key only in AddFunds, so this call alone skipped it
+  if (ga) return res.json(ga);
+  if (Username === null) return res.json('Error^Username cannot be left blank.');
 
   let TransactionId = '';
   const BTCAddress = ''; let OTPCODE = ''; const BtcUserId = ''; const BTCLabelName = ''; const BitCoinAmount = '';
   const BWAFW = 0;
-  {
-    const msg = await smsAction(5);
-    const emailmsg = await emailAction(5);
-    if (!msg) throw nre();
-    if (Number(msg.Sms_Send_Status) === 0) {
-      if (!emailmsg) throw nre();
-      if (Number(emailmsg.Email_Send_Status) === 0) {
-        if ((config.app.MasterCode || '') === OTPCODE) {
-          sessionStore.set(req, 'SessionOTP', OTPCODE);
-        }
-      }
-    }
-  }
+  // PORT-NOTE: the OTP switch (SMS / e-mail template 5) had no effect here and crashed when the templates were missing.
   if (PaymentMode === '14') {
     try {
       // PORT-NOTE: TempData["TransactionId"] is never written anywhere in the admin app => Convert.ToString(null) == "".
@@ -281,7 +237,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
   if (PaymentMode === '3') TransactionId = ReferenceNumber;
   if (OTPCODE === null) OTPCODE = '0';
   const Employeeid = req.user.emp_id;
-  if (Amount <= 0 || PaymentMode === '' || PaymentMode === '0') return res.json('error^Mandatory fields are required.');
+  if (Amount <= 0 || PaymentMode === null || PaymentMode === '' || PaymentMode === '0') return res.json('error^Mandatory fields are required.');
   let ImageName = ''; let FullUrlWithFolder = '';
   let RegNo = 0;
   const CurrencySymbol = config.app.CurrencySymbol || ''; // read, unused (legacy)
@@ -292,7 +248,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
     const Emp_Code = req.user.emp_code;
     if (Emp_Code === null || Emp_Code === undefined) throw nre(); // Emp_Master.Emp_Code.ToString()
     const ActivityByUser = String(Emp_Code) + ' ' + '(' + (req.user.emp_name === null || req.user.emp_name === undefined ? '' : req.user.emp_name) + ')';
-    if (ChallanImage !== '') {
+    if (ChallanImage !== null && ChallanImage !== '') {
       // PORT-NOTE: MVC bound "" as null, and `null != ""` is true, so the upload ran with a null image too (kept).
       FullUrlWithFolder = `${req.protocol}://${req.get('host')}` + '/Challen_Image/';
       ImageName = await UtilityClass.ImageUploadMasterMethod(ChallanImage, '../Challen_Image', '../Challen_Image', UtilityClass.ImageMode.Both, String(RegNo));
@@ -308,6 +264,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
     if (sr === null || sr === undefined) throw nre(); // SpOutPut.Value.ToString() on a missing value
     if (B.str(sr).toLowerCase() === 'success') {
       ReturnOutput = 'success^Thank you! Topup Request has been sent successfully.';
+      await D.notifyCredit(Username, Amount);
       sessionStore.set(req, 'SessionOTP', null);
     } else {
       ReturnOutput = B.str(sr);

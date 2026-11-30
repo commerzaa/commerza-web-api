@@ -113,7 +113,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/employe
     status: status.trim(), Brtid: brtid.trim(), Rolename: RoleMaster, empid: Empid,
   });
   const AllEmplist = mapRows(rows, ALL_EMPLOYEE_PROPS);
-  const TotalRecord = intParse(col(rows[0], 'TotalCount'));
+  const TotalRecord = rows.length ? intParse(col(rows[0], 'TotalCount')) : 0;
   ViewBag.CurrentPage = page;
   ViewBag.GridPageSize = MaxRows;
   ViewBag.TotalRecord = TotalRecord;
@@ -130,6 +130,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/employe
     const x = await ExportReport(req, res, fromDate, toDate, SearchField, SearchValue, status, brtid, RoleMaster, ViewBag);
     if (x.sent) return undefined;
   }
+  for (const e of AllEmplist) e.EncCode = await UtilityClass.Encryptword(e.EMP_CODE); // the view encrypted it for the edit link
   const out = { view: '~/Views/AdminPanel/Employee_List/Index.cshtml', Model: AllEmplist, ...ViewBag };
   if (token) out.token = token; // refreshed Session["Admin_User"]
   return res.json(out);

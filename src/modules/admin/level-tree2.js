@@ -27,7 +27,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Level-T
   if (username === null && parentid === null) {
     username = '';
     Plid = 1;
-  } else if (username === '' && parentid !== '') {
+  } else if (!username && parentid) {
     // Select Username from MEMBER_MASTER WHERE LOGINID='<parentid>'  (parameterised)
     username = await db.scalar(DB, 'select username from member_master where loginid = @parentid limit 1', { parentid });
   }

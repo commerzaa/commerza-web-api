@@ -7,6 +7,7 @@ const db = require('../../db');
 const asyncHandler = require('../../middleware/asyncHandler');
 const { adminAuth, errorInsert } = require('./_shared/admin-session');
 const { nStr, col, str } = require('./_shared/batch06-common');
+const { gaRequired } = require('./_shared/batch07-d-common');
 const { debitFunds } = require('./_shared/batch06-fund-transfer');
 
 const router = express.Router();
@@ -17,7 +18,7 @@ const C = 'DebitIncomeWallet';
 // auth ([SessionExpireCheck] => adminAuth). The parameters are unused by the legacy action.
 // route-config: "AdminPanel/Debit-Commission" -> DebitIncomeWallet/Index (this route precedes the identical url mapped to Debit_Commission)
 router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Debit-Commission'], adminAuth, asyncHandler(async (req, res) => {
-  res.json({ view: '~/Views/AdminPanel/DebitIncomeWallet/Index.cshtml' });
+  res.json({ view: '~/Views/AdminPanel/DebitIncomeWallet/Index.cshtml', ...(await gaRequired(req)) });
 }));
 
 // ---------------------------------------------------------------- [SessionExpireCheck] JsonResult DebitFunds(string Username, decimal Amount, long Id, string Remark, string GAKEY)

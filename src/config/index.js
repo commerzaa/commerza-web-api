@@ -5,6 +5,16 @@ const path = require('path');
 const env = process.env;
 const bool = (v, d = false) => (v === undefined ? d : String(v).toLowerCase() === 'true');
 
+/** JWT_SECRET signs every login token, so there is no fallback: refuse to start with a missing or weak one. */
+function requireJwtSecret() {
+  const s = env.JWT_SECRET || '';
+  if (s.length < 32 || s === 'change-me-to-a-long-random-string') {
+    throw new Error('JWT_SECRET must be set to a random value of at least 32 characters. Generate one with: '
+      + "node -e \"console.log(require('crypto').randomBytes(48).toString('hex'))\"");
+  }
+  return s;
+}
+
 /**
  * Central config. Every legacy Web.config <appSettings> key is exposed under `app`
  * with the SAME key name, so ported code can do `config.app.CompanyName` etc.
@@ -13,7 +23,7 @@ module.exports = {
   env: env.NODE_ENV || 'development',
   port: parseInt(env.PORT, 10) || 3001,
   jwt: {
-    secret: env.JWT_SECRET || 'dev-only-secret-change-me',
+    secret: requireJwtSecret(),
     expiresIn: env.JWT_EXPIRES_IN || '7d',
     // shopping-site customers get a short-lived access token plus a refresh token (POST /api/CustomerRefreshToken)
     customerExpiresIn: env.JWT_CUSTOMER_EXPIRES_IN || '15m',

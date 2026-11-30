@@ -19,6 +19,8 @@ const SHARE_PROPS = ['SHARE_BY_ID', 'SHARE_TO_ID', 'SHARE_TO_NAME', 'BONUS_VALUE
   'PRODUCTTITLE', 'FNAME', 'LINK', 'READY_FOR_REDEEM_ON', 'ADMIN_RECEIVE_AMT', 'USER_RECEIVE_AMT'];
 const PRODUCT_PROPS = ['PRODUCT_TITLE', 'SPRID', 'SellMRP', 'PRODUCTCODE', 'MPRID', 'Bonus_type', 'redeem_days', 'User_bonus', 'bonus_value', 'EncSPRID', 'Share_Link', 'TOTALRECORD'];
 const toInt = (v, d) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n; };
+/** yyyy-mm-dd that is a real calendar day, otherwise '' */
+const isoDay = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(v + 'T00:00:00Z').toJSON()?.startsWith(v) ? v : '');
 const isEmpty = (v) => v === undefined || v === null || v === '';
 
 // PORT-NOTE: AFFILIATE_SHARE_REPORT and USP_GET_AFFILIATE_PRODUCTS (Db_Affiliate) read only DB_SHOPPING tables through
@@ -30,7 +32,7 @@ async function shoppingCustomerId(plid) {
 }
 
 /** AFFILIATE_SHARE_REPORT: links this member shared and what each earned. status '' = all, otherwise COMPLETE_FLAG. */
-async function affiliateShareReport({ page, maxrow, plid, searchtext, clickedDate, status }) {
+async function affiliateShareReport({ page, maxrow, plid, searchtext, clickedDate, status, fromDate = '', toDate = '', dateBy = '' }) {
   const clid = await shoppingCustomerId(plid);
   return query('shopping', `
     select asl.share_by_id, asl.share_to_id, asl.share_to_name, coalesce(asl.bonus_value, 0) as bonus_value,
@@ -45,10 +47,13 @@ async function affiliateShareReport({ page, maxrow, plid, searchtext, clickedDat
     where asl.share_by_id = @clid::int
       and (@searchtext::text = '' or asl.share_to_name ilike '%' || @searchtext || '%' or mp.producttitle ilike '%' || @searchtext || '%')
       and (@clicked::text = '' or asl.created_on::date = nullif(@clicked::text, '')::date)
+      and (@fromdate::text = '' or (case when @dateby::text = 'last' then asl.last_updated_on else asl.created_on end)::date >= nullif(@fromdate::text, '')::date)
+      and (@todate::text = '' or (case when @dateby::text = 'last' then asl.last_updated_on else asl.created_on end)::date <= nullif(@todate::text, '')::date)
       and (@status::text = '' or asl.complete_flag::text = @status::text)
     order by asl.last_updated_on desc nulls last
     offset @skip::int limit @take::int`,
-  { clid, searchtext, clicked: /^\d{4}-\d{2}-\d{2}$/.test(clickedDate) ? clickedDate : '', status: /^\d+$/.test(status) ? status : '',
+  { clid, searchtext, clicked: isoDay(clickedDate), status: /^\d+$/.test(status) ? status : '',
+    fromdate: isoDay(fromDate), todate: isoDay(toDate), dateby: dateBy,
     skip: (page - 1) * maxrow, take: maxrow });
 }
 
@@ -87,6 +92,7 @@ router.all('/member/AffiliateShare/ShareReport{/:id}', auth, asyncHandler(async 
   const rows = await affiliateShareReport({
     page, maxrow: MaxRows, plid: Number(req.user.plid), searchtext: SearchText === undefined || SearchText === null ? '' : String(SearchText).trim(),
     clickedDate: ClickDate === undefined || ClickDate === null ? '' : String(ClickDate).trim(), status: SearchBy === undefined || SearchBy === null ? '' : String(SearchBy),
+    fromDate: String(req.p.fromdate ?? '').trim(), toDate: String(req.p.todate ?? '').trim(), dateBy: String(req.p.DateBy ?? ''),
   });
   const AllFreeEpinList = mapRows(rows, SHARE_PROPS);
   const TotalRecord = 0;

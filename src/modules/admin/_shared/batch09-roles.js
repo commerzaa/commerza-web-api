@@ -68,7 +68,10 @@ function buildRoleList(cfg) {
       const r = await ExportReport(req, res, ViewBag);
       if (r.sent) return undefined;
     }
-    return res.json({ view: cfg.view, Model: await rm.AllRoleList(cfg.libArg ? req : undefined), ...ViewBag });
+    const Model = (await rm.AllRoleList(cfg.libArg ? req : undefined)).map((r) => ({ ...r }));
+    const { Encryptword } = require('../../../lib/admin/UtilityClass');
+    for (const r of Model) r.EncRid = await Encryptword(String(r.rid)); // the view encrypted it for the edit link
+    return res.json({ view: cfg.view, Model, ...ViewBag });
   }));
 
   // ---------------------------------------------------------------- public void ExportReport()

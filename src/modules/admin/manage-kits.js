@@ -118,7 +118,7 @@ router.all(`/admin/${C}/UpdateKit{/:id}`, adminAuth, asyncHandler(async (req, re
   MainURL = MainURL.split('http://').join('').split('https://').join('');
   // #region PackageImage
   let imgname = '';
-  const IMAGE = P('IMAGE');
+  const IMAGE = P('IMAGE') || '';
   if (IMAGE === null) throw nullRef(); // IMAGE.Trim()
   if (IMAGE.trim() !== '') {
     // PORT-NOTE: "C://inetpub//vhosts//" + MainURL + "//" + Loginurl + "//PackageImage" => (config.app.VhostsRoot || <uploadDir>/vhosts)/<MainURL>/<Loginurl>/PackageImage

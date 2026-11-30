@@ -93,6 +93,14 @@ async function sendWithdrawalMail(username, status, remarks) {
   }
 }
 
+/** Mail to the owner of the withdrawal. Never throws: the status has already changed. */
+async function notifyWithdrawal(wdid, status, remarks) {
+  try {
+    const r = await db.queryOne(DB, 'select m.username from tbl_withdrawals w join member_master m on m.regno = w.plid where w.wdid = @wdid limit 1', { wdid });
+    if (r) await sendWithdrawalMail(col(r, 'username'), status, remarks);
+  } catch (ex) { console.error('[admin/BankWithdrawalRequest] mail failed:', ex.message); }
+}
+
 /** public string Approve_WithdrawalInBulk(int wdid, int status, string remarks) */
 async function Approve_WithdrawalInBulk(req, wdid, status, remarks) { // eslint-disable-line no-unused-vars
   let ret = '';
@@ -148,8 +156,8 @@ async function ExportReport(req, res, ViewBag, SearchField, SearchValue, fromDat
     SearchValue = '';
   } else if (SearchField === 'emailid') loginid = SearchValue.trim();
   else if (SearchField === 'mobile') phone = SearchValue.trim();
-  else if (SearchField === 'accnum') accountno = SearchValue.trim();
-  else if (SearchField === 'ifsc') ifsccode = SearchValue.trim();
+  else if (SearchField === 'accnum' || SearchField === 'AccountNo') accountno = SearchValue.trim();
+  else if (SearchField === 'ifsc' || SearchField === 'IFSCCODE') ifsccode = SearchValue.trim();
   else if (SearchField === 'accholname') accountholdername = SearchValue.trim();
   else if (SearchField === 'bankname') bankname = SearchValue.trim();
   else if (SearchField === 'branchname') branchname = SearchValue.trim();
@@ -253,12 +261,11 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Bank-Wi
   ViewBag.orderbydate = orderbydate;
   ViewBag.dynamicpagging = dynamicpagging;
   const sw = col(r0, 'sumwithdrawalamt');
-  if (sw === null || sw === undefined) throw new Error('Object cannot be cast from DBNull to other types.'); // Convert.ToDecimal(DBNull)
-  const SumofWithdrawal = Number(sw);
+  const SumofWithdrawal = Number(sw ?? 0); // PORT-NOTE: no rows => no OUT value => 0
   ViewBag.totalWithdrawal = SumofWithdrawal;
   ViewBag.totalTDS = col(r0, 'totaltds') === undefined ? null : col(r0, 'totaltds');
   ViewBag.TotalAdminC = col(r0, 'totaladminc') === undefined ? null : col(r0, 'totaladminc');
-  if (releasepayout !== null) {
+  if (releasepayout !== null && config.app.AllowCoinPayout) { // PORT-NOTE: the button is hidden in the view and the coin payout is not ported
     if (releasepayout === 'Release Current Page All Payout') {
       for (const ItemForPayoutRelease of Obj) {
         if (ItemForPayoutRelease.Status === null) nullRef();
@@ -392,7 +399,6 @@ router.all(`/admin/${C}/Approve_Withdrawal{/:id}`, adminAuth, asyncHandler(async
   const wdid = reqInt(req.p.wdid, 'wdid');
   const status = reqInt(req.p.status, 'status');
   const remarks = sv(req.p.remarks);
-  const username = sv(req.p.username);
   const PaidMode = reqInt(req.p.PaidMode, 'PaidMode');
   const Transaction = sv(req.p.Transaction);
   const paiddate = sv(req.p.paiddate);
@@ -404,7 +410,7 @@ router.all(`/admin/${C}/Approve_Withdrawal{/:id}`, adminAuth, asyncHandler(async
     });
     ret = str(col(row, 'strresult'));
     if (ret === 'SUCCESS') {
-      if (status === 1 || status === 2) await sendWithdrawalMail(username, status, remarks);
+      if (status === 1 || status === 2) await notifyWithdrawal(wdid, status, remarks);
     }
     return res.json(ret);
   } catch (ExpObj) {
@@ -451,21 +457,22 @@ router.all(`/admin/${C}/ApproveOrRejectWithdrawalInBulk{/:id}`, adminAuth, async
   let ret = '';
   if (wdid === null) nullRef(); // wdid.Split('^') outside the try
   const WdidArray = wdid.split('^');
+  const failed = [];
   try {
     for (let i = 0; i < WdidArray.length - 1; i++) {
       const Regno = toInt32(WdidArray[i]);
       // Db._Member_Master.Where(a => a.regNo == Regno).Select(a => a.userName).FirstOrDefault()   (legacy looked the user up by regNo = WDID)
-      const ur = await db.queryOne(DB, 'select username from member_master where regno = @Regno limit 1', { Regno });
-      const username = ur ? col(ur, 'username') : null;
       const ActivityByUserId = activityBy(req);
       const row = await db.procOne(DB, 'USP_BANKWITHDRAWAL_APPROVEORREJECT', {
         WDID: WdidArray[i], MODE: status, ACTIVITYBYUSERID: ActivityByUserId, PaidMode, Remark: remarks, Transaction, paiddate,
       });
-      ret = str(col(row, 'strresult'));
-      if (ret === 'SUCCESS') {
-        if (status === 1 || status === 2) await sendWithdrawalMail(username, status, remarks);
-      }
+      // PORT-NOTE: legacy answered with the last row's result (hiding failures) and mailed the member whose regno equalled the withdrawal id
+      const one = str(col(row, 'strresult'));
+      if (one === 'SUCCESS') {
+        if (status === 1 || status === 2) await notifyWithdrawal(Regno, status, remarks);
+      } else failed.push(`${Regno}: ${one}`);
     }
+    ret = failed.length ? `${WdidArray.length - 1 - failed.length} of ${WdidArray.length - 1} processed. ${failed.join(' ')}` : 'SUCCESS';
   } catch (ExpObj) {
     await errorInsert(req, ExpObj, 'USP_BANKWITHDRAWAL_APPROVEORREJECT');
     ret = ExpObj.message;

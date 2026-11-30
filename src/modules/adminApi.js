@@ -3,6 +3,8 @@ const express = require('express');
 const db = require('../db');
 const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
+const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
+const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
@@ -15,41 +17,50 @@ const {
 
 const router = express.Router();
 const DB = 'shopping';
-const guard = [auth, requireType('admin')];
+const guard = [auth, requireType('admin'), adminAccess];
 router.use('/api/admin', portalMethodLimiter);
 
 // ---- Admin Login ---------------------------------------------------------------------------
 router.post('/api/admin/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { email, password } = req.body || {};
-  const adminEmail = process.env.ADMIN_EMAIL || 'admin@commerzaa.com';
-  const adminPass = process.env.ADMIN_PASSWORD || 'admin123';
+  // No built-in default: the env admin login is disabled unless both variables are set.
+  const adminEmail = String(process.env.ADMIN_EMAIL || '').trim();
+  const adminPass = process.env.ADMIN_PASSWORD || '';
 
   if (!email || !password) {
     return res.status(400).json({ status: 'false', message: 'Email and password are required' });
   }
 
-  let valid = String(email).trim().toLowerCase() === adminEmail.toLowerCase() && password === adminPass;
-  let adminRole = 'super_admin';
-  let adminName = 'Super Admin';
-  if (!valid) {
+  let valid = false;
+  let adminRole = '';
+  let adminName = '';
+  let staffId = 0; // 0 = the ADMIN_EMAIL account
+  if (adminEmail && adminPass
+    && String(email).trim().toLowerCase() === adminEmail.toLowerCase() && password === adminPass) {
+    valid = true;
+    adminRole = 'super_admin';
+    adminName = 'Super Admin';
+  } else {
     const staff = await db.queryOne(
       DB,
       'SELECT * FROM commerza_admin_users WHERE lower(email) = lower(@email) AND is_active = true LIMIT 1',
-      { email }
+      { email: String(email).trim() }
     );
-    if (staff && staff.password === password) {
+    const check = staff ? verifyStaffPassword(staff.password, password) : { valid: false };
+    if (check.valid) {
       valid = true;
       adminRole = staff.role || 'moderator';
       adminName = staff.full_name || email;
-    }
-  }
-  if (!valid) {
-    // Also check admin_profile / admin_security_key if populated
-    const prof = await db.queryOne(DB, 'SELECT * FROM admin_profile WHERE lower(emailid) = lower(@email) LIMIT 1', { email });
-    if (prof) {
-      const sec = await db.queryOne(DB, 'SELECT * FROM admin_security_key WHERE adid = @adid LIMIT 1', { adid: prof.adid }).catch(() => null);
-      if (sec && (sec.securitykey === password || sec.password === password)) valid = true;
+      staffId = Number(staff.id);
+      // Upgrade rows saved before passwords were hashed.
+      if (check.needsRehash) {
+        await db.exec(
+          DB,
+          'UPDATE commerza_admin_users SET password = @pw WHERE id = @id',
+          { id: staff.id, pw: hashStaffPassword(password) }
+        );
+      }
     }
   }
 
@@ -59,11 +70,12 @@ router.post('/api/admin/login', authLimiter, asyncHandler(async (req, res) => {
 
   const session = await createSession({
     userType: 'admin',
-    subjectId: 0,
+    subjectId: staffId,
     subjectKey: String(email).trim().toLowerCase(),
     payload: {
       plid: 0,
-      userName: email,
+      staffId,
+      userName: String(email).trim(),
       role: adminRole,
       userType: 'admin',
     },
@@ -80,7 +92,10 @@ router.post('/api/admin/login', authLimiter, asyncHandler(async (req, res) => {
 
 router.post('/api/admin/refresh', refreshLimiter, asyncHandler(async (req, res) => {
   const rawToken = (req.body && (req.body.refreshToken || req.body.RefreshToken)) || '';
-  const result = await rotateSession(rawToken, 'admin');
+  const result = await rotateSession(rawToken, 'admin', async (t, row) => {
+    const payload = typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : (row.payload_json || {});
+    return (await currentAdminRole(payload, t)) ? null : 'Your session is no longer valid. Please sign in again.';
+  });
   if (result.error) {
     return res.status(401).json({ status: 'false', message: result.error, code: 'REFRESH_INVALID' });
   }
@@ -1056,17 +1071,60 @@ router.get('/api/admin/orders', ...guard, asyncHandler(async (req, res) => {
   });
 }));
 
+/** Allowed order steps. Delivered and cancelled are final. */
+const ORDER_NEXT = {
+  pending: ['accepted', 'cancelled'],
+  accepted: ['preparing', 'cancelled'],
+  preparing: ['out_for_delivery', 'shipped', 'cancelled'],
+  shipped: ['out_for_delivery', 'delivered'],
+  out_for_delivery: ['delivered'],
+  on_hold: ['accepted', 'cancelled'],
+  hold: ['accepted', 'cancelled'],
+  delivered: [],
+  cancelled: [],
+};
 router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10);
   const status = String(req.body?.status || '').trim();
+  if (!Number.isInteger(id) || !Object.hasOwn(ORDER_NEXT, status)) {
+    return res.status(400).json({ status: 'false', message: 'Invalid order id or status' });
+  }
+  const result = await db.tx(DB, async (t) => {
+    const order = await t.queryOne('SELECT fulfillment_status AS st FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
+    if (!order) return [404, 'Order not found'];
+    if (!(ORDER_NEXT[order.st] || []).includes(status)) return [409, `An order that is "${order.st}" cannot become "${status}"`];
+    // Stock is not returned: placing an order does not deduct it. Refunds are paid manually, see /refund below.
+    await t.exec(
+      `UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW(),
+         payment_status = CASE WHEN NOT @cancel THEN payment_status
+           WHEN payment_status = 'paid' THEN 'refund_pending'
+           WHEN payment_status IN ('cod_pending', 'pending') THEN 'cancelled' ELSE payment_status END
+       WHERE id = @id`,
+      { id, status, cancel: status === 'cancelled' }
+    );
+    return [200, 'Order status updated'];
+  });
+  res.status(result[0]).json({ status: result[0] === 200 ? 'true' : 'false', message: result[1] });
+}));
+
+/** Records a refund already paid outside the app; no money moves here. */
+router.patch('/api/admin/orders/:id/refund', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const reference = String(req.body?.reference || '').trim();
+  if (!Number.isInteger(id) || !reference || reference.length > 120) {
+    return res.status(400).json({ status: 'false', message: 'Enter the refund reference (up to 120 characters)' });
+  }
+  // 'paid' covers orders cancelled by the shop, the rider or Shiprocket.
   const updated = await db.exec(
     DB,
-    'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id',
-    { id, status }
+    `UPDATE commerza_orders SET payment_status = 'refunded', refund_reference = @reference, refunded_at = NOW(), updated_at = NOW()
+     WHERE id = @id AND fulfillment_status = 'cancelled' AND payment_status IN ('refund_pending', 'paid')`,
+    { id, reference }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  res.json({ status: 'true', message: 'Order status updated' });
+  if (!updated) return res.status(409).json({ status: 'false', message: 'No refund is due on this order' });
+  res.json({ status: 'true', message: 'Refund recorded' });
 }));
 
 router.get('/api/admin/disputes', ...guard, asyncHandler(async (req, res) => {
@@ -1180,23 +1238,35 @@ router.post('/api/admin/users', ...guard, asyncHandler(async (req, res) => {
   if (validationErr) {
     return res.status(400).json({ status: 'false', message: validationErr });
   }
-  const allowedRoles = ['super_admin', 'moderator', 'finance', 'support'];
-  if (!allowedRoles.includes(role)) {
-    return res.status(400).json({ status: 'false', message: `Invalid role. Allowed: ${allowedRoles.join(', ')}` });
+  if (!ADMIN_ROLES.includes(role)) {
+    return res.status(400).json({ status: 'false', message: `Invalid role. Allowed: ${ADMIN_ROLES.join(', ')}` });
   }
   const row = await db.queryOne(
     DB,
     `INSERT INTO commerza_admin_users (full_name, email, phone, password, role)
      VALUES (@name, @email, @phone, @pw, @role)
      RETURNING id, full_name, email, phone, role, is_active, created_at`,
-    { name: String(fullName).trim(), email: String(email).trim(), phone: String(phone), pw: String(password), role }
+    { name: String(fullName).trim(), email: String(email).trim(), phone: String(phone), pw: hashStaffPassword(password), role }
   );
   res.status(201).json({ status: 'true', user: row });
 }));
 
+/** Ends every open session of a staff account, so reactivating it later does not revive them. */
+const revokeStaffSessions = (id) => (id > 0 ? db.exec(
+  DB,
+  "UPDATE commerza_refresh_tokens SET revoked_at = NOW() WHERE user_type = 'admin' AND subject_id = @id AND revoked_at IS NULL",
+  { id }
+) : 0);
+
 router.patch('/api/admin/users/:id', ...guard, asyncHandler(async (req, res) => {
   const id = parseInt(req.params.id, 10);
   const { role, is_active } = req.body || {};
+  if (role !== undefined && role !== null && !ADMIN_ROLES.includes(role)) {
+    return res.status(400).json({ status: 'false', message: `Invalid role. Allowed: ${ADMIN_ROLES.join(', ')}` });
+  }
+  if (is_active !== undefined && typeof is_active !== 'boolean') {
+    return res.status(400).json({ status: 'false', message: 'is_active must be true or false' });
+  }
   const updated = await db.exec(
     DB,
     `UPDATE commerza_admin_users
@@ -1206,12 +1276,14 @@ router.patch('/api/admin/users/:id', ...guard, asyncHandler(async (req, res) => 
     { id, role: role ?? null, active: is_active !== undefined ? Boolean(is_active) : null }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Admin user not found' });
+  if (is_active === false) await revokeStaffSessions(id);
   res.json({ status: 'true', message: 'Admin user updated' });
 }));
 
 router.delete('/api/admin/users/:id', ...guard, asyncHandler(async (req, res) => {
   const id = parseInt(req.params.id, 10);
   await db.exec(DB, 'DELETE FROM commerza_admin_users WHERE id = @id', { id });
+  await revokeStaffSessions(id);
   res.json({ status: 'true', message: 'Admin user removed' });
 }));
 

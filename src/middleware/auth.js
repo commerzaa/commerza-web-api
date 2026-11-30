@@ -48,6 +48,15 @@ async function isSessionActive(user) {
   return true;
 }
 
+/**
+ * Backoffice admin tokens (they carry `sid`) work only under /api/admin; legacy panel tokens share
+ * userType 'admin' but have no sid, and adminApi.js rejects them.
+ */
+function isWrongAdminRealm(req, user) {
+  return Boolean(user && user.userType === 'admin' && user.sid
+    && !String(req.originalUrl || '').toLowerCase().startsWith('/api/admin/'));
+}
+
 /** Protects a route. Responds with the same {status:"false"} envelope family the legacy API used. */
 async function auth(req, res, next) {
   const token = extract(req);
@@ -67,6 +76,7 @@ async function auth(req, res, next) {
   } catch (e) {
     return next(e);
   }
+  if (isWrongAdminRealm(req, user)) return res.status(403).json({ status: 'false', message: 'Forbidden' });
   req.user = user;
   return next();
 }
@@ -78,7 +88,7 @@ async function optionalAuth(req, res, next) {
     let user = null;
     try { user = jwt.verify(token, config.jwt.secret); } catch (_) { /* ignore */ }
     try {
-      if (user && await isSessionActive(user)) req.user = user;
+      if (user && !isWrongAdminRealm(req, user) && await isSessionActive(user)) req.user = user;
     } catch (e) {
       return next(e);
     }

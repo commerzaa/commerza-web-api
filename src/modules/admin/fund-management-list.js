@@ -28,7 +28,7 @@ function amtTotalInt(rows) {
   if (s === '') return 0;
   const n = Number(s);
   if (Number.isNaN(n)) throw new Error('Input string was not in a correct format.');
-  return Math.trunc(n);
+  return n;
 }
 
 /** [USP_FUND_TRANSFER] mode 2 list call of Index / ExportReport (null values => SqlParameter not sent => proc default) */
@@ -60,7 +60,7 @@ async function ExportReport(req, res, a, ViewBag) {
   const MaxRows = 100;
   const rows = await fundTransferList({ ...a, MaxRows, EID: userid });
   const LiUserWiseIWalletStatementsController_Report = mapRows(rows, D.FUND_MANAGEMENT_LIST_PROPS);
-  const TotalRecord = D.totalCountOf(rows, 'TotalCount', true); // Convert.ToInt32(TotalCount.Value.ToString()) (unused afterwards)
+  const TotalRecord = D.totalCountOf(rows, 'TotalCount', false); // Convert.ToInt32(TotalCount.Value.ToString()) (unused afterwards)
   void TotalRecord;
   const Totalamt = amtTotalInt(rows);
   if (LiUserWiseIWalletStatementsController_Report.length > 0) {
@@ -195,7 +195,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Ewallet
   const rows = await fundTransferList({ ...args, MaxRows, EID: Empid });
   const Obj = mapRows(rows, D.FUND_MANAGEMENT_LIST_PROPS);
   const TotalRecord = D.totalCountOf(rows, 'TotalCount', false);
-  const Totalamt = 0; // legacy: decimal Totalamt = 0; (AMTTOTAL read commented out)
+  const Totalamt = amtTotalInt(rows); // PORT-NOTE: legacy always showed 0.00 here
   ViewBag.CurrentPage = page; ViewBag.dynamicpagging = dynamicpagging;
   ViewBag.orderbydate = orderbydate;
   ViewBag.GridPageSize = MaxRows;
@@ -215,7 +215,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Ewallet
     const r = await ExportReport(req, res, args, ViewBag);
     if (r.sent) return undefined;
   }
-  return res.json({ view: '~/Views/AdminPanel/Fund_Management_list/Index.cshtml', Model: Obj, ...ViewBag });
+  return res.json({ view: '~/Views/AdminPanel/Fund_Management_list/Index.cshtml', Model: Obj, ...ViewBag, ...(await D.viewData(req, false)) });
 }));
 
 // ---------------------------------------------------------------- public void ExportReport(...)

@@ -21,7 +21,9 @@ const Security_Key = defineModel('Security_Key', 'security_key', { SKID: 0, Plid
 
 class Admin_Security_Key extends Base {
   async Get_Security_Key(Emp_Id) {
-    return Base.map(await queryOne(DB, 'select * from admin_security_key where emp_id=@Emp_Id and status::int=1 limit 1', { Emp_Id }));
+    // (an Admin_Security_Key, not the bare model: callers go on with obj.Get_GA_Key / obj.Get_Security_Key)
+    const row = Base.map(await queryOne(DB, 'select * from admin_security_key where emp_id=@Emp_Id and status::int=1 limit 1', { Emp_Id }));
+    return row ? new Admin_Security_Key(row) : null;
   }
 
   async Check_SmsKey(Emp_Id, SmsKey) {

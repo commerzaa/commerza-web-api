@@ -139,6 +139,13 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     const Availablefund = num(await scalar('affiliate', 'select coalesce(available_fund,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
     const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(tas.totalpayableamount),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where m1.sponserid = @liginid', { liginid }));
     const AvailableWithdrawallWallet = num(await scalar('affiliate', "select coalesce(sum(withdrawamount),0) from tbl_withdrawals where status = 'PAID' and plid = @plid", { plid: Plid }));
+    // Reselling Bonus: the live widget list comes from TBL_DASHBOARD_CONTENT, whose rows were not migrated. The retail-profit
+    // bonus table (bonus earned on resold orders) is the closest match in the schema.
+    const ResellingBonus = num(await scalar('affiliate', 'select coalesce(sum(bonusamount),0) from tbl_retailprofitbonusdetails where regno = @plid and coalesce(active::int, 1) = 1', { plid: Math.trunc(Plid) }));
+    // "Activation" on the legacy Profile Details card: package (kit) title and the price paid, e.g. "Free Activation (2949.0000)".
+    const act = (await query('affiliate', `select coalesce(k.title, 'Inactive Account') as title, m.kitprice
+      from member_master m left join kit_master k on k.kid = m.kid where m.regno = @plid limit 1`, { plid: Math.trunc(Plid) }))[0];
+    const activation = act ? (num(act.kitprice) > 0 ? `${act.title} (${num(act.kitprice).toFixed(4)})` : act.title) : '';
 
     // Member_Master.Get_member_details(Plid)
     const mrows = await query('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Math.trunc(Plid) });
@@ -153,6 +160,7 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       { name: 'Total Referral Bussiness', balance: TOTALREFERRALAMOUNT },
       { name: 'Income Total', balance: AvailableCommissionWallet + AvailableWithdrawallWallet },
       { name: 'Total Withdraw Amount', balance: AvailableWithdrawallWallet },
+      { name: 'Reselling Bonus', balance: ResellingBonus },
     ];
 
     if (MyCommunityMemberDetails.length === 0) {
@@ -163,6 +171,7 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       message: 'Success',
       widget,
       memberdetails: member_details1,
+      activation,
       kycsummary: KycTypenew,
       businessdetails: MyCommunityMemberDetails[0],
       rewardachivements: Rewardlist1,

@@ -29,7 +29,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/MyCommu
   if (username === null && parentid === null) {
     username = '';
     Plid = 1;
-  } else if (username === '' && parentid !== '') {
+  } else if (!username && parentid) {
     // Select Username from MEMBER_MASTER WHERE LOGINID='<parentid>'  (parameterised)
     const r = await db.queryOne(DB, 'select username from member_master where loginid = @parentid limit 1', { parentid });
     username = r ? Object.values(r)[0] : null;

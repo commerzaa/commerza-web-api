@@ -100,6 +100,10 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP;
     ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS refund_reference VARCHAR(120);
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS priority VARCHAR(20) NOT NULL DEFAULT 'normal';
     ALTER TABLE dbo.product_category
       ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';

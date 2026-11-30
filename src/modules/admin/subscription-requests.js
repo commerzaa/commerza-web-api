@@ -122,6 +122,8 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/subscri
     const TotalRecord = parseInt(rc === '' ? '0' : rc, 10);
     const TOTALUSD = outIntOf(rows, 'TotalUSD'); // int.Parse(v == "" ? "0" : v)
     ViewBag.TOTALUSD = TOTALUSD;
+    ViewBag.PayModes = await db.query(DB, 'select pmoid, paymode from tbl_paymode where status = 1 order by pmoid', {});
+    ViewBag.Packages = await db.query(DB, 'select subscriptionheading from tbl_subscriptionmaster where isactive = 1', {});
     ViewBag.CurrentPage = page;
     ViewBag.GridPageSize = MaxRows;
     ViewBag.TotalRecord = TotalRecord;
@@ -195,9 +197,9 @@ router.all(`/admin/${C}/verifyPayment{/:id}`, adminAuth, asyncHandler(async (req
     DataUtility.SqlParameter('@TASMID', cvtInt(tasmid)),
     DataUtility.SqlParameter('@REMARKS', remarks),
     DataUtility.SqlParameter('@IntResult', null, 'Output'),
-  ], '[Usp_PaymentManagement]');
+  ], 'cmz_adm_verify_payment'); // PORT-NOTE: Usp_PaymentManagement, only for an order that is still pending
   const Status = String(Result); // param[2].Value.ToString()
-  if (Status === '100') return res.json('100');
+  if (Status !== '1') return res.json(Status); // not verified: no confirmation SMS / e-mail
   const datetime = netLongDate(new Date());
   const Dt = await objdut.GetDataTableSP([DataUtility.SqlParameter('@TASMID', cvtInt(tasmid))], 'USP_GETSUBSCRIPTIONDETAILS');
   try {
@@ -256,6 +258,7 @@ router.all(`/admin/${C}/rejectPayment{/:id}`, adminAuth, asyncHandler(async (req
     DataUtility.SqlParameter('@remarks', remarks),
     DataUtility.SqlParameter('@IntResult', null, 'Output'),
   ], '[Usp_PaymentManagement1]');
+  if (Number(Result) !== 1) return res.json(Result); // not rejected: no SMS / e-mail
   const datetime = netLongDate(new Date());
   const Dt = await objdut.GetDataTableSP([DataUtility.SqlParameter('@TASMID', cvtInt(tasmid))], 'USP_GETSUBSCRIPTIONDETAILS');
   try {

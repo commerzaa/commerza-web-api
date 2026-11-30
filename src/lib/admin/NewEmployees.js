@@ -83,8 +83,7 @@ class NewEmployees extends Base {
           const cn = CompanyName === null || CompanyName === undefined ? '' : CompanyName;
           if (objEmp !== null) {
             // EMAIL
-            if (WelcomeEmail === null) throw new TypeError('Object reference not set to an instance of an object.');
-            if (Number(WelcomeEmail.email_send_status) === 1) {
+            if (WelcomeEmail !== null && Number(WelcomeEmail.email_send_status) === 1) {
               let MAILCONTENT = '';
               MAILCONTENT = WelcomeEmail.email_content; // eslint-disable-line no-unused-vars
               const DynamicMsg = 'Hello,' + toStr(Emp_Name) + '<br/>Your Login credentials here<br/>Employee Code: ' + toStr(Emp_Code) + '<br/>Password: ' + toStr(DecryptPassword) + '<br/>Login Url: ' + MailLoginURl + ' <br/><br/>Regards ' + cn + '';
@@ -92,8 +91,7 @@ class NewEmployees extends Base {
               fire(() => UtilityClass.SendEmailByApiSetting('', '', '', '', '', '', objEmp.Emp_Email.toLowerCase(), subject, DynamicMsg, null));
             }
             // SMS
-            if (WelcomeSMS === null) throw new TypeError('Object reference not set to an instance of an object.');
-            if (Number(WelcomeSMS.sms_send_status) === 1 && objEmp.Emp_Mobile !== '') {
+            if (WelcomeSMS !== null && Number(WelcomeSMS.sms_send_status) === 1 && objEmp.Emp_Mobile !== '') {
               const messg = 'Hello,' + toStr(Emp_Name) + '\nYour Login credentials here \nEmployee Code: ' + toStr(Emp_Code) + ' \nPassword: ' + toStr(DecryptPassword) + ' \nYour Login Url send on your registred email.\n\nRegards ' + cn + '';
               fire(() => UtilityClass.SendSMSWithAPI(objEmp.Emp_Mobile, messg, '1'));
             }
