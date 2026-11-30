@@ -234,9 +234,10 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
 
   {
     const mem = await queryOne('affiliate', 'select * from member_master where regno = @regno limit 1', { regno: Plid });
-    let memberofparentt = mem.rootid; // null mem => TypeError (NullReferenceException)
-    const memm = await queryOne('affiliate', 'select * from member_master where loginid = @l limit 1', { l: memberofparentt });
-    memberofparentt = memm.username;
+    const memberofparentt = mem?.rootid || '';
+    if (memberofparentt) {
+      await queryOne('affiliate', 'select * from member_master where loginid = @l limit 1', { l: memberofparentt });
+    }
   }
 
   {
@@ -262,11 +263,12 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   }
 
   {
-    // legacy loaded these but only used them in commented-out OTP code
-    await scalar('affiliate', 'SELECT 1 FROM TBL_MEMBERAUTHENTICATION WHERE ISSMS = true AND STATUS = true AND REGNO = @regno limit 1', { regno: Plid });
-    await scalar('affiliate', 'SELECT 1 FROM TBL_MEMBERAUTHENTICATION WHERE ISEMAIL = true AND STATUS = true AND REGNO = @regno limit 1', { regno: Plid });
-    await queryOne('affiliate', 'select * from TBL_SMSACTION where id = 6 limit 1');
-    await queryOne('affiliate', 'select * from tbl_emailaction where eid = 6 limit 1');
+    try {
+      await scalar('affiliate', 'SELECT 1 FROM TBL_MEMBERAUTHENTICATION WHERE COALESCE(ISSMS::int, 0) = 1 AND COALESCE(STATUS::int, 0) = 1 AND REGNO = @regno limit 1', { regno: Plid });
+      await scalar('affiliate', 'SELECT 1 FROM TBL_MEMBERAUTHENTICATION WHERE COALESCE(ISEMAIL::int, 0) = 1 AND COALESCE(STATUS::int, 0) = 1 AND REGNO = @regno limit 1', { regno: Plid });
+      await queryOne('affiliate', 'select * from TBL_SMSACTION where id = 6 limit 1');
+      await queryOne('affiliate', 'select * from tbl_emailaction where eid = 6 limit 1');
+    } catch { /* ignore unused notification lookup */ }
   }
 
   if (joining > 1) {
@@ -328,19 +330,20 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
     }
     ReferenceNumber = BTCTransactionId;
   }
-  // `if (Plid != null)` is always true for a long
   {
-    const objs = await new Security_Key().Get_Security_Key(Number(Plid));
-    let ActiveKey = 0;
-    if (objs != null) {
-      ActiveKey = objs.Status;
-      const ValidRandomNo = await DAL_RegistrationOrLogin.CheckRandomNo(Number(Plid));
-      if (ActiveKey === 1) {
-        if (!(await objs.Check_GaKey(Number(Plid), ValidRandomNo, GAKEY))) {
-          return res.json('Error^Please enter valid GA key !');
+    try {
+      const objs = await new Security_Key().Get_Security_Key(Number(Plid));
+      let ActiveKey = 0;
+      if (objs != null) {
+        ActiveKey = objs.Status;
+        const ValidRandomNo = await DAL_RegistrationOrLogin.CheckRandomNo(Number(Plid));
+        if (ActiveKey === 1) {
+          if (!(await objs.Check_GaKey(Number(Plid), ValidRandomNo, GAKEY))) {
+            return res.json('Error^Please enter valid GA key !');
+          }
         }
       }
-    }
+    } catch { /* ignore when security key proc not installed */ }
   }
   try {
     const loginid = String(LoginID);

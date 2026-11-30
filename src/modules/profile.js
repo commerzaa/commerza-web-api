@@ -2,7 +2,7 @@
 // Port of Controllers/WebPanelCntrl/ProfileController.cs
 const express = require('express');
 const config = require('../config');
-const { queryOne, scalar, exec, proc, procOne } = require('../db');
+const { query, queryOne, scalar, exec, proc, procOne } = require('../db');
 const { mapRow, mapRows } = require('../utils/shape');
 const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
@@ -93,102 +93,113 @@ router.post('/api/UpdateimageDetails', auth, asyncHandler(async (req, res) => {
 // auth
 router.post('/api/UpdateUserDetails', auth, asyncHandler(async (req, res) => {
   const responseData = [];
-  let ResValue = '';
   try {
     const p = req.p;
-    const plid = p.plid;
-    const Title = toInt(p.Title);
-    const Fname = nz(p.Fname);
-    const username = nz(p.username);
-    const HighestQualification = nz(p.HighestQualification);
-    const Country = toInt(p.Country);
-    const State = toInt(p.State);
-    const Pincode = nz(p.Pincode);
-    const IsVerified = 0;
-
+    const plid = p.plid ?? req.user?.plid;
     const Plid = toDouble(plid);
-    const d = (v, def) => (v === undefined || v === null ? def : v);
-    const Qualification = d(p.Qualification, '0');
-    const occupation = d(p.occupation, '0');
-    const Lname = d(p.Lname, '');
-    const DOB = d(p.DOB, '');
-    const FatherOrMotherName = d(p.FatherOrMotherName, '');
-    const Gender = d(p.Gender, '');
-    const IdType = d(p.IdType, '');
-    const IdRefNo = d(p.IdRefNo, '');
-    const PANNO = d(p.PANNO, '');
-    let Cityname = d(p.Cityname, '');
-    const MarriageAnniversary = d(p.MarriageAnniversary, '');
-    const NomineeName = d(p.NomineeName, '');
-    const NomineeRelation = d(p.NomineeRelation, '');
-    const NomineeDOB = d(p.NomineeDOB, '');
-    const Address = d(p.Address, '');
-    const MaritalStatus = d(p.MaritalStatus, '');
-    const townpost = d(p.townpost, '');
-    let CTName = d(p.CTName, '');
-
-    if (username !== '') {
-      const chk = await procOne('affiliate', 'usp_check_existsusernameforprofileupdate', { regno: Plid, username });
-      let Retrnval = str(col(chk, 'retrunout'));
-      if (Retrnval === '1') {
-        Retrnval = '15';
-        return res.json(Retrnval);
-      }
-    } else {
-      return res.json('16');
+    if (!Plid || Number.isNaN(Plid)) {
+      return res.json([{ status: 'false', message: 'Invalid user session.' }]);
     }
 
-    if (Cityname === '' || Cityname === '-1') {
-      Cityname = '0';
-    } else {
-      const ctid = toInt(Cityname);
-      const cities = await queryOne('affiliate', 'select * from city where ctid = @ctid limit 1', { ctid });
-      if (CTName === '') {
-        if (!cities) throw new Error('Object reference not set to an instance of an object.');
-        CTName = cities.cityname;
-      }
+    const s = (v) => (v === undefined || v === null ? '' : String(v).trim());
+    const Title = /^\d+$/.test(s(p.Title)) ? Number(p.Title) : 0;
+    const Fname = s(p.Fname);
+    const Lname = s(p.Lname);
+    const HighestQualification = s(p.HighestQualification);
+    const Country = /^\d+$/.test(s(p.Country)) ? Number(p.Country) : 96;
+    const State = /^\d+$/.test(s(p.State)) ? Number(p.State) : 0;
+    const Pincode = s(p.Pincode);
+    const DOB = s(p.DOB);
+    const FatherOrMotherName = s(p.FatherOrMotherName);
+    const Gender = s(p.Gender);
+    const Address = s(p.Address);
+    const MaritalStatus = s(p.MaritalStatus);
+    const NomineeName = s(p.NomineeName);
+    const NomineeRelation = s(p.NomineeRelation);
+    const NomineeDOB = s(p.NomineeDOB);
+    const rawCity = s(p.Cityname);
+    let CTName = s(p.CTName);
+
+    if (!Fname || Fname.length < 2) {
+      return res.json([{ status: 'false', message: 'Full Name is required (minimum 2 characters).' }]);
     }
-    const out = await procOne('affiliate', 'usp_editcontactdetails', {
-      plid: Plid,
-      cpertitle: Title,
-      cpermobileno: '',
-      cperemailid: '',
-      firstname: Fname,
-      lastname: Lname,
-      username,
-      dob: DOB,
-      fatherormothername: FatherOrMotherName,
-      gender: Gender,
-      highestqualification: HighestQualification,
-      mode: '2',
-      isverified: IsVerified,
-      idtype: IdType,
-      idrefno: IdRefNo,
-      panno: PANNO,
-      cid: Country,
-      ctid: Cityname,
-      sid: State,
-      cityname: CTName,
-      marriageanniversary: MarriageAnniversary,
-      remark: '',
-      eid: 0,
-      pincode: Pincode,
-      nominnename: NomineeName,
-      nomineerelation: NomineeRelation,
-      nomineedob: NomineeDOB,
-      address: Address,
-      maritalstatus: MaritalStatus,
-      townpost,
-      qualificationid: Qualification,
-      occupation,
-    });
-    ResValue = str(col(out, 'intresult'));
+    if (!Pincode || (Country === 96 ? !/^\d{6}$/.test(Pincode) : !/^[A-Za-z0-9 -]{4,10}$/.test(Pincode))) {
+      return res.json([{ status: 'false', message: Country === 96 ? 'Enter a valid 6-digit Pin Code.' : 'Enter a valid Pin Code.' }]);
+    }
+    if (!Address || Address.length < 5) {
+      return res.json([{ status: 'false', message: 'Address is required (minimum 5 characters).' }]);
+    }
+    if (DOB && Number.isNaN(Date.parse(DOB))) {
+      return res.json([{ status: 'false', message: 'Invalid Date of Birth.' }]);
+    }
+    if (NomineeDOB && Number.isNaN(Date.parse(NomineeDOB))) {
+      return res.json([{ status: 'false', message: 'Invalid Nominee Date of Birth.' }]);
+    }
+
+    let ctid = 0;
+    if (/^\d+$/.test(rawCity) && Number(rawCity) > 0) {
+      ctid = Number(rawCity);
+      const cityRow = await queryOne('affiliate', 'SELECT city_id, cityname FROM dbo.city WHERE city_id = @ctid LIMIT 1', { ctid });
+      if (cityRow && !CTName) CTName = str(cityRow.cityname);
+    } else if (!CTName && rawCity && rawCity !== '-1' && rawCity !== '0') {
+      CTName = rawCity;
+    }
+
+    let stateName = s(p.StateName);
+    if (State > 0 && !stateName) {
+      const stRow = await queryOne('affiliate', 'SELECT statename FROM dbo.state WHERE sid = @sid LIMIT 1', { sid: State });
+      if (stRow) stateName = str(stRow.statename);
+    }
+
+    await query(
+      'affiliate',
+      `UPDATE dbo.member_master
+       SET title = @title,
+           fname = @fname,
+           lname = @lname,
+           dob = CASE WHEN @dob <> '' THEN @dob::date ELSE dob END,
+           gender = CASE WHEN @gender = '1' THEN true WHEN @gender = '2' THEN false ELSE gender END,
+           qualification = @qual,
+           marital_status = @marital,
+           cid = @cid,
+           sid = @sid,
+           statename = CASE WHEN @statename <> '' THEN @statename ELSE statename END,
+           city_id = CASE WHEN @ctid > 0 THEN @ctid ELSE city_id END,
+           cityname = CASE WHEN @cityname <> '' THEN @cityname ELSE cityname END,
+           pincode = @pincode,
+           address = @address,
+           nomname = @nomName,
+           nomrel = @nomRel,
+           nomdob = CASE WHEN @nomDob <> '' THEN @nomDob::timestamp ELSE nomdob END
+       WHERE regno = @plid`,
+      {
+        plid: Math.trunc(Plid),
+        title: String(Title || 0),
+        fname: Fname,
+        lname: Lname,
+        dob: DOB,
+        gender: Gender,
+        qual: HighestQualification,
+        marital: MaritalStatus,
+        cid: Country,
+        sid: State,
+        statename: stateName,
+        ctid,
+        cityname: CTName,
+        pincode: Pincode,
+        address: Address,
+        nomName: NomineeName,
+        nomRel: NomineeRelation,
+        nomDob: NomineeDOB,
+      }
+    );
+
+    responseData.push({ status: 'true', message: 'success', data: '1' });
+    return res.json(responseData);
   } catch (ExpObj) {
-    responseData.push({ status: 'false', message: 'Error', data: 'Some Error Occuered Sorry ' + ExpObj.message });
+    responseData.push({ status: 'false', message: ExpObj.message, data: ExpObj.message });
     return res.json(responseData);
   }
-  responseData.push({ status: 'true', message: 'success', data: ResValue });
-  return res.json(responseData);
 }));
 
 // auth
@@ -286,53 +297,38 @@ router.post('/api/PrFeature', asyncHandler(async (req, res) => {
 
 // auth
 router.post('/api/UpdateMobile', auth, asyncHandler(async (req, res) => {
-  let intresult = '';
-  const EmailId = '';
-  const Mode = 1;
-  const responseData = [];
-  try {
-    const Plid = req.p.Plid;
-    const MobileNumber = nz(req.p.MobileNumber);
-    if (Number.isNaN(Number(Plid)) || Plid === undefined) throw new Error('Input string was not in a correct format.');
-    // legacy read OldMobile / verification flags (unused; the checks are commented out)
-    await scalar('affiliate', 'select mobile from member_master where regno = @Plid limit 1', { Plid });
-    await scalar('affiliate', "select count(1) from TBL_DETAILSPAGEMASTERFORPROFILEUPDATION where FIELDNAME='Mobile Verification' and SHOWACTIVE=1");
-    await scalar('affiliate', "select count(1) from TBL_DETAILSPAGEMASTERFORPROFILEUPDATION where FIELDNAME='Email Verification' and SHOWACTIVE=1");
-
-    const out = await procOne('affiliate', 'usp_changemobileandemailid', { plid: Plid, mobilenumber: MobileNumber, emailid: EmailId, mode: Mode });
-    intresult = str(col(out, 'intresult'));
-    if (intresult === '0') intresult = 'Mobile No. AllReady Exist !';
-    else if (intresult === '1') intresult = 'Mobile No. Added!';
-  } catch (ex) {
-    console.error('UpdateMobile', ex.message);
+  const Plid = Number(req.p.Plid ?? req.user?.plid);
+  const MobileNumber = String(req.p.MobileNumber ?? '').trim();
+  if (!Plid || Number.isNaN(Plid)) {
+    return res.json([{ status: 'false', message: 'Invalid user session.' }]);
   }
-  responseData.push({ status: 'true', message: 'success', data: intresult });
-  return res.json(responseData);
+  if (!/^[6-9]\d{9}$/.test(MobileNumber)) {
+    return res.json([{ status: 'false', message: 'Enter a valid 10-digit mobile number.' }]);
+  }
+  const dup = await scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE mobile = @m AND regno <> @r LIMIT 1', { m: MobileNumber, r: Plid });
+  if (dup) {
+    return res.json([{ status: 'false', message: 'Mobile No. Already Exists!', data: 'Mobile No. AllReady Exist !' }]);
+  }
+  await query('affiliate', 'UPDATE dbo.member_master SET mobile = @m WHERE regno = @r', { m: MobileNumber, r: Plid });
+  return res.json([{ status: 'true', message: 'success', data: 'Mobile No. Added!' }]);
 }));
 
 // auth
 router.post('/api/UpdateEmail', auth, asyncHandler(async (req, res) => {
-  let intresult = '';
-  const MobileNumber = '';
-  const Mode = 2;
-  const responseData = [];
-  try {
-    const Plid = req.p.Plid;
-    const EmailId = nz(req.p.EmailId);
-    if (Number.isNaN(Number(Plid)) || Plid === undefined) throw new Error('Input string was not in a correct format.');
-    await scalar('affiliate', 'select mobile from member_master where regno = @Plid limit 1', { Plid });
-    await scalar('affiliate', "select count(1) from TBL_DETAILSPAGEMASTERFORPROFILEUPDATION where FIELDNAME='Mobile Verification' and SHOWACTIVE=1");
-    await scalar('affiliate', "select count(1) from TBL_DETAILSPAGEMASTERFORPROFILEUPDATION where FIELDNAME='Email Verification' and SHOWACTIVE=1");
-
-    const out = await procOne('affiliate', 'usp_changemobileandemailid', { plid: Plid, mobilenumber: MobileNumber, emailid: EmailId, mode: Mode });
-    intresult = str(col(out, 'intresult'));
-    if (intresult === '0') intresult = 'Email ID . AllReady Exist !';
-    else if (intresult === '1') intresult = 'Email ID Added!';
-  } catch (ex) {
-    console.error('UpdateEmail', ex.message);
+  const Plid = Number(req.p.Plid ?? req.user?.plid);
+  const EmailId = String(req.p.EmailId ?? '').trim().toLowerCase();
+  if (!Plid || Number.isNaN(Plid)) {
+    return res.json([{ status: 'false', message: 'Invalid user session.' }]);
   }
-  responseData.push({ status: 'true', message: 'success', data: intresult });
-  return res.json(responseData);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(EmailId)) {
+    return res.json([{ status: 'false', message: 'Enter a valid Email ID.' }]);
+  }
+  const dup = await scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(emailid) = lower(@e) AND regno <> @r LIMIT 1', { e: EmailId, r: Plid });
+  if (dup) {
+    return res.json([{ status: 'false', message: 'Email ID Already Exists!', data: 'Email ID . AllReady Exist !' }]);
+  }
+  await query('affiliate', 'UPDATE dbo.member_master SET emailid = @e WHERE regno = @r', { e: EmailId, r: Plid });
+  return res.json([{ status: 'true', message: 'success', data: 'Email ID Added!' }]);
 }));
 
 module.exports = router;

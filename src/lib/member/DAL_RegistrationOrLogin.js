@@ -34,12 +34,47 @@ const pad = (n) => String(n).padStart(2, '0');
 async function Login_Check(LoginID, Password, ip, Loginfrom = 1) {
   try {
     let ObjLogin = null;
-    if (Loginfrom === 1) {
+    try {
       ObjLogin = await db.procOne('affiliate', 'usp_portallogin_m', { username: LoginID, password: Password, ipaddress: ip });
-    } else {
-      ObjLogin = await db.procOne('affiliate', 'usp_portallogin_m', { username: LoginID, password: Password, ipaddress: ip });
+    } catch {
+      ObjLogin = null;
     }
-    return mapRow(ObjLogin, Login);
+    if (ObjLogin) return mapRow(ObjLogin, Login);
+
+    // Direct PostgreSQL fallback when usp_portallogin_m is not installed
+    const id = String(LoginID || '').trim();
+    const pw = String(Password || '').trim();
+    const plainPw = (() => {
+      try { return UtilityClass.Decryptword(pw) || pw; } catch { return pw; }
+    })();
+    if (!id || !pw) return null;
+
+    const row = await db.queryOne(
+      'affiliate',
+      `SELECT mm.regno AS "Plid", 0 AS "Pmid", 0 AS "Smdid",
+              mm.loginid AS "LoginID", COALESCE(NULLIF(mm.username, ''), mm.loginid) AS "UserName",
+              TRIM(CONCAT(COALESCE(mm.fname, ''), ' ', COALESCE(mm.lname, ''))) AS "Name",
+              COALESCE(mm.cid, 96) AS "Cid",
+              COALESCE(mm.mobile, '') AS "MOBILE",
+              COALESCE(mm.emailid, '') AS "EMAILID",
+              ''::text AS "SecretCode"
+       FROM dbo.member_master mm
+       JOIN dbo.member_login ml ON ml.regno = mm.regno
+       WHERE COALESCE(ml.status, true) = true
+         AND (
+           lower(mm.loginid) = lower(@id)
+           OR lower(COALESCE(mm.username, '')) = lower(@id)
+           OR mm.mobile = @id
+           OR lower(COALESCE(mm.emailid, '')) = lower(@id)
+         )
+         AND (
+           convert_from(ml.password, 'UTF8') = @pw
+           OR convert_from(ml.password, 'UTF8') = @plainPw
+         )
+       LIMIT 1`,
+      { id, pw, plainPw }
+    );
+    return row ? mapRow(row, Login) : null;
   } catch (Exp) {
     return null;
   }
@@ -76,33 +111,127 @@ async function Registration(SponsorID, Email, password, currency, country, usern
     if (SponsorID === null || SponsorID === undefined) { SponsorID = ''; }
     let IntOutPutResult = '';
 
-    const row = await db.procOne('affiliate', 'usp_membermaster', {
-      email: Email.trim().toString().toLowerCase(),
-      password: password.trim().toString(),
-      username: username.trim().toString(),
-      sponsor: SponsorID.trim().toString(),
-      ipaddress: ip_address,
-      mobile: MobileNo.trim().toString(),
-      parentid: ParentID.trim().toString(),
-      side,
-      fname: FullName.trim().toString(),
-      lname: Lastname.trim().toString(),
-      cid: Country,
-      sid: State,
-      ctid: Ctid,
-      cityname: Cityname.trim().toString(),
-      statename: StateName.trim().toString(),
-      forrederral: chkreffval,
-      gender: Gender,
-      dob: DOB,
-      noofjoin,
-      pincode: Pincode,
-      epinnumber: CouponCode.trim().toString(),
-      address: Address,
-      panno: pancard,
-      title: Title,
-      maritalstaus: MaritalStatus,
-    });
+    if (!username) { username = ''; }
+    if (!Email) { Email = ''; }
+    if (!ParentID) { ParentID = ''; }
+    if (!Lastname) { Lastname = ''; }
+    if (!Cityname) { Cityname = ''; }
+    if (!StateName) { StateName = ''; }
+    if (!CouponCode) { CouponCode = ''; }
+    if (!Address) { Address = ''; }
+    if (!pancard) { pancard = ''; }
+    if (!MaritalStatus) { MaritalStatus = ''; }
+    if (!DOB) { DOB = ''; }
+
+    let row = null;
+    try {
+      row = await db.procOne('affiliate', 'usp_membermaster', {
+        email: Email.trim().toString().toLowerCase(),
+        password: password.trim().toString(),
+        username: username.trim().toString(),
+        sponsor: SponsorID.trim().toString(),
+        ipaddress: ip_address,
+        mobile: MobileNo.trim().toString(),
+        parentid: ParentID.trim().toString(),
+        side,
+        fname: FullName.trim().toString(),
+        lname: Lastname.trim().toString(),
+        cid: Country,
+        sid: State,
+        ctid: Ctid,
+        cityname: Cityname.trim().toString(),
+        statename: StateName.trim().toString(),
+        forrederral: chkreffval,
+        gender: Gender,
+        dob: DOB,
+        noofjoin,
+        pincode: Pincode,
+        epinnumber: CouponCode.trim().toString(),
+        address: Address,
+        panno: pancard,
+        title: Title,
+        maritalstaus: MaritalStatus,
+      });
+    } catch {
+      row = null;
+    }
+
+    if (!row) {
+      const cleanEmail = Email.trim().toLowerCase();
+      const cleanMobile = String(MobileNo || '').trim();
+      const cleanPan = String(pancard || '').trim();
+      if (cleanMobile && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE mobile = @m LIMIT 1', { m: cleanMobile })) {
+        return 'Mobile No. Allready Exists !';
+      }
+      if (cleanEmail && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(emailid) = lower(@e) LIMIT 1', { e: cleanEmail })) {
+        return 'Email ID Allready Exists !';
+      }
+      if (cleanPan && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(panno) = lower(@p) LIMIT 1', { p: cleanPan })) {
+        return 'Pan No. Allready Exists !';
+      }
+
+      const cleanUsername = String(username || '').trim();
+      if (cleanUsername && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(username) = lower(@u) LIMIT 1', { u: cleanUsername })) {
+        return 'Username Allready Exists !';
+      }
+
+      const nextRegno = await db.scalar('affiliate', 'SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
+      const regnoNum = Number(nextRegno);
+      let loginId = '';
+      for (let seq = 1; seq <= 99999; seq++) {
+        const cand = 'CO' + String(seq).padStart(5, '0');
+        const taken = await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
+        if (!taken) { loginId = cand; break; }
+      }
+      if (!loginId) loginId = `CO${String(regnoNum).padStart(5, '0')}`;
+      const finalUsername = cleanUsername || loginId;
+      const plainPw = (() => {
+        try { return UtilityClass.Decryptword(password.trim()) || password.trim(); } catch { return password.trim(); }
+      })();
+      const tPass = UtilityClass.Encryptword('1234') || '1234';
+      const introRow = SponsorID.trim()
+        ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
+        : null;
+      const introRegno = introRow ? Number(introRow.regno) : 0;
+      const parentRow = ParentID.trim()
+        ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@p) OR lower(username) = lower(@p) OR regno::text = @p LIMIT 1', { p: ParentID.trim() })
+        : null;
+      const parentRegno = parentRow ? Number(parentRow.regno) : introRegno;
+
+      await db.tx('affiliate', async (t) => {
+        await t.query(
+          `INSERT INTO dbo.member_master
+             (regno, loginid, username, fname, lname, mobile, emailid, address, city_id, cityname, statename, pincode, cid, sid, introregno, parentregno, side, regdate, doc, active, status)
+           VALUES
+             (@regno, @loginid, @username, @fname, @lname, @mobile, @email, @address, @ctid, @cityname, @statename, @pincode, @cid, @sid, @intro, @parent, @side, NOW(), NOW(), true, true)`,
+          {
+            regno: regnoNum,
+            loginid: loginId,
+            username: finalUsername,
+            fname: FullName.trim(),
+            lname: Lastname.trim(),
+            mobile: cleanMobile,
+            email: cleanEmail,
+            address: Address.trim(),
+            ctid: Number(Ctid) || 0,
+            cityname: Cityname.trim(),
+            statename: StateName.trim(),
+            pincode: String(Pincode || '').trim(),
+            cid: Number(Country) || 96,
+            sid: Number(State) || 0,
+            intro: introRegno,
+            parent: parentRegno,
+            side: String(side || '').toLowerCase() === 'right' || String(side) === '2' ? 2 : 1,
+          }
+        );
+        await t.query(
+          `INSERT INTO dbo.member_login (regno, loginid, password, tpassword, lastlogin, islogin, status, isverify)
+           VALUES (@regno, @loginid, @password, @tpassword, NOW(), false, true, true)`,
+          { regno: regnoNum, loginid: loginId, password: password.trim(), tpassword: tPass }
+        );
+      });
+      return `success^${regnoNum}^${loginId}^${plainPw}`;
+    }
     const resultVal = out(row, 'result');
     if (resultVal === null || resultVal === undefined) throw NRE();
     IntOutPutResult = String(resultVal);

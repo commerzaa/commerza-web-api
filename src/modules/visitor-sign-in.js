@@ -81,21 +81,24 @@ router.post('/api/MemberSignIn', asyncHandler(async (req, res) => {
 
     await MemberLOGINLOG(LoginID, Password, ip, 'Success');
     // legacy: transids is always "0" so the security key lookup always runs
-    const objs = await new Security_Key().Get_Security_Key(ObjLogin.Plid);
+    let objs = null;
+    try {
+      objs = await new Security_Key().Get_Security_Key(ObjLogin.Plid);
+    } catch {
+      objs = null;
+    }
     if (objs) {
       objs.plid = parseInt(ObjLogin.Plid, 10);
-      // legacy built a "2^loginid^password" string here which was never used / returned
     }
     // legacy loaded the member menu rights into an unused local
-    await proc('affiliate', 'usp_pickadminuserrights_memberpanel', { empid: 1, plid: ObjLogin.Plid });
+    await proc('affiliate', 'usp_pickadminuserrights_memberpanel', { empid: 1, plid: ObjLogin.Plid }).catch(() => []);
 
-    const data = await queryOne('shopping', 'select * from tbl_customerlogin where username = @username limit 1', { username: ObjLogin.UserName });
-    if (!data) throw new Error('Object reference not set to an instance of an object.');
-    shoppingPLID = str(col(data, 'clid'));
-    shoppingLoginID = col(data, 'loginid');
+    const data = await queryOne('shopping', 'select * from tbl_customerlogin where username = @username limit 1', { username: ObjLogin.UserName }).catch(() => null);
+    shoppingPLID = data ? str(col(data, 'clid')) : '';
+    shoppingLoginID = data ? col(data, 'loginid') : ObjLogin.LoginID;
 
     // user authenticates against the affiliate member table => userType 'member'
-    const token = signToken({ plid: ObjLogin.Plid, userName: ObjLogin.UserName, userType: 'member', clid: col(data, 'clid') });
+    const token = signToken({ plid: ObjLogin.Plid, userName: ObjLogin.UserName, userType: 'member', clid: data ? col(data, 'clid') : ObjLogin.Plid });
     return res.json({
       status: 'true',
       data: ObjLogin,
@@ -164,7 +167,7 @@ router.post('/api/SignUpNow', asyncHandler(async (req, res) => {
     if (Result.toLowerCase() === 'success') {
       const a = str(IntOutPutResult).trim().split('^');
       if (a.length < 4) throw new Error('Index was outside the bounds of the array.');
-      const istoken = await SaveToken(a[1], fcmToken);
+      const istoken = await SaveToken(a[1], fcmToken).catch(() => false);
       const resArr = [{ message: a[0], REGNO: a[1], username: a[2], password: a[3], istokensave: istoken }];
       // REGNO of a freshly registered member is its plid
       const token = signToken({ plid: /^\d+$/.test(a[1]) ? Number(a[1]) : a[1], userName: a[2], userType: 'member' });
@@ -242,11 +245,21 @@ router.post('/api/BINDSTATEONCID', asyncHandler(async (req, res) => {
 }));
 
 // public
-router.post('/api/BindCITy', asyncHandler(async (req, res) => {
+router.post('/api/BindDistrict', asyncHandler(async (req, res) => {
   const SID = toInt(req.p.SID);
   const rows = await query('affiliate',
-    'select ctid, cid, sid, cityname, active from city where sid = @SID and active = true order by cityname', { SID });
-  return res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'CITYNAME', 'ACTIVE']));
+    'select did, cid, sid, districtname, active from district where sid = @SID and active = true order by districtname', { SID });
+  return res.json(mapRows(rows, ['DID', 'CID', 'SID', 'DISTRICTNAME', 'ACTIVE']));
+}));
+
+// public
+router.post('/api/BindCITy', asyncHandler(async (req, res) => {
+  const SID = toInt(req.p.SID);
+  const DID = toInt(req.p.DID);
+  const rows = DID > 0
+    ? await query('affiliate', 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where did = @DID and active = true order by cityname', { DID })
+    : await query('affiliate', 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where sid = @SID and active = true order by cityname', { SID });
+  return res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'DID', 'CITYNAME', 'PINCODE', 'ACTIVE']));
 }));
 
 // auth

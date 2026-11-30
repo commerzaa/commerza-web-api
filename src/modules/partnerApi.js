@@ -222,6 +222,497 @@ router.post('/api/partner/register', authLimiter, asyncHandler(async (req, res) 
   });
 }));
 
+const activationOtpStore = new Map();
+
+function storeActivationOtp(key, otp) {
+  activationOtpStore.set(String(key).toLowerCase(), {
+    otp: String(otp),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+}
+
+function verifyActivationOtp(key, otp) {
+  const entry = activationOtpStore.get(String(key).toLowerCase());
+  if (!entry) return false;
+  if (Date.now() > entry.expiresAt) {
+    activationOtpStore.delete(String(key).toLowerCase());
+    return false;
+  }
+  return entry.otp === String(otp).trim();
+}
+
+async function findAffiliateMember(identifier) {
+  const id = String(identifier || '').trim();
+  if (!id) return null;
+  return db.queryOne(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
+            mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
+            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.active, mm.status
+     FROM dbo.member_master mm
+     WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
+        OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
+        OR mm.regno::text = @id
+        OR trim(COALESCE(mm.mobile, '')) = @id
+        OR lower(trim(COALESCE(mm.emailid, ''))) = lower(@id)
+     LIMIT 1`,
+    { id }
+  );
+}
+
+async function evaluateMemberEligibility(m) {
+  if (!m) {
+    return {
+      profilePercent: 0,
+      profileComplete: false,
+      missingProfileFields: ['Member account'],
+      kycComplete: false,
+      eligibleForPartner: false,
+    };
+  }
+  const checks = [
+    ['Full Name', Boolean(String(m.fname || '').trim())],
+    ['Mobile No.', Boolean(String(m.mobile || '').trim())],
+    ['Email ID', Boolean(String(m.emailid || '').trim())],
+    ['Address', Boolean(String(m.address || '').trim())],
+    ['City', Boolean(String(m.cityname || '').trim())],
+    ['State', Boolean(String(m.statename || '').trim())],
+    ['Pin Code', Boolean(String(m.pincode || '').trim())],
+    ['Date of Birth', Boolean(m.dob)],
+  ];
+  const filled = checks.filter(([, ok]) => ok).length;
+  const missingProfileFields = checks.filter(([, ok]) => !ok).map(([label]) => label);
+  const profilePercent = Math.round((filled / checks.length) * 100);
+  const profileComplete = filled === checks.length;
+
+  let kycRow = null;
+  try {
+    kycRow = await db.queryOne(
+      'affiliate',
+      'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      { r: Number(m.regno) }
+    );
+  } catch { kycRow = null; }
+
+  const kycComplete = Boolean(
+    m.kycstatus === true ||
+    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
+    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true || ((kycRow.idfruntimgno || kycRow.pcidno) && kycRow.bankname)))
+  );
+
+  return {
+    profilePercent,
+    profileComplete,
+    missingProfileFields,
+    kycComplete,
+    eligibleForPartner: profileComplete && kycComplete,
+  };
+}
+
+router.post('/api/partner/search-affiliates', asyncHandler(async (req, res) => {
+  const q = String(req.body?.q || '').trim();
+  if (q.length < 2) return res.json({ status: 'true', items: [] });
+  const rows = await db.query(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid
+     FROM dbo.member_master mm
+     WHERE lower(COALESCE(mm.loginid, '')) LIKE lower(@like)
+        OR lower(COALESCE(mm.fname, '')) LIKE lower(@like)
+        OR lower(COALESCE(mm.emailid, '')) LIKE lower(@like)
+        OR COALESCE(mm.mobile, '') LIKE @like
+     ORDER BY mm.regno ASC
+     LIMIT 8`,
+    { like: `%${q}%` }
+  );
+  res.json({
+    status: 'true',
+    items: rows.map((m) => ({
+      affiliateId: String(m.loginid || m.username || `CO${m.regno}`).trim(),
+      fullName: [m.fname, m.lname].filter(Boolean).join(' ').trim(),
+      mobile: String(m.mobile || '').trim(),
+      email: String(m.emailid || '').trim(),
+    })),
+  });
+}));
+
+router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
+  const identifier = String(req.body?.identifier || req.body?.email || req.body?.mobile || req.body?.affiliateId || '').trim();
+  if (!identifier) return res.status(400).json({ status: 'false', found: false, message: 'Affiliate ID, Mobile, or Email is required' });
+  const m = await findAffiliateMember(identifier);
+  if (!m) {
+    return res.json({ status: 'false', found: false, message: 'No Member account found for this detail.' });
+  }
+
+  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
+  const [existing, eligibility] = await Promise.all([
+    db.queryOne(
+      DB,
+      `SELECT pl.plid, pl.pmid, pm.isverified, pm.companydesc
+       FROM portal_login pl
+       LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+       WHERE lower(trim(COALESCE(pl.loginid, ''))) = lower(@login)
+          OR (@email <> '' AND lower(trim(COALESCE(pl.emailid, ''))) = lower(@email))
+          OR (@phone <> '' AND trim(COALESCE(pl.phone, '')) = @phone)
+       LIMIT 1`,
+      { login: loginId, email: String(m.emailid || '').trim(), phone: String(m.mobile || '').trim() }
+    ),
+    evaluateMemberEligibility(m),
+  ]);
+
+  res.json({
+    status: 'true',
+    found: true,
+    affiliateId: loginId,
+    fullName: [m.fname, m.lname].filter(Boolean).join(' ').trim(),
+    mobile: String(m.mobile || '').trim(),
+    email: String(m.emailid || '').trim(),
+    cityName: String(m.cityname || '').trim(),
+    stateName: String(m.statename || '').trim(),
+    pincode: String(m.pincode || '').trim(),
+    isActivated: Boolean(existing && Number(existing.isverified || 0) === 1),
+    businessType: existing?.companydesc || 'Seller',
+    ...eligibility,
+  });
+}));
+
+router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async (req, res) => {
+  const affiliateId = String(req.body?.affiliateId || '').trim();
+  const mobile = String(req.body?.mobile || '').trim();
+  const email = String(req.body?.email || '').trim();
+  const lookupKey = affiliateId || email || mobile;
+  if (!lookupKey) return res.status(400).json({ status: 'false', message: 'Affiliate ID, Email ID, or Mobile No. is required' });
+
+  const m = await findAffiliateMember(lookupKey);
+  if (!m) {
+    return res.status(400).json({
+      status: 'false',
+      message: 'Only registered Members can activate a Partner account. Please register as a Member first.',
+    });
+  }
+
+  const eligibility = await evaluateMemberEligibility(m);
+  if (!eligibility.eligibleForPartner) {
+    const reasons = [];
+    if (!eligibility.profileComplete) {
+      reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
+    }
+    if (!eligibility.kycComplete) {
+      reasons.push('KYC details are not completed');
+    }
+    return res.status(400).json({
+      status: 'false',
+      code: 'PROFILE_OR_KYC_INCOMPLETE',
+      ...eligibility,
+      message: `Cannot send OTP: ${reasons.join(' and ')}. Complete your Member Profile (100%) and KYC first.`,
+    });
+  }
+
+  const targetEmail = email || String(m.emailid || '').trim();
+  if (!targetEmail) {
+    return res.status(400).json({ status: 'false', message: 'Email ID is required to send Email OTP' });
+  }
+
+  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
+  storeActivationOtp(loginId, otp);
+  storeActivationOtp(targetEmail, otp);
+
+  let emailSent = false;
+  try {
+    const SendMail = require('../lib/SendMail');
+    const mailRes = await SendMail.Send(
+      Number(m.regno || 0),
+      '',
+      targetEmail,
+      '',
+      '',
+      'Commerzaa Business Account Activation OTP',
+      `<p>Hello ${[m.fname, m.lname].filter(Boolean).join(' ') || loginId},</p>
+       <p>Your OTP to activate your Commerzaa Business Account (<strong>${loginId}</strong>) is: <strong style="font-size:18px;">${otp}</strong></p>
+       <p>This OTP is valid for 10 minutes.</p>`,
+      'Commerzaa'
+    );
+    emailSent = mailRes === 's';
+  } catch { /* fallback to devOtp in non-production when SMTP is not configured */ }
+
+  res.json({
+    status: 'true',
+    email: targetEmail,
+    emailSent,
+    message: `Email OTP sent to ${targetEmail}.`,
+    ...(config.env !== 'production' ? { devOtp: otp } : {}),
+  });
+}));
+
+router.post('/api/partner/verify-activation-otp', authLimiter, asyncHandler(async (req, res) => {
+  const affiliateId = String(req.body?.affiliateId || '').trim();
+  const mobile = String(req.body?.mobile || '').trim();
+  const email = String(req.body?.email || '').trim();
+  const otp = String(req.body?.otp || '').trim();
+  if (!otp) return res.status(400).json({ status: 'false', verified: false, message: 'OTP is required' });
+
+  const m = await findAffiliateMember(affiliateId || email || mobile);
+  const otpKeyLogin = m ? String(m.loginid || m.username || `CO${m.regno}`).trim() : '';
+  const ok = (otpKeyLogin && verifyActivationOtp(otpKeyLogin, otp)) || (email && verifyActivationOtp(email, otp));
+  if (!ok) {
+    return res.status(400).json({ status: 'false', verified: false, message: 'Invalid or expired OTP' });
+  }
+  res.json({ status: 'true', verified: true, message: 'Email OTP verified! You can now set your Password.' });
+}));
+
+router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const businessType = String(req.body?.businessType || 'Seller').trim();
+  const affiliateId = String(req.body?.affiliateId || '').trim();
+  const mobile = String(req.body?.mobile || '').trim();
+  const email = String(req.body?.email || '').trim();
+  const otp = String(req.body?.otp || '').trim();
+  const password = String(req.body?.password || '');
+  const confirmPassword = String(req.body?.confirmPassword || '');
+
+  if ((!affiliateId && !email && !mobile) || !otp || !password) {
+    return res.status(400).json({ status: 'false', message: 'Affiliate ID / Email, OTP and Password are required' });
+  }
+  if (password.length < 6) {
+    return res.status(400).json({ status: 'false', message: 'Password must be at least 6 characters' });
+  }
+  if (confirmPassword && password !== confirmPassword) {
+    return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
+  }
+
+  const m = await findAffiliateMember(affiliateId || email || mobile);
+  if (!m) {
+    return res.status(400).json({
+      status: 'false',
+      message: 'Member account not found. Only verified Members can create a Partner login.',
+    });
+  }
+
+  const eligibility = await evaluateMemberEligibility(m);
+  if (!eligibility.eligibleForPartner) {
+    const reasons = [];
+    if (!eligibility.profileComplete) {
+      reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
+    }
+    if (!eligibility.kycComplete) {
+      reasons.push('KYC details are not completed');
+    }
+    return res.status(400).json({
+      status: 'false',
+      code: 'PROFILE_OR_KYC_INCOMPLETE',
+      ...eligibility,
+      message: `Partner login cannot be created: ${reasons.join(' and ')}.`,
+    });
+  }
+
+  const otpKeyLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
+  const otpValid = verifyActivationOtp(otpKeyLogin, otp) || (email && verifyActivationOtp(email, otp));
+  if (!otpValid) {
+    return res.status(400).json({ status: 'false', message: 'Invalid or expired OTP' });
+  }
+  activationOtpStore.delete(otpKeyLogin.toLowerCase());
+  if (email) activationOtpStore.delete(email.toLowerCase());
+
+  const encPw = Encryptword(password) || password;
+
+  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
+  const mEmail = email || String(m.emailid || '').trim();
+  const mPhone = mobile || String(m.mobile || '').trim();
+  const mName = [m.fname, m.lname].filter(Boolean).join(' ').trim() || loginId;
+  const mAddress = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
+  const mPincode = String(m.pincode || '').trim();
+
+  const account = await db.tx(DB, async (t) => {
+    const existing = await t.queryOne(
+      `SELECT pl.plid, pl.pmid
+       FROM portal_login pl
+       WHERE lower(pl.loginid) = lower(@login)
+          OR (@email <> '' AND lower(pl.emailid) = lower(@email))
+          OR (@phone <> '' AND pl.phone = @phone)
+       LIMIT 1`,
+      { login: loginId, email: mEmail, phone: mPhone }
+    );
+
+    if (existing) {
+      await t.query(
+        `UPDATE portal_login
+         SET loginid = @login, username = @login, password = @pw, phone = @phone, emailid = @email,
+             active = true, isactive = true, ismerchantpanelaccepted = 1
+         WHERE plid = @plid`,
+        { plid: existing.plid, login: loginId, pw: encPw, phone: mPhone, email: mEmail }
+      );
+      await t.query(
+        `UPDATE portal_master
+         SET isverified = 1, active = true, companydesc = @btype,
+             mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
+             comemailid = COALESCE(NULLIF(@email, ''), comemailid)
+         WHERE pmid = @pmid`,
+        { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
+      );
+      return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
+    }
+
+    const nextPmid = await t.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master');
+    const nextPlid = await t.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login');
+    const refCode = `CMZ-P${nextPmid}`;
+
+    await t.query(
+      `INSERT INTO portal_master
+        (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
+       VALUES
+        (@pmid, @companyName, @phone, @address, @pincode, true, @areaName, @btype, @email, 1, NOW())`,
+      {
+        pmid: nextPmid,
+        companyName: mName,
+        phone: mPhone,
+        address: mAddress,
+        pincode: mPincode,
+        areaName: String(m.cityname || ''),
+        btype: businessType,
+        email: mEmail,
+      }
+    );
+
+    await t.query(
+      `INSERT INTO portal_login
+        (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
+         referalcode, ismerchantpanelaccepted, doc)
+       VALUES
+        (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
+         @refCode, 1, NOW())`,
+      {
+        plid: nextPlid,
+        pmid: nextPmid,
+        login: loginId,
+        pw: encPw,
+        fname: String(m.fname || loginId),
+        lname: String(m.lname || ''),
+        phone: mPhone,
+        email: mEmail,
+        refCode,
+      }
+    );
+
+    await t.query(
+      `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
+       VALUES (@pmid, @pincode)
+       ON CONFLICT (pmid) DO NOTHING`,
+      { pmid: nextPmid, pincode: mPincode }
+    );
+
+    return { plid: Number(nextPlid), pmid: Number(nextPmid) };
+  });
+
+  const session = await createSession({
+    userType: 'merchant',
+    subjectId: account.plid,
+    subjectKey: loginId,
+    payload: {
+      plid: account.plid,
+      pmid: account.pmid,
+      memberRegno: Number(m.regno),
+      userName: loginId,
+      companyName: mName,
+      role: 'owner',
+      isStaff: false,
+      userType: 'merchant',
+    },
+  });
+  const subState = await getPartnerSubscriptionState(account.pmid);
+
+  res.json({
+    status: 'true',
+    message: 'Business account activated!',
+    token: session.token,
+    refreshToken: session.refreshToken,
+    expiresIn: session.expiresIn,
+    partner: {
+      plid: account.plid,
+      pmid: account.pmid,
+      loginId,
+      email: mEmail,
+      phone: mPhone,
+      ownerName: mName,
+      companyName: mName,
+      address: mAddress,
+      pincode: mPincode,
+      areaName: String(m.cityname || ''),
+      role: 'owner',
+      isVerified: 1,
+      canAddProducts: subState.canAddProducts,
+    },
+    subscription: subState,
+  });
+}));
+
+router.get('/api/member/partner-account-status', auth, requireType('member'), asyncHandler(async (req, res) => {
+  const regno = Number(req.user?.plid || 0);
+  const m = await db.queryOne('affiliate', 'SELECT regno, loginid, username, mobile, emailid FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno });
+  if (!m) return res.json({ status: 'true', activated: false });
+  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
+  const pl = await db.queryOne(
+    DB,
+    `SELECT pl.plid, pl.pmid, pl.loginid, pm.companyname, pm.companydesc, pm.isverified
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE lower(pl.loginid) = lower(@login)
+        OR (@email <> '' AND lower(pl.emailid) = lower(@email))
+        OR (@phone <> '' AND pl.phone = @phone)
+     LIMIT 1`,
+    { login: loginId, email: String(m.emailid || '').trim(), phone: String(m.mobile || '').trim() }
+  );
+  res.json({
+    status: 'true',
+    activated: Boolean(pl && Number(pl.isverified || 0) === 1),
+    loginId,
+    pmid: pl ? Number(pl.pmid) : 0,
+    companyName: pl?.companyname || '',
+    businessType: pl?.companydesc || 'Seller',
+  });
+}));
+
+router.post('/api/member/change-partner-password', auth, requireType('member'), asyncHandler(async (req, res) => {
+  const regno = Number(req.user?.plid || 0);
+  const { currentPassword, newPassword, confirmPassword } = req.body || {};
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ status: 'false', message: 'New password must be at least 6 characters' });
+  }
+  if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+    return res.status(400).json({ status: 'false', message: 'New password and Confirm password do not match' });
+  }
+
+  const m = await db.queryOne('affiliate', 'SELECT regno, loginid, username, mobile, emailid FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno });
+  if (!m) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
+
+  const pl = await db.queryOne(
+    DB,
+    `SELECT pl.plid, pl.pmid, pl.password, pm.isverified
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE lower(pl.loginid) = lower(@login)
+        OR (@email <> '' AND lower(pl.emailid) = lower(@email))
+        OR (@phone <> '' AND pl.phone = @phone)
+     LIMIT 1`,
+    { login: loginId, email: String(m.emailid || '').trim(), phone: String(m.mobile || '').trim() }
+  );
+  if (!pl || Number(pl.isverified || 0) !== 1) {
+    return res.status(400).json({ status: 'false', message: 'Please activate your Partner Business Account first.' });
+  }
+
+  if (currentPassword) {
+    const encOld = Encryptword(currentPassword);
+    const matches = pl.password === currentPassword || (encOld && pl.password === encOld);
+    if (!matches) {
+      return res.status(400).json({ status: 'false', message: 'Current partner password is incorrect' });
+    }
+  }
+
+  const encNew = Encryptword(newPassword) || newPassword;
+  await db.exec(DB, 'UPDATE portal_login SET password = @pw WHERE plid = @plid', { pw: encNew, plid: pl.plid });
+  res.json({ status: 'true', message: 'Partner account password updated successfully.' });
+}));
+
 router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { email, loginId, password } = req.body || {};
@@ -242,42 +733,44 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
   );
 
   if (!user) {
-    const staff = await db.queryOne(
-      DB,
-      `SELECT u.id AS plid, u.pmid, u.email AS loginid, u.password, u.email AS emailid, u.phone,
-              u.full_name AS fname, ''::text AS lname, u.is_active AS active, u.role,
-              pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname
-       FROM commerza_partner_staff u
-       LEFT JOIN portal_master pm ON pm.pmid = u.pmid
-       WHERE u.user_type = 'staff'
-         AND (lower(u.email) = lower(@id) OR u.phone = @id)
+    // Member must have activated & verified their Partner Business Account via /merchant-signup
+    const member = await db.queryOne(
+      'affiliate',
+      `SELECT mm.regno, mm.loginid, mm.username, mm.active, mm.status, ml.password
+       FROM dbo.member_master mm
+       JOIN dbo.member_login ml ON ml.regno = mm.regno
+       WHERE lower(mm.loginid) = lower(@id)
+          OR lower(COALESCE(mm.username, '')) = lower(@id)
+          OR lower(COALESCE(mm.emailid, '')) = lower(@id)
+          OR mm.mobile = @id
        LIMIT 1`,
       { id: identifier }
     );
-    if (staff) user = { ...staff, isStaff: true };
+    if (member) {
+      return res.status(403).json({
+        status: 'false',
+        code: 'PARTNER_NOT_ACTIVATED',
+        affiliateId: member.loginid || member.username,
+        message: 'Partner account is not activated yet. Please verify your Affiliate ID and OTP to activate.',
+      });
+    }
   }
 
   if (!user) {
     return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
   }
 
-  let valid;
-  if (user.isStaff) {
-    const check = verifyStaffPassword(user.password, password);
-    valid = check.valid;
-    if (valid) {
-      await db.exec(
-        DB,
-        `UPDATE commerza_partner_staff
-         SET last_login_at = NOW(), password = CASE WHEN @rehash THEN @pw ELSE password END
-         WHERE id = @id`,
-        { id: Number(user.plid), rehash: check.needsRehash, pw: check.needsRehash ? hashStaffPassword(password) : '' }
-      );
-    }
-  } else {
-    const enc = Encryptword(password);
-    valid = user.password === password || (enc && user.password === enc);
+  if (Number(user.isverified || 0) !== 1) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'PARTNER_NOT_ACTIVATED',
+      affiliateId: user.loginid,
+      message: 'Partner account is not verified yet. Please complete OTP verification to activate.',
+    });
   }
+
+  const enc = Encryptword(password);
+  const valid = user.password === password || (enc && user.password === enc);
   if (!valid) {
     return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
   }
@@ -289,14 +782,15 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
   const session = await createSession({
     userType: 'merchant',
     subjectId: Number(user.plid),
-    subjectKey: user.isStaff ? `staff:${Number(user.plid)}` : (user.loginid || user.emailid || identifier),
+    subjectKey: user.loginid || user.emailid || identifier,
     payload: {
       plid: Number(user.plid),
       pmid: Number(user.pmid || 0),
+      memberRegno: Number(user.memberRegno || 0),
       userName: user.loginid || user.emailid,
       companyName: user.companyname || '',
-      role: user.role || 'owner',
-      isStaff: Boolean(user.isStaff),
+      role: 'owner',
+      isStaff: false,
       userType: 'merchant',
     },
   });
@@ -334,15 +828,10 @@ router.post('/api/partner/refresh', refreshLimiter, asyncHandler(async (req, res
     const plid = Number(p.plid || row.subject_id || 0);
     if (!plid) return 'Invalid partner session.';
     if (p.isStaff || (p.role && p.role !== 'owner')) {
-      const staff = await t.queryOne(
-        "SELECT is_active FROM commerza_partner_staff WHERE id = @plid AND pmid = @pmid AND user_type = 'staff' LIMIT 1",
-        { plid, pmid: Number(p.pmid || 0) }
-      );
-      if (!staff || staff.is_active === false) return 'Account is inactive';
-    } else {
-      const owner = await t.queryOne('SELECT active FROM portal_login WHERE plid = @plid LIMIT 1', { plid });
-      if (owner && owner.active === false) return 'Account is inactive';
+      return 'Staff login is disabled. Please sign in with the member account.';
     }
+    const owner = await t.queryOne('SELECT active FROM portal_login WHERE plid = @plid LIMIT 1', { plid });
+    if (owner && owner.active === false) return 'Account is inactive';
     return null;
   });
   if (result.error) {

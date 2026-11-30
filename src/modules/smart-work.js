@@ -24,8 +24,21 @@ function toInt64(v) {
 
 // auth
 router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
-  const RegNo = Number(req.p.RegNo);
-  if (req.p.RegNo === undefined || req.p.RegNo === '' || Number.isNaN(RegNo)) {
+  let RegNo = Number(req.p.RegNo);
+  const username = String(req.p.Username || req.p.username || '').trim();
+  if (username) {
+    const found = await queryOne(
+      'affiliate',
+      'SELECT regno FROM dbo.member_master WHERE lower(username) = lower(@u) OR lower(loginid) = lower(@u) LIMIT 1',
+      { u: username }
+    );
+    if (!found) return res.json([]);
+    RegNo = Number(found.regno);
+  }
+  if (!RegNo || Number.isNaN(RegNo)) {
+    RegNo = Number(req.user?.plid || 0);
+  }
+  if (!RegNo || Number.isNaN(RegNo)) {
     return res.status(400).json({ Message: 'The request is invalid.' });
   }
   // legacy CommandTimeout = 10000s

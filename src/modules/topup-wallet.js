@@ -318,11 +318,29 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
 // ---------------------------------------------------------------- TopupWalletBalance
 // auth
 router.post('/api/TopupWalletBalance', auth, h(async (req, res) => {
-  const Regno = reqLong(req.p.Regno);
+  const Regno = reqLong(req.p.Regno || req.p.plid || req.user?.plid);
   let Available_Fund = 0;
   const Row = await queryOne('affiliate', 'select * from member_performance where regno = @regno limit 1', { regno: Regno });
   if (Row !== null) Available_Fund = Row.available_fund;
   res.json([{ status: 'true', data: Available_Fund }]);
+}));
+
+// Instant E-Wallet Add Fund for member top-up -> package purchase flow
+router.post('/api/TopupWalletAddFund', auth, h(async (req, res) => {
+  const Regno = reqLong(req.p.Regno || req.user?.plid);
+  const amount = Number(req.p.Amount || req.p.amount || 0);
+  const remark = String(req.p.Remark || req.p.remark || 'E-Wallet Top-up').trim();
+  if (!Regno || !Number.isFinite(amount) || amount <= 0) {
+    return res.json([{ status: 'false', data: 'Invalid^Enter a valid top-up amount.' }]);
+  }
+  const existing = await queryOne('affiliate', 'select regno, coalesce(available_fund, 0) as available_fund from member_performance where regno = @regno limit 1', { regno: Regno });
+  if (existing) {
+    await queryOne('affiliate', 'update member_performance set available_fund = coalesce(available_fund, 0) + @amt, credited_fund = coalesce(credited_fund, 0) + @amt where regno = @regno returning available_fund', { regno: Regno, amt: amount });
+  } else {
+    await queryOne('affiliate', 'insert into member_performance (regno, available_fund, credited_fund) values (@regno, @amt, @amt) returning available_fund', { regno: Regno, amt: amount });
+  }
+  const updated = await scalar('affiliate', 'select coalesce(available_fund, 0) from member_performance where regno = @regno limit 1', { regno: Regno });
+  res.json([{ status: 'true', data: Number(updated || 0), message: `Added ₹${amount.toFixed(2)} to E-Wallet (${remark})` }]);
 }));
 
 // ---------------------------------------------------------------- TransferTopupWallet

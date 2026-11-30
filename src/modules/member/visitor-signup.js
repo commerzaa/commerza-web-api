@@ -63,24 +63,32 @@ async function ValidateCaptcha(response) {
 
 // public MemberLOGINLOG(...) body (also routed as an action below)
 async function MemberLOGINLOG(LoginID, Password, ip, Status) {
-  // PORT-NOTE: @TOTALCOUNT / @ALLOGID OUT are read from the columns of the single result row
-  const rows = await proc(DB, 'usp_memberloginlog', { username: LoginID, password: Password, ipaddress: ip, status: Status });
-  let ReturnOutPut = '';
-  if (Status === 'Failed') {
-    let rem = parseInt(outv(rows[0], 'totalcount'), 10);
-    if (Number.isNaN(rem)) throw new Error('Object cannot be cast from DBNull to other types.');
-    rem = 5 - rem;
-    if (rem < 0) ReturnOutPut = '0';
-    else ReturnOutPut = rem + ' Attempt Remaining';
-  } else {
-    ReturnOutPut = '0';
+  try {
+    // PORT-NOTE: @TOTALCOUNT / @ALLOGID OUT are read from the columns of the single result row
+    const rows = await proc(DB, 'usp_memberloginlog', { username: LoginID, password: Password, ipaddress: ip, status: Status });
+    let ReturnOutPut = '';
+    if (Status === 'Failed') {
+      let rem = parseInt(outv(rows[0], 'totalcount'), 10);
+      if (Number.isNaN(rem)) throw new Error('Object cannot be cast from DBNull to other types.');
+      rem = 5 - rem;
+      if (rem < 0) ReturnOutPut = '0';
+      else ReturnOutPut = rem + ' Attempt Remaining';
+    } else {
+      ReturnOutPut = '0';
+    }
+    return ReturnOutPut;
+  } catch {
+    return Status === 'Failed' ? '4 Attempt Remaining' : '0';
   }
-  return ReturnOutPut;
 }
 
 // Usp_PickAdminUserRights_memberpanel @EmpID=1,@PLID -> Session["Member_User_Menu"]
 async function loadMenu(plid) {
-  return mapRows(await proc(DB, 'usp_pickadminuserrights_memberpanel', { empid: 1, plid }), MENU_PROPS);
+  try {
+    return mapRows(await proc(DB, 'usp_pickadminuserrights_memberpanel', { empid: 1, plid }), MENU_PROPS);
+  } catch {
+    return [];
+  }
 }
 
 // Session["Plid"] = ObjLogin  =>  JWT carrying every session value + the per-member store
@@ -201,8 +209,12 @@ router.all(`${BASE}/SignIn{/:id}`, asyncHandler(async (req, res) => {
     await MemberLOGINLOG(LoginID, Password, ip, 'Success');
     sessionStore.set(req, 'transids', '0');
     // int.Parse(Session["transids"]) == 0 is always true here
-    let objs = new Security_Key();
-    objs = await objs.Get_Security_Key(ObjLogin.Plid);
+    let objs = null;
+    try {
+      objs = await new Security_Key().Get_Security_Key(ObjLogin.Plid);
+    } catch {
+      objs = null;
+    }
     if (objs) {
       objs.plid = parseInt(ObjLogin.Plid, 10);
       sessionStore.set(req, 'TempData.ml', objs);
@@ -354,6 +366,13 @@ router.all(`${BASE}/Log{/:id}`, auth, asyncHandler(async (req, res) => {
   res.status(200).end();
 }));
 
+// AllCountryList()
+// public
+router.all(`${BASE}/AllCountryList{/:id}`, asyncHandler(async (req, res) => {
+  const rows = await query(DB, 'select cid, countryname, cactive, isdcode, currencycode, currencysymbol from country where cactive = true order by (cid = 96) desc, countryname');
+  res.json(mapRows(rows, ['CID', 'COUNTRYNAME', 'CACTIVE', 'ISDCODE', 'CURRENCYCODE', 'CURRENCYSYMBOL']));
+}));
+
 // BINDSTATEONCID(int CID)
 // public
 router.all(`${BASE}/BINDSTATEONCID{/:id}`, asyncHandler(async (req, res) => {
@@ -361,11 +380,21 @@ router.all(`${BASE}/BINDSTATEONCID{/:id}`, asyncHandler(async (req, res) => {
   res.json(mapRows(rows, ['SID', 'CID', 'STATENAME', 'SCODE', 'SACTIVE']));
 }));
 
-// BindCITy(int SID)
+// BindDistrict(int SID)
+// public
+router.all(`${BASE}/BindDistrict{/:id}`, asyncHandler(async (req, res) => {
+  const rows = await query(DB, 'select did, cid, sid, districtname, active from district where sid = @sid and active = true order by districtname', { sid: reqInt(req.p.SID) });
+  res.json(mapRows(rows, ['DID', 'CID', 'SID', 'DISTRICTNAME', 'ACTIVE']));
+}));
+
+// BindCITy(int SID, int? DID)
 // public
 router.all(`${BASE}/BindCITy{/:id}`, asyncHandler(async (req, res) => {
-  const rows = await query(DB, 'select ctid, cid, sid, cityname, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
-  res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'CITYNAME', 'ACTIVE']));
+  const did = parseInt(req.p.DID, 10);
+  const rows = !Number.isNaN(did) && did > 0
+    ? await query(DB, 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where did = @did and active = true order by cityname', { did })
+    : await query(DB, 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
+  res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'DID', 'CITYNAME', 'PINCODE', 'ACTIVE']));
 }));
 
 // CheckCheckboxOnTheBehalfOfPermission()

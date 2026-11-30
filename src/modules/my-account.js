@@ -88,7 +88,7 @@ async function callMemberKycDetails(p) {
 // auth
 router.post('/api/ReferralIndex', auth, asyncHandler(async (req, res) => {
   const profile_type = str(req.p.profile_type);
-  const plid = str(req.p.plid);
+  const plid = str(req.p.plid ?? req.user?.plid);
   let responseData = [];
   let PROCEDURENAME = '';
   try {
@@ -104,7 +104,8 @@ router.post('/api/ReferralIndex', auth, asyncHandler(async (req, res) => {
     await queryOne('affiliate', "select * from bank_accounts where regno = @regno and active = '1' limit 1", { regno });
 
     PROCEDURENAME = 'USP_GETCONTACTDETAILS';
-    const memdetails = mapRow(await procOne('affiliate', 'usp_getcontactdetails', { plid: Plid }), MemberProfileProps);
+    const rawContact = await procOne('affiliate', 'usp_getcontactdetails', { plid: Plid });
+    const memdetails = mapRow(rawContact, MemberProfileProps) || {};
     // ProfileDetails (unused in response)
     await query('affiliate', "SELECT coalesce(FIELDNAME,'') AS FIELDNAME FROM TBL_DETAILSPAGEMASTERFORPROFILEUPDATION ORDER BY DISPLAYSHOW ASC");
 
@@ -113,8 +114,42 @@ router.post('/api/ReferralIndex', auth, asyncHandler(async (req, res) => {
     // SendSMSStatus (unused)
     await queryOne('affiliate', 'Select Sms_Send_Status from TBL_SMSACTION Where ID=21 limit 1');
 
-    if (memdetails !== null) {
-      if (!memberdata) throw npe();
+    if (memberdata) {
+      const sp = memberdata.introregno
+        ? await queryOne('affiliate', 'select loginid, username, fname, lname from member_master where regno = @sp limit 1', { sp: Number(memberdata.introregno) })
+        : null;
+      const co = memberdata.cid
+        ? await queryOne('affiliate', 'select countryname from country where cid = @cid limit 1', { cid: Number(memberdata.cid) })
+        : null;
+
+      Object.assign(memdetails, {
+        plid: Number(memberdata.regno),
+        Title: memberdata.title ?? '0',
+        Fname: memberdata.fname ?? '',
+        Lname: memberdata.lname ?? '',
+        Phone: memberdata.mobile ?? memdetails.Phone ?? '',
+        CPer_EmailID: memberdata.emailid ?? memdetails.CPer_EmailID ?? '',
+        LoginId: memberdata.loginid ?? '',
+        USERNAME: memberdata.username ?? memberdata.loginid ?? '',
+        DOB: memberdata.dob ? new Date(memberdata.dob).toISOString().slice(0, 10) : '',
+        Gender: memberdata.gender === false ? '2' : '1',
+        FatherOrMotherName: memberdata.cityname ?? '',
+        maritalstatus: memberdata.marital_status ?? '',
+        Address: memberdata.address ?? '',
+        CityName: memberdata.cityname ?? '',
+        STATENAME: memberdata.statename ?? '',
+        PINCODE: memberdata.pincode ?? '',
+        CID: memberdata.cid != null ? String(memberdata.cid) : '96',
+        SID: memberdata.sid != null ? String(memberdata.sid) : '',
+        CountryName: co?.countryname ?? 'India',
+        HighestQualification: memberdata.qualification ?? '',
+        NOMINEEMNAME: memberdata.nomname ?? '',
+        NOMINEEMREL: memberdata.nomrel ?? '',
+        NOMINEEDOB: memberdata.nomdob ? new Date(memberdata.nomdob).toISOString().slice(0, 10) : '',
+        SponsorUsername: sp ? ([sp.fname, sp.lname].filter(Boolean).join(' ') || sp.loginid) : '',
+        SponserName: sp ? (sp.loginid || '') : '',
+      });
+
       responseData.push({
         status: 'true',
         message: 'Success',
@@ -123,7 +158,7 @@ router.post('/api/ReferralIndex', auth, asyncHandler(async (req, res) => {
         sendsms: memberdata.isemailselfverified === undefined ? null : memberdata.isemailselfverified,
       });
     } else {
-      responseData.push({ status: 'false', message: 'data no found', memberdata: memdetails });
+      responseData.push({ status: 'false', message: 'data no found', memberdata: null });
     }
     return res.json(responseData);
   } catch (ExpObj) {
@@ -144,7 +179,7 @@ function readFirstLine(file) {
 
 // auth
 router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
-  const plid = str(req.p.plid);
+  const plid = str(req.p.plid ?? req.user?.plid);
   const responsedata = [];
   if (plid === null) return res.json({ status: 'false', message: 'Invalid user' }); // Ok(...)
   const Plid = toInt(plid);
@@ -166,7 +201,7 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
   const okRow = await procOne('affiliate', 'usp_master_onlinekyc', {
     mode: 4, mokid: 0, apikey: '', secretkey: '', verificationtype: '', status: 0,
   });
-  const OnlineKycResponce = toInt(outStr(okRow, 'outstrresult') === '' ? '' : outStr(okRow, 'outstrresult'));
+  const OnlineKycResponce = toInt(outStr(okRow, 'outstrresult') === '' ? '0' : outStr(okRow, 'outstrresult'));
   if (OnlineKycResponce === 1) {
     try {
       const ApiResponse = await QuickoKYCAPI.Authenticate();
@@ -179,10 +214,49 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
     } catch (expobj) { /* swallowed, as legacy */ }
   }
 
-  const ObjKycDetatls = mapRow(await procOne('affiliate', 'usp_memberkyc_statusimg', { mode: 6, regno: Plid }), MemberKycProps);
+  let ObjKycDetatls = mapRow(await procOne('affiliate', 'usp_memberkyc_statusimg', { mode: 6, regno: Plid }), MemberKycProps);
+  const kycRow = await queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @plid LIMIT 1', { plid: Plid });
+  const mmRow = await queryOne('affiliate', 'SELECT kycstatus, panno, kycidtype, kycidnumber, dob FROM dbo.member_master WHERE regno = @plid LIMIT 1', { plid: Plid });
+  const statusWord = (n, fallbackApproved) => {
+    const v = Number(n);
+    if (v === 1 || (v === 0 && fallbackApproved)) return 'APPROVED';
+    if (v === 2) return 'INPROCESS';
+    if (v === 3) return 'REJECTED';
+    if (v === 4) return 'SAVED';
+    return 'PENDING';
+  };
+  const mmApproved = Boolean(mmRow && mmRow.kycstatus === true);
+  if (!ObjKycDetatls || !ObjKycDetatls.PHOTOSTATUS) {
+    ObjKycDetatls = {
+      PHOTOIMAGE: kycRow?.photoimage || '',
+      IDFRUNTIMGTYPE: kycRow?.idfruntimgtype ? String(kycRow.idfruntimgtype) : (mmRow?.kycidnumber ? '1' : ''),
+      IDFRUNTIMGNO: kycRow?.idfruntimgno || mmRow?.kycidnumber || '',
+      FRUNTIMG: kycRow?.fruntimg || '',
+      BACKIMG: kycRow?.backimg || '',
+      PCIDTYPE: kycRow?.pcidtype ? String(kycRow.pcidtype) : (mmRow?.panno ? '1' : ''),
+      PCIDNO: kycRow?.pcidno || mmRow?.panno || '',
+      DOB: kycRow?.dob ? netDate(kycRow.dob) : (mmRow?.dob ? netDate(mmRow.dob) : null),
+      PANCARDIMG: kycRow?.pancardimg || '',
+      ACCOUNTHOLDERNAME: kycRow?.accountholdername || '',
+      ACCOUNTNO: kycRow?.accountno || '',
+      IFSCCODE: kycRow?.ifsccode || '',
+      BANKNAME: kycRow?.bankname || '',
+      BRANCHNAME: kycRow?.branchname || '',
+      BANKIMG: kycRow?.bankimg || '',
+      PHOTOSTATUS: statusWord(kycRow?.photostatus, mmApproved),
+      IDFRUNTIMGSTATUS: statusWord(kycRow?.idfruntimgstatus, mmApproved && Boolean(mmRow?.kycidnumber)),
+      PANSTATUS: statusWord(kycRow?.panstatus, mmApproved && Boolean(mmRow?.panno)),
+      BANKSTATUS: statusWord(kycRow?.bankstatus, mmApproved),
+      ALLSTATUS: statusWord(kycRow?.allstatus, mmApproved),
+      PHOTOREMARK: kycRow?.photoremark || '',
+      IDFRUNTIMGREMARK: kycRow?.idfruntimgremark || '',
+      PANREMARK: kycRow?.panremark || '',
+      BANKREMARK: kycRow?.bankremark || '',
+      KycMode: 'OFFLINE',
+      ISPROFILESTATUS: 1,
+    };
+  }
   if (ObjKycDetatls) {
-    // Legacy resolved image paths into local variables that were never returned; the only observable effect is that
-    // ".txt" image files are opened (throws if missing). Reproduced in the same order.
     const ext = (s) => (isNull(s) ? null : path.extname(s));
     for (const f of ['PHOTOIMAGE', 'FRUNTIMG', 'BACKIMG', 'PANCARDIMG', 'BANKIMG']) {
       if (!isNull(ObjKycDetatls[f]) && ext(ObjKycDetatls[f]) === '.txt') readFirstLine(MemberURL + ObjKycDetatls[f]);

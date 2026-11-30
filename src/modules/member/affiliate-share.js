@@ -4,7 +4,7 @@
  * Prefix: /member   DB: affiliate (DataBaseContext => Db_Affiliate)
  */
 const express = require('express');
-const { proc } = require('../../db');
+const { query, proc } = require('../../db');
 const { mapRows } = require('../../utils/shape');
 const config = require('../../config');
 const { auth } = require('../../middleware/auth');
@@ -63,9 +63,37 @@ router.all('/member/AffiliateShare/Products{/:id}', auth, asyncHandler(async (re
     searchBy = parseInt(SearchBy, 10);
     if (Number.isNaN(searchBy)) throw new Error('Input string was not in a correct format.');
   }
-  const rows = await proc(DB, 'usp_get_affiliate_products', {
-    page, maxrow: MaxRows, plid: Plid, productprice: price, productname: isEmpty(ProductName) ? '' : String(ProductName).trim(), searchby: searchBy,
-  });
+  let rows = [];
+  try {
+    rows = await proc(DB, 'usp_get_affiliate_products', {
+      page, maxrow: MaxRows, plid: Plid, productprice: price, productname: isEmpty(ProductName) ? '' : String(ProductName).trim(), searchby: searchBy,
+    });
+  } catch {
+    const pName = isEmpty(ProductName) ? '' : String(ProductName).trim();
+    rows = await query(
+      'shopping',
+      `SELECT
+         COALESCE(m.producttitle, s.subprcode, 'Product') AS product_title,
+         s.sprid,
+         COALESCE(s.sellmrp, s.actualprice, 0) AS sellmrp,
+         COALESCE(m.productcode, s.subprcode, '') AS productcode,
+         s.mprid,
+         'F'::text AS bonus_type,
+         15::int AS redeem_days,
+         COALESCE(s.directamount, ROUND(COALESCE(s.sellmrp, 0) * 0.10, 2)) AS user_bonus,
+         COALESCE(s.directamount, ROUND(COALESCE(s.sellmrp, 0) * 0.10, 2)) AS bonus_value,
+         ''::text AS encsprid,
+         ''::text AS share_link,
+         COUNT(*) OVER()::int AS totalrecord
+       FROM dbo.ims_subproduct s
+       JOIN dbo.ims_masterproduct m ON m.mprid = s.mprid
+       WHERE COALESCE(s.isactive::int, 1) = 1
+         AND (@pname = '' OR lower(COALESCE(m.producttitle, '')) LIKE '%' || lower(@pname) || '%')
+       ORDER BY s.sprid DESC
+       LIMIT @limit OFFSET @offset`,
+      { pname: pName, limit: MaxRows, offset: Math.max(0, page - 1) * MaxRows }
+    );
+  }
   let AllFreeEpinList = mapRows(rows, PRODUCT_PROPS);
   const baseUrl = String(config.app.ShoppingSite || '');
   const list = [];

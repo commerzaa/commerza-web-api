@@ -55,8 +55,8 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     await proc('affiliate', 'usp_getdynamicdashbord_widget', { regno: Plid });
 
     const strcount = req.path.replace(/^\//, ''); // Request.Url.AbsolutePath.Substring(1)
-    await scalar('affiliate', 'select tdid from tbl_dashboards where url = @url and actine = 1 limit 1', { url: strcount });
-    await query('affiliate', 'select * from tbl_flyermanagement where status = 1 and isactive = 1 and contenttype = 2 limit 1');
+    await scalar('affiliate', 'select tdid from tbl_dashboards where url = @url and COALESCE(actine::int, 0) = 1 limit 1', { url: strcount });
+    await query('affiliate', 'select * from tbl_flyermanagement where COALESCE(status::int, 0) = 1 and COALESCE(isactive::int, 0) = 1 and contenttype = 2 limit 1');
 
     await proc('affiliate', 'usp_scalerdata', { mode: 5 });
 
@@ -89,13 +89,13 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     const KycTypenew = mapRows(await proc('affiliate', 'usp_scalerdatanew', { mode: 6, regno: Plid }), KycTypeProps);
 
     const AvailableCommissionWallet = num(await scalar('affiliate', 'select coalesce(availablecommissionwallet,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
-    await scalar('affiliate', 'select coalesce(sum(income),0) from level_income where isskip=0 and ishold=1 and levelincometype=1 and toid = @liginid', { liginid }); // GenerationIncome (unused)
-    await scalar('affiliate', 'select coalesce(sum(income),0) from directincomes where isskip=0 and toid = @liginid', { liginid }); // DirectIncome (overwritten below)
-    const SelfBV = num(await scalar('affiliate', 'select coalesce(sum(package_amt),0) from tbl_tempdirectincomedistribution where status=1 and regno = @plid', { plid: Plid }))
-      + num(await scalar('affiliate', 'select coalesce(sum(bv),0) from tbl_repurchasedetails where status=1 and payid=0 and regno = @plid', { plid: Plid }));
+    await scalar('affiliate', 'select coalesce(sum(income),0) from level_income where COALESCE(isskip::int, 0)=0 and COALESCE(ishold::int, 0)=1 and levelincometype=1 and toid = @liginid', { liginid }); // GenerationIncome (unused)
+    await scalar('affiliate', 'select coalesce(sum(income),0) from directincomes where COALESCE(isskip::int, 0)=0 and toid = @liginid', { liginid }); // DirectIncome (overwritten below)
+    const SelfBV = num(await scalar('affiliate', 'select coalesce(sum(package_amt),0) from tbl_tempdirectincomedistribution where COALESCE(status::int, 0)=1 and regno = @plid', { plid: Plid }))
+      + num(await scalar('affiliate', 'select coalesce(sum(bv),0) from tbl_repurchasedetails where COALESCE(status::int, 0)=1 and payid=0 and regno = @plid', { plid: Plid }));
     const Availablefund = num(await scalar('affiliate', 'select coalesce(available_fund,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
     await scalar('affiliate', 'select coalesce(sum(cr_amount),0) from money_statements where regno = @plid', { plid: Plid }); // TotalIncomeAmount (unused)
-    const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(tas.totalpayableamount),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where m1.sponserid = @liginid', { liginid }));
+    const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(tas.totalpayableamount),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where m1.sponserid::text = @liginid', { liginid }));
     const AvailableWithdrawallWallet = num(await scalar('affiliate', "select coalesce(sum(withdrawamount),0) from tbl_withdrawals where status = 'PAID' and plid = @plid", { plid: Plid }));
 
     // Member_Master.Get_member_details(Plid)
