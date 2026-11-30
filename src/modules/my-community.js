@@ -61,8 +61,8 @@ async function directTreeList(loginId, p, b) {
 // auth
 router.post('/api/DirectRefferalList', auth, asyncHandler(async (req, res) => {
   const p = req.p;
-  const plid = S(p.plid);
-  if (plid == null) return res.json({ status: 'flase', message: 'Invlaid user' });
+  const plid = S(p.plid ?? req.user?.plid);
+  if (plid == null) return res.json({ status: 'false', message: 'Invalid user' });
   const b = {
     ddlcustpage: I(p.ddlcustpage) ?? 100,
     Status: I(p.Status) ?? 0,
@@ -79,16 +79,20 @@ router.post('/api/DirectRefferalList', auth, asyncHandler(async (req, res) => {
     levelnumber: '0',
   };
   b.maxRows = b.ddlcustpage;
-  // PORT-NOTE: @TotalCount OUT parameter is not requested (value was unused in the response).
-  const list = await directTreeList(S(p.username), p, b);
-  res.json([{ Status: 'true', data: list }]);
+  let loginid = S(p.username);
+  if (!loginid) {
+    const row = await query('affiliate', 'select username, loginid from member_master where regno = @plid limit 1', { plid: toInt(plid) });
+    if (row.length > 0) loginid = row[0].username || row[0].loginid;
+  }
+  const list = await directTreeList(loginid || '', p, b);
+  res.json([{ Status: 'true', status: 'true', data: list }]);
 }));
 
 // auth
 router.post('/api/MyDownlineList', auth, asyncHandler(async (req, res) => {
   const p = req.p;
-  const plid = S(p.plid);
-  if (plid == null) return res.json({ status: 'false', message: 'Invlid user' });
+  const plid = S(p.plid ?? req.user?.plid);
+  if (plid == null) return res.json({ status: 'false', message: 'Invalid user' });
   const fromdate = S(p.fromdate) ?? '';
   const todate = S(p.todate) ?? '';
   const SearchField = S(p.SearchField) ?? '';
@@ -140,7 +144,7 @@ router.post('/api/MyDownlineList', auth, asyncHandler(async (req, res) => {
 // auth
 router.post('/api/AutoPurchaseNode', auth, asyncHandler(async (req, res) => {
   const p = req.p;
-  const plid = S(p.plid);
+  const plid = S(p.plid ?? req.user?.plid);
   if (plid == null) return res.json({ status: 'false', message: 'Invalid user' });
   const b = {
     ddlcustpage: I(p.ddlcustpage) ?? 100,
@@ -159,14 +163,16 @@ router.post('/api/AutoPurchaseNode', auth, asyncHandler(async (req, res) => {
   };
   b.maxRows = b.ddlcustpage;
   const Plid = toInt(plid);
-  const list = await directTreeList(Plid, p, b);
+  const row = await query('affiliate', 'select username, loginid from member_master where regno = @plid limit 1', { plid: Plid });
+  const loginid = row.length > 0 ? (row[0].username || row[0].loginid || String(Plid)) : String(Plid);
+  const list = await directTreeList(loginid, p, b);
   res.json([{ status: 'true', data: list }]);
 }));
 
 // auth
 router.post('/api/OnlineShoppingCP_points', auth, asyncHandler(async (req, res) => {
   const p = req.p;
-  const plid = S(p.plid);
+  const plid = S(p.plid ?? req.user?.plid);
   if (plid == null) return res.json({ status: 'false', message: 'Invalid user' });
   const SearchField = S(p.SearchField) ?? '';
   const SearchValue = S(p.SearchValue) ?? '';
@@ -200,7 +206,7 @@ router.post('/api/OnlineShoppingCP_points', auth, asyncHandler(async (req, res) 
 // auth
 router.post('/api/MerchantTransferCashback', auth, asyncHandler(async (req, res) => {
   const p = req.p;
-  const plid = S(p.plid);
+  const plid = S(p.plid ?? req.user?.plid);
   if (plid == null) return res.json({ status: 'false', message: 'Invalid User' });
   const SearchField = S(p.SearchField) ?? '';
   const SearchValue = S(p.SearchValue) ?? '';
@@ -235,7 +241,7 @@ async function tree(procName, plid, username, mode) {
 }
 async function treeWithLookup(lookupProc, treeProc, req, res) {
   const username = S(req.p.username) ?? '';
-  let Plid = I(req.p.Plid);
+  let Plid = I(req.p.Plid ?? req.p.plid ?? req.user?.plid);
   if (Plid === null) {
     // non-nullable Int64 action parameter missing / invalid => Web API model binding failure
     return res.status(400).json({ Message: 'The request is invalid.' });
@@ -256,13 +262,13 @@ router.post('/api/GenerationSystem', auth, asyncHandler(async (req, res) => {
 
 // auth
 router.post('/api/GenSystemGettreeview', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_creategernationtree_level', S(req.p.RegNo), '', 5);
+  const data = await tree('usp_creategernationtree_level', I(req.p.RegNo) ?? 0, '', 5);
   res.json([{ status: 'true', message: 'success', data }]);
 }));
 
 // auth
 router.post('/api/GenSystemGetUserdetails', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_creategernationtree_level', 0, S(req.p.username), 4);
+  const data = await tree('usp_creategernationtree_level', 0, S(req.p.username) ?? '', 4);
   res.json([{ status: 'true', message: 'success', data }]);
 }));
 
@@ -273,14 +279,52 @@ router.post('/api/AutoGlobalSystem', auth, asyncHandler(async (req, res) => {
 
 // auth
 router.post('/api/AGlobalGettreeview', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_createleveltreematrix_level', S(req.p.RegNo), '', 5);
+  const data = await tree('usp_createleveltreematrix_level', I(req.p.RegNo) ?? 0, '', 5);
   res.json([{ status: 'true', message: 'success', data }]);
 }));
 
 // auth
 router.post('/api/AGlobalGetUserdetails', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_createleveltreematrix_level', 0, S(req.p.username), 4);
+  const data = await tree('usp_createleveltreematrix_level', 0, S(req.p.username) ?? '', 4);
   res.json([{ status: 'true', message: 'success', data }]);
+}));
+
+// auth - Auto Purchase System
+router.post('/api/AutoPurchaseSystem', auth, asyncHandler(async (req, res) => {
+  await treeWithLookup('usp_createleveltree', 'usp_autopurchasetree_level', req, res);
+}));
+
+router.post('/api/APurchaseGettreeview', auth, asyncHandler(async (req, res) => {
+  const data = await tree('usp_autopurchasetree_level', I(req.p.RegNo) ?? 0, '', 5);
+  res.json([{ status: 'true', message: 'success', data }]);
+}));
+
+router.post('/api/APurchaseGetUserdetails', auth, asyncHandler(async (req, res) => {
+  const data = await tree('usp_autopurchasetree_level', 0, S(req.p.username) ?? '', 4);
+  res.json([{ status: 'true', message: 'success', data }]);
+}));
+
+// auth - QR Request Report
+const QRRequestProps = ['RowNumber', 'DATE', 'CashBackPoint', 'MerchantName', 'MerchantMobile', 'PLACE', 'ProcessAction'];
+router.post('/api/QRRequestReport', auth, asyncHandler(async (req, res) => {
+  const p = req.p;
+  const plid = S(p.plid ?? req.user?.plid);
+  if (plid == null) return res.json({ status: 'false', message: 'Invalid user' });
+  const fromdate = S(p.fromDate ?? p.fromdate) ?? '';
+  const todate = S(p.toDate ?? p.todate) ?? '';
+  const page = I(p.page) ?? 1;
+  const maxrows = I(p.ddlcustpage) ?? 100;
+  const list = mapRows(
+    await proc('affiliate', 'usp_qr_request_report', {
+      regno: toInt(plid),
+      fromdate: fromdate.trim(),
+      todate: todate.trim(),
+      startrowindex: page,
+      maxrows,
+    }),
+    QRRequestProps
+  );
+  res.json([{ status: 'true', message: 'success', data: list }]);
 }));
 
 module.exports = router;

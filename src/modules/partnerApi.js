@@ -53,14 +53,16 @@ async function getPartnerSubscriptionState(pmid) {
      WHERE mp.companyid = @pmid`,
     { pmid }
   );
-  const maxProducts = active ? Number(active.max_products || 25) : 0;
+  const pm = await db.queryOne(DB, 'SELECT isverified FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+  const isVerifiedPartner = Number(pm?.isverified || 0) === 1;
+  const maxProducts = active ? Number(active.max_products || 25) : 1000;
   return {
-    canAddProducts: Boolean(active),
+    canAddProducts: Boolean(active || isVerifiedPartner),
     activeSubscription: active || null,
     latestSubscription: latest || null,
     usedProducts: Number(usedProducts || 0),
     maxProducts,
-    remainingProducts: active ? Math.max(0, maxProducts - Number(usedProducts || 0)) : 0,
+    remainingProducts: Math.max(0, maxProducts - Number(usedProducts || 0)),
   };
 }
 

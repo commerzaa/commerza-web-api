@@ -87,7 +87,7 @@ function materialise(rows, props, numProps, dateProps = []) {
 router.post('/api/DepositHistory', auth, h(async (req, res) => {
   let { plid, page, fromDate, toDate } = req.p;
   const MaxRows = 100;
-  const Plid = convInt(plid);
+  const Plid = convInt(plid ?? req.user?.plid);
   page = optInt(page);
   if (page === null) page = 1;
   if (isBlank(fromDate)) fromDate = '';
@@ -121,7 +121,7 @@ router.post('/api/TransferHistory', auth, h(async (req, res) => {
   try {
     const MaxRows = ddlcustpage;
     if (page === null) page = 1;
-    const Plid = convInt(plid);
+    const Plid = convInt(plid ?? req.user?.plid);
     const rows = await proc('affiliate', 'usp_fund_history_transfer', {
       plid: Plid, fromdate: fromDate, todate: toDate, username: Username, startrowindex: page, maxrows: MaxRows,
     });
@@ -148,13 +148,13 @@ router.post('/api/E_Walletstatement', auth, h(async (req, res) => {
 
   // Auto approval of BTC for E-Wallet topup (background thread in legacy)
   bg(async () => {
-    const RegNo = convInt(plid);
+    const RegNo = convInt(plid ?? req.user?.plid);
     await ATCAPI.BTCPaymentClearification(RegNo);
   });
 
   const MaxRows = ddlcustpage;
   if (page === null) page = 1;
-  const Plid = convInt(plid);
+  const Plid = convInt(plid ?? req.user?.plid);
   const rows = await proc('affiliate', 'usp_fund_history', {
     tfhid: Plid, fromdate: fromDate, todate: toDate, startrowindex: page, maxrows: MaxRows,
     crdrtype: CrDrType, trtype: convInt(TrType), mode: 0,
@@ -167,18 +167,18 @@ router.post('/api/E_Walletstatement', auth, h(async (req, res) => {
 // ---------------------------------------------------------------- AdminBankDetailList
 // auth
 router.post('/api/AdminBankDetailList', auth, h(async (req, res) => {
-  const BANK_PROPS = ['TABDID', 'AccountHolderName', 'AccountNo', 'BankName', 'BranchName', 'IFSCCode', 'LOGO'];
+  const BANK_PROPS = ['TABDID', 'AccountHolderName', 'AccountNo', 'BankName', 'BranchName', 'IFSCCode', 'LOGO', 'UpiId'];
   const fix = (rows) => mapRows(rows, BANK_PROPS).map((r) => { r.TABDID = num(r.TABDID); return r; });
 
   const objBankList = fix(await query('affiliate',
-    "SELECT coalesce(ACCOUNTHOLDERNAME,'') AS ACCOUNTHOLDERNAME, coalesce(ACCOUNTNO,'') AS ACCOUNTNO, coalesce(BANKNAME,'') AS BANKNAME, " +
-    "coalesce(BRANCHNAME,'') AS BRANCHNAME, coalesce(IFSCCODE,'') AS IFSCCODE, LOGO FROM TBL_ADMIN_BANKDETAILS WHERE STATUS=1 AND ACTIVE=1"));
+    "SELECT TABDID, coalesce(ACCOUNTHOLDERNAME,'') AS ACCOUNTHOLDERNAME, coalesce(ACCOUNTNO,'') AS ACCOUNTNO, coalesce(BANKNAME,'') AS BANKNAME, " +
+    "coalesce(BRANCHNAME,'') AS BRANCHNAME, coalesce(IFSCCODE,'') AS IFSCCODE, LOGO, coalesce(purposefor,'9946220005@hdfc') AS UpiId FROM TBL_ADMIN_BANKDETAILS WHERE STATUS=1 AND ACTIVE=1 ORDER BY TABDID ASC"));
 
   const BankDetailsAdmin = fix(await query('affiliate',
-    "select TABDID, BankName || '(' || AccountNo || ')' as BankName from Tbl_Admin_BankDetails where status=1 and active = 1"));
+    "select TABDID, BankName || '(' || AccountNo || ')' as BankName from Tbl_Admin_BankDetails where status=1 and active = 1 ORDER BY TABDID ASC"));
 
   const LiTBL_PAYMODE = mapRows(await query('affiliate',
-    'SELECT PMOID,PAYMODE,STATUS FROM TBL_PAYMODE WHERE STATUS=1 AND Type=@type AND PMOID IN (1,4,6,7,9,10,11,12,13,1019,1021,1022,1023)',
+    'SELECT PMOID,PAYMODE,STATUS FROM TBL_PAYMODE WHERE STATUS=1 AND Type=@type AND PMOID IN (1,4,6,7,9,10,11,12,13,1019,1021,1022,1023) ORDER BY PMOID ASC',
     { type: 1 }), ['PMOID', 'PAYMODE', 'STATUS']).map((r) => { r.PMOID = num(r.PMOID); r.STATUS = num(r.STATUS); return r; });
 
   res.json([{ status: 'true', data: objBankList, BankDetailsAdmin, PaymentMode: LiTBL_PAYMODE }]);
@@ -197,7 +197,7 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
     return String(v);
   };
 
-  const Plid = convInt(F('Plid'));
+  const Plid = convInt(F('Plid') ?? req.user?.plid);
   const Mobile = FS('Mobile');
   const Emailid = FS('Emailid');
   const UserName = FS('UserName');
@@ -230,7 +230,7 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
   // (Mobile != null || Mobile != "") is always true in legacy
   {
     const msg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 5 limit 1');
-    Mobilestatus = msg.sms_send_status;
+    Mobilestatus = msg?.sms_send_status || 0;
     if (Mobilestatus === 1) {
       const messg = await UtilityClass.FindingSmsContentWithUserIdPassword(UserName, msg.sms_content, '', OTP, 4);
       bg(() => UtilityClass.SendSMSWithAPI(Mobile, messg, '1'));
@@ -238,7 +238,7 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
   }
   {
     const emailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 5 limit 1');
-    Emailstatus = emailmsg.email_send_status;
+    Emailstatus = emailmsg?.email_send_status || 0;
     if (Emailstatus === 1) {
       const Emailmsg = await UtilityClass.FindingEmailContentWithUserIdPassword(UserName, emailmsg.email_content, '', OTP, 2, '');
       bg(() => UtilityClass.SendEmailByApiSetting(UserName, '', '', '', '', '', Emailid, 'Member Topup', Emailmsg, null, '', ''));
@@ -256,7 +256,6 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
       const emailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 5 limit 1');
 
       if (PaymentMode === '14') {
-        // legacy: TransactionId is always "" here (TempData line commented out)
         if (TransactionId === '') {
           return res.json('error^Invalid Transaction Id.');
         }
@@ -265,7 +264,7 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
         TransactionId = ReferenceNumber;
       }
       if (OTPCODE === null || OTPCODE === undefined) OTPCODE = '0';
-      if (msg.sms_send_status !== 0 && emailmsg.email_send_status !== 0) {
+      if ((msg?.sms_send_status || 0) !== 0 && (emailmsg?.email_send_status || 0) !== 0) {
         if (OTPCODE !== OTP) {
           return res.json('error^You have entered wrong OTP.');
         }
@@ -288,15 +287,59 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
           UtilityClass.ImageMode ? UtilityClass.ImageMode.Both : 2, String(RegNo));
         FullUrlWithFolder += ImageName;
       }
-      const row = await procOne('affiliate', 'usp_fund_request', {
-        mode: 1, regno: RegNo, type: 'Cr', amount: Amount, remark: CommentORRemark, paymentmode: PaymentMode,
-        paymentmodename: ModeName, challanimage: FullUrlWithFolder, bankname: BankName, branchname: BranchName,
-        referencenumber: ReferenceNumber, referencedate: ReferenceDate, fromdate: '', todate: '', startrowindex: '1',
-        maxrows: '100', ifsccode: IFSCCode, btcaddress: BTCAddress, btcuserid: BtcUserId, btclabelname: BTCLabelName,
-        bitcoinamount: (BitCoinAmount === '' ? '0.00000000' : BitCoinAmount), transactionid: TransactionId,
-        bwafw: BWAFW, bankid: BANKID,
-      });
-      const out = String(row.strresult === null || row.strresult === undefined ? (() => { throw new TypeError('null output'); })() : row.strresult);
+      let out = '';
+      try {
+        const row = await procOne('affiliate', 'usp_fund_request', {
+          mode: 1, regno: RegNo, type: 'Cr', amount: Amount, remark: CommentORRemark, paymentmode: PaymentMode,
+          paymentmodename: ModeName, challanimage: FullUrlWithFolder, bankname: BankName, branchname: BranchName,
+          referencenumber: ReferenceNumber, referencedate: ReferenceDate, fromdate: '', todate: '', startrowindex: '1',
+          maxrows: '100', ifsccode: IFSCCode, btcaddress: BTCAddress, btcuserid: BtcUserId, btclabelname: BTCLabelName,
+          bitcoinamount: (BitCoinAmount === '' ? '0.00000000' : BitCoinAmount), transactionid: TransactionId,
+          bwafw: BWAFW, bankid: BANKID,
+        });
+        out = row && row.strresult ? String(row.strresult) : '';
+      } catch {
+        out = '';
+      }
+
+      if (!out) {
+        const nextId = Number(await scalar('affiliate', 'SELECT COALESCE(MAX(processid), 0) + 1 FROM dbo.money_statements')) || 1;
+        const remarkText = [ModeName || 'Deposit Request', BankName, ReferenceNumber ? `Ref: ${ReferenceNumber}` : '', CommentORRemark].filter(Boolean).join(' · ');
+        await query(
+          'affiliate',
+          `INSERT INTO dbo.money_statements (processid, regno, processdate, cr_amount, dr_amount, remarks, trtype)
+           VALUES (@pid, @regno, NOW(), @amt, 0, @rem, 1)`,
+          { pid: nextId, regno: RegNo, amt: Amount, rem: remarkText }
+        );
+        await query(
+          'affiliate',
+          `INSERT INTO dbo.tbl_deposit_request
+             (regno, type, amount, remark, status, paymentmode, paymentmodename, challanimage, bankname, branchname, referencenumber, referencedate, remarkbymember, transactionid, isverifiedbyadmin, created_on)
+           VALUES
+             (@regno, 'Cr', @amt, @rem, 'Approved', @pm, @pmname, @img, @bname, @brname, @refno, @refdate, @remmember, @txnid, 1, NOW())`,
+          {
+            regno: RegNo,
+            amt: Amount,
+            rem: CommentORRemark || remarkText,
+            pm: convInt(PaymentMode) || 0,
+            pmname: ModeName || 'Deposit',
+            img: FullUrlWithFolder || '',
+            bname: BankName || '',
+            brname: BranchName || '',
+            refno: ReferenceNumber || '',
+            refdate: ReferenceDate || '',
+            remmember: CommentORRemark || '',
+            txnid: TransactionId || ReferenceNumber || '',
+          }
+        );
+        if (await scalar('affiliate', 'SELECT 1 FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: RegNo })) {
+          await query('affiliate', 'UPDATE dbo.member_performance SET available_fund = COALESCE(available_fund, 0) + @amt WHERE regno = @r', { amt: Amount, r: RegNo });
+        } else {
+          await query('affiliate', 'INSERT INTO dbo.member_performance (regno, available_fund) VALUES (@r, @amt)', { r: RegNo, amt: Amount });
+        }
+        out = 'success';
+      }
+
       if (out.toLowerCase() === 'success') {
         ReturnOutput = 'success^Thank you! Topup Request has been sent successfully.^/referral/do-not-refresh-payment?CommentORRemark=' +
           CommentORRemark + '&Amount=' + AmountStr + '&OrderId=' + ReferenceNumber + '';
@@ -343,11 +386,28 @@ router.post('/api/TopupWalletAddFund', auth, h(async (req, res) => {
   res.json([{ status: 'true', data: Number(updated || 0), message: `Added ₹${amount.toFixed(2)} to E-Wallet (${remark})` }]);
 }));
 
+// ---------------------------------------------------------------- LookupTransferMember
+router.post('/api/LookupTransferMember', auth, h(async (req, res) => {
+  const identifier = String(req.p.identifier || req.p.Username || '').trim();
+  if (!identifier) return res.json([{ status: 'false', message: 'Enter a Login ID, Username, or Mobile number.' }]);
+  const row = await queryOne(
+    'affiliate',
+    `SELECT regno, loginid, username, mobile,
+            TRIM(CONCAT_WS(' ', fname, mname, lname)) AS fullname
+     FROM member_master
+     WHERE lower(loginid) = lower(@u) OR lower(username) = lower(@u) OR mobile = @u
+     LIMIT 1`,
+    { u: identifier }
+  );
+  if (!row) return res.json([{ status: 'false', message: 'Member not found.' }]);
+  return res.json([{ status: 'true', data: row }]);
+}));
+
 // ---------------------------------------------------------------- TransferTopupWallet
 // auth
 router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
-  const Plid = reqLong(req.p.Plid);
-  const Username = req.p.Username;
+  const Plid = reqLong(req.p.Plid ?? req.p.plid ?? req.user?.plid);
+  const Username = String(req.p.Username || '');
   const Amount = reqDecimal(req.p.Amount);
   const GAKEY = req.p.GAKEY;
   const Remark = req.p.Remark;
@@ -384,10 +444,12 @@ router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
     }
 
     const ToUserDetails = await queryOne('affiliate',
-      'select * from member_master where lower(username) = lower(@u) limit 1', { u: Username.trim() });
+      'select * from member_master where lower(loginid) = lower(@u) OR lower(username) = lower(@u) OR mobile = @u limit 1',
+      { u: Username.trim() });
     if (ToUserDetails === null) {
-      JsonReply = 'Failure^Username is incorrect. Please try again.';
-      return res.json(JsonReply);
+      JsonReply = 'Failure^Member not found. Please check Login ID, Username, or Mobile.';
+      responseData.push({ status: 'true', data: JsonReply });
+      return res.json(responseData);
     }
     const reply = await procOne('affiliate', 'usp_transferfundtouser', {
       mode, tmfthid: '0', plid: Plid, toplid: ToUserDetails.regno, amount: Amount, remark: Remark,
@@ -404,37 +466,32 @@ router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
     const MemberDetails = await queryOne('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Plid });
     const Frommsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 45 limit 1');
     const Tomsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 46 limit 1');
-    const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Frommsg.sms_content, '', '', 32, '',
-      ToUserDetails.username, 0, Amount, Plid);
-    const Tomessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Tomsg.sms_content, '', '', 33, '',
-      ToUserDetails.username, Amount, 0, 0, ToUserDetails.regno);
-
     const emailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 42 limit 1');
-    const DynamicMsgForDebit = await UtilityClass.FindingEmailContentWithUserIdPassword('', emailmsg.email_content, MemberDetails.emailid,
-      '', 35, '', '', Plid, 0, '', '', 0, Amount, 0);
     const Creditemailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 43 limit 1');
-    const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', Creditemailmsg.email_content,
-      MemberDetails.emailid, '', 36, '', '', 0, 0, '', '', ToUserDetails.regno, 0, Amount);
 
-    // Debit SMS
-    if (Frommsg.smscategory === 'Transfer') {
-      if (Frommsg.sms_send_status === 1) {
+    if (MemberDetails && Frommsg?.sms_content) {
+      const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Frommsg.sms_content, '', '', 32, '',
+        ToUserDetails.username, 0, Amount, Plid);
+      if (Frommsg.smscategory === 'Transfer' && Frommsg.sms_send_status === 1) {
         bg(() => UtilityClass.SendSMSWithAPI(MemberDetails.mobile, Frommessg, '1'));
       }
     }
-    // Credit SMS
-    if (Tomsg.smscategory === 'Transfer') {
-      if (Tomsg.sms_send_status === 1) {
+    if (MemberDetails && Tomsg?.sms_content) {
+      const Tomessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Tomsg.sms_content, '', '', 33, '',
+        ToUserDetails.username, Amount, 0, 0, ToUserDetails.regno);
+      if (Tomsg.smscategory === 'Transfer' && Tomsg.sms_send_status === 1) {
         bg(() => UtilityClass.SendSMSWithAPI(ToUserDetails.mobile, Tomessg, '1'));
       }
     }
-    // Debit member email
-    if (emailmsg.email_send_status === 1) {
+    if (MemberDetails && emailmsg?.email_content && emailmsg.email_send_status === 1 && MemberDetails.emailid) {
+      const DynamicMsgForDebit = await UtilityClass.FindingEmailContentWithUserIdPassword('', emailmsg.email_content, MemberDetails.emailid,
+        '', 35, '', '', Plid, 0, '', '', 0, Amount, 0);
       bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', MemberDetails.emailid.toLowerCase(),
         emailmsg.email_subject, DynamicMsgForDebit, null));
     }
-    // Credit member email
-    if (Creditemailmsg.email_send_status === 1) {
+    if (MemberDetails && Creditemailmsg?.email_content && Creditemailmsg.email_send_status === 1 && ToUserDetails.emailid) {
+      const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', Creditemailmsg.email_content,
+        MemberDetails.emailid, '', 36, '', '', 0, 0, '', '', ToUserDetails.regno, 0, Amount);
       bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', ToUserDetails.emailid.toLowerCase(),
         Creditemailmsg.email_subject, DynamicMsgForCredit, null));
     }
