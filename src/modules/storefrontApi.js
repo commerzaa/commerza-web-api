@@ -5,6 +5,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -178,10 +179,9 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
     const gName = decodeText(g.groupname);
     const gCats = (catsByGroup.get(gid) || []).sort((a, b) => b.itemCount - a.itemCount);
     const totalCount = gCats.reduce((sum, c) => sum + Number(c.itemCount || 0), 0);
-    const groupImage =
-      gCats.find((c) => c.image && c.image !== FALLBACK_IMAGE)?.image ||
-      gCats[0]?.image ||
-      FALLBACK_IMAGE;
+    const fallbackImg = getCategoryGroupImage(gName);
+    const validCustomImage = gCats.find((c) => c.image && c.image !== FALLBACK_IMAGE && !c.image.includes('photo-1523275335684-37898b6baf30'))?.image;
+    const groupImage = fallbackImg || validCustomImage || gCats[0]?.image || FALLBACK_IMAGE;
     return {
       id: `parent-${gid}`,
       gmid: gid,

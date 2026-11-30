@@ -1,20 +1,20 @@
 -- Seed data for db_affiliate: India and its states / union territories.
 -- Same ids as database/seed_country_state.sql (db_shopping) so both databases agree: cid 96 = India.
--- public.country / public.state were migrated without rows. Safe to run more than once.
+-- dbo.country / dbo.state were migrated without rows. Safe to run more than once.
 --
 --   psql -h 127.0.0.1 -U postgres -d db_affiliate -f database/seed_country_state_affiliate.sql
 
 begin;
 
-insert into public.country (cid, countryname, cactive, isdcode, currencyname, currencysymbol, currencycode, currencyicon)
+insert into dbo.country (cid, countryname, cactive, isdcode, currencyname, currencysymbol, currencycode, currencyicon)
 overriding system value
 values (96, 'India', true, '+91', 'Indian Rupee', '₹', 'INR', '')
 on conflict (cid) do nothing;
 
 -- keep the identity sequence ahead of the explicit id
-select setval(pg_get_serial_sequence('public.country', 'cid'), greatest((select max(cid) from public.country), 1));
+select setval(pg_get_serial_sequence('dbo.country', 'cid'), greatest((select max(cid) from dbo.country), 1));
 
-insert into public.state (sid, cid, statename, scode, sactive) values
+insert into dbo.state (sid, cid, statename, scode, sactive) values
   ( 1, 96, 'Andaman and Nicobar Islands',              'AN', true),
   ( 2, 96, 'Andhra Pradesh',                           'AP', true),
   ( 3, 96, 'Arunachal Pradesh',                        'AR', true),
