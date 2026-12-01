@@ -10,6 +10,7 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -2078,9 +2079,9 @@ router.delete('/api/partner/products/:sprid', ...guard, asyncHandler(async (req,
   res.json({ status: 'true', message: 'Product removed' });
 }));
 
-// ---- Storefront Customer Order Placement (Public) ------------------------------------------
+// ---- Storefront Customer Order Placement (Public: Website / App / Customer / Merchant / Franchise)
 router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
+  await ensureDispatchSchema();
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   if (items.length === 0) {
@@ -2130,12 +2131,12 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
       `INSERT INTO commerza_orders (
          order_number, pmid, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, customer_latitude, customer_longitude,
-         delivery_method, delivery_fee, subtotal, total_amount,
+         delivery_method, order_source, delivery_fee, subtotal, total_amount,
          payment_status, fulfillment_status, items_json
        ) VALUES (
          @orderNumber, @pmid, @name, @phone, @email,
          @addr, @pin, @lat, @lng,
-         @method, @fee, @sub, @total,
+         @method, @orderSource, @fee, @sub, @total,
          @payStatus, 'pending', @items::jsonb
        ) RETURNING *`,
       {
@@ -2148,7 +2149,8 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
         pin: pincode,
         lat: b.latitude !== undefined ? Number(b.latitude) : null,
         lng: b.longitude !== undefined ? Number(b.longitude) : null,
-        method: String(b.deliveryMethod || 'local'),
+        method: String(b.deliveryMethod || 'local').toLowerCase(),
+        orderSource: String(b.orderSource || b.source || 'customer').toLowerCase(),
         fee: deliveryFee,
         sub: shopSubtotal,
         total: totalAmount,
@@ -2156,6 +2158,9 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
         items: JSON.stringify(shopItems),
       }
     );
+    if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
+      await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
+    }
     createdOrders.push(row);
   }
 
@@ -2163,6 +2168,78 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
     status: 'true',
     message: 'Order placed and sent to partner shop(s)',
     orders: createdOrders,
+  });
+}));
+
+// ---- Merchant / Franchise Order Placement for Customer -------------------------------------
+router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureDispatchSchema();
+  const pmid = Number(req.user.pmid);
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  const customerName = String(b.customerName || '').trim();
+  const customerPhone = String(b.phone || b.customerPhone || '').trim();
+  const address = [b.address, b.city, b.state].filter(Boolean).join(', ');
+  const pincode = String(b.pincode || '').trim();
+
+  if (!customerName || !customerPhone || !address) {
+    return res.status(400).json({ status: 'false', message: 'customerName, phone, and address are required' });
+  }
+
+  const subtotal = items.length > 0
+    ? items.reduce((sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1), 0)
+    : Number(b.subtotal || b.totalAmount || 0);
+  const deliveryFee = Number(b.deliveryFee ?? b.shipping ?? 40);
+  const totalAmount = Number((subtotal + deliveryFee).toFixed(2));
+  const orderNumber = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
+  const orderSource = ['merchant', 'franchise'].includes(String(b.orderSource || '').toLowerCase())
+    ? String(b.orderSource).toLowerCase()
+    : 'merchant';
+  const method = String(b.deliveryMethod || 'local').toLowerCase();
+
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO commerza_orders (
+       order_number, pmid, customer_name, customer_phone, customer_email,
+       delivery_address, delivery_pincode, customer_latitude, customer_longitude,
+       delivery_method, order_source, delivery_fee, subtotal, total_amount,
+       payment_status, fulfillment_status, items_json
+     ) VALUES (
+       @orderNumber, @pmid, @name, @phone, @email,
+       @addr, @pin, @lat, @lng,
+       @method, @orderSource, @fee, @sub, @total,
+       @payStatus, 'accepted', @items::jsonb
+     ) RETURNING *`,
+    {
+      orderNumber,
+      pmid,
+      name: customerName,
+      phone: customerPhone,
+      email: String(b.email || b.customerEmail || '').trim(),
+      addr: address,
+      pin: pincode,
+      lat: b.latitude !== undefined ? Number(b.latitude) : null,
+      lng: b.longitude !== undefined ? Number(b.longitude) : null,
+      method,
+      orderSource,
+      fee: deliveryFee,
+      sub: subtotal,
+      total: totalAmount,
+      payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
+      items: JSON.stringify(items),
+    }
+  );
+
+  let notifiedRiders = [];
+  if (row && method === 'local') {
+    notifiedRiders = await notifyNearbyDeliveryBoys(row).catch(() => []);
+  }
+
+  res.status(201).json({
+    status: 'true',
+    message: 'Order created and nearby delivery partners notified',
+    order: row,
+    notifiedCount: notifiedRiders.length,
   });
 }));
 
@@ -2277,16 +2354,20 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
   }
 
-  const updated = await db.exec(
+  const updatedOrder = await db.queryOne(
     DB,
     `UPDATE commerza_orders
      SET delivery_method = @method,
          fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted' ELSE fulfillment_status END,
          updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid`,
+     WHERE id = @id AND pmid = @pmid
+     RETURNING *`,
     { id, pmid, method }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (method === 'local') {
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+  }
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
 }));
 
@@ -2299,12 +2380,15 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   if (!allowed.includes(status)) {
     return res.status(400).json({ status: 'false', message: `Invalid status. Allowed: ${allowed.join(', ')}` });
   }
-  const updated = await db.exec(
+  const updatedOrder = await db.queryOne(
     DB,
-    'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid',
+    'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid RETURNING *',
     { id, pmid, status }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+  }
   res.json({ status: 'true', message: 'Order status updated', statusValue: status });
 }));
 

@@ -5,6 +5,7 @@ const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, ensureDispatchSchema } = require('../lib/deliveryDispatch');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 
 const router = express.Router();
@@ -14,15 +15,58 @@ const guard = [auth, requireType('delivery_boy')];
 let deliveryColumnsEnsured = false;
 async function ensureDeliveryColumns() {
   await ensureCommerzaSchema();
+  await ensureDispatchSchema();
   if (deliveryColumnsEnsured) return;
   await db.query(
     DB,
     `ALTER TABLE dbo.commerza_partner_staff
        ADD COLUMN IF NOT EXISTS current_latitude DOUBLE PRECISION,
        ADD COLUMN IF NOT EXISTS current_longitude DOUBLE PRECISION,
-       ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMP`
+       ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMP;
+
+     CREATE TABLE IF NOT EXISTS dbo.commerza_delivery_work_sessions (
+       id SERIAL PRIMARY KEY,
+       uid INTEGER NOT NULL,
+       pmid BIGINT NOT NULL DEFAULT 1,
+       started_at TIMESTAMP NOT NULL DEFAULT NOW(),
+       ended_at TIMESTAMP,
+       duration_seconds INTEGER NOT NULL DEFAULT 0,
+       work_date DATE NOT NULL DEFAULT CURRENT_DATE
+     );`
   ).catch(() => {});
   deliveryColumnsEnsured = true;
+}
+
+async function getWorkHoursSummary(uid) {
+  const closed = await db.queryOne(
+    DB,
+    `SELECT
+       COALESCE(SUM(CASE WHEN ended_at IS NOT NULL AND work_date = CURRENT_DATE THEN duration_seconds ELSE 0 END), 0)::int AS today_closed_seconds,
+       COALESCE(SUM(CASE WHEN ended_at IS NOT NULL THEN duration_seconds ELSE 0 END), 0)::int AS total_closed_seconds
+     FROM dbo.commerza_delivery_work_sessions
+     WHERE uid = @uid`,
+    { uid }
+  );
+  const openSession = await db.queryOne(
+    DB,
+    `SELECT id, started_at,
+            GREATEST(0, EXTRACT(EPOCH FROM (NOW() - started_at)))::int AS open_seconds
+     FROM dbo.commerza_delivery_work_sessions
+     WHERE uid = @uid AND ended_at IS NULL
+     ORDER BY id DESC
+     LIMIT 1`,
+    { uid }
+  );
+  const todayClosedSeconds = Number(closed?.today_closed_seconds || 0);
+  const totalClosedSeconds = Number(closed?.total_closed_seconds || 0);
+  const openSeconds = Number(openSession?.open_seconds || 0);
+  return {
+    todayClosedSeconds,
+    totalClosedSeconds,
+    todayActiveSeconds: todayClosedSeconds + openSeconds,
+    totalActiveSeconds: totalClosedSeconds + openSeconds,
+    activeSessionStartedAt: openSession ? openSession.started_at : null,
+  };
 }
 
 function mapFulfillmentToAppStatus(status) {
@@ -63,9 +107,11 @@ function formatOrderForApp(row) {
     deliveredAt: row.fulfillment_status === 'delivered' ? row.updated_at : null,
     status: mapFulfillmentToAppStatus(row.fulfillment_status),
     priority: String(row.priority || 'normal').toLowerCase(),
+    orderSource: String(row.order_source || 'customer'),
     totalAmount: Number(row.total_amount || 0),
     estimatedEarnings: Number(row.delivery_fee || 40),
     pickupDistanceKm: 0.8,
+    pickupDistanceKm: row.pickup_distance_km != null ? Number(Number(row.pickup_distance_km).toFixed(2)) : 0.8,
     deliveryDistanceKm: 2.5,
     estimatedMinutes: 20,
     paymentType: String(row.payment_status || '').toLowerCase() === 'paid' ? 'prepaid' : 'cod',
@@ -160,6 +206,8 @@ router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
     },
   });
 
+  const workSummary = await getWorkHoursSummary(user.id);
+
   res.json({
     status: 'true',
     message: 'Login successful',
@@ -181,6 +229,7 @@ router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
       hubPhone: user.hub_phone || '',
       totalDeliveries: Number(user.total_deliveries || 0),
       joinedDate: user.created_at,
+      ...workSummary,
     },
   });
 }));
@@ -207,6 +256,20 @@ router.post('/api/delivery/auth/refresh', asyncHandler(async (req, res) => {
 }));
 
 router.post('/api/delivery/auth/logout', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_delivery_work_sessions
+     SET ended_at = NOW(),
+         duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - started_at))::int)
+     WHERE uid = @uid AND ended_at IS NULL`,
+    { uid: req.user.uid }
+  );
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_partner_staff SET is_available = FALSE WHERE id = @uid',
+    { uid: req.user.uid }
+  );
   await revokeSession(req.user?.sid);
   res.json({ status: 'true', message: 'Signed out' });
 }));
@@ -226,6 +289,7 @@ router.get('/api/delivery/profile', ...guard, asyncHandler(async (req, res) => {
     { uid: req.user.uid }
   );
   if (!user) return res.status(404).json({ status: 'false', message: 'Partner not found' });
+  const workSummary = await getWorkHoursSummary(user.id);
   res.json({
     status: 'true',
     data: {
@@ -243,19 +307,72 @@ router.get('/api/delivery/profile', ...guard, asyncHandler(async (req, res) => {
       hubPhone: user.hub_phone || '',
       totalDeliveries: Number(user.total_deliveries || 0),
       joinedDate: user.created_at,
+      ...workSummary,
     },
   });
 }));
 
 router.patch('/api/delivery/availability', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
+  const uid = req.user.uid;
+  const pmid = Number(req.user.pmid || 1);
   const isAvailable = Boolean(req.body?.isAvailable);
+
+  if (isAvailable) {
+    const existingOpen = await db.queryOne(
+      DB,
+      'SELECT id FROM dbo.commerza_delivery_work_sessions WHERE uid = @uid AND ended_at IS NULL LIMIT 1',
+      { uid }
+    );
+    if (!existingOpen) {
+      await db.exec(
+        DB,
+        `INSERT INTO dbo.commerza_delivery_work_sessions (uid, pmid, started_at, work_date)
+         VALUES (@uid, @pmid, NOW(), CURRENT_DATE)`,
+        { uid, pmid }
+      );
+    }
+  } else {
+    await db.exec(
+      DB,
+      `UPDATE dbo.commerza_delivery_work_sessions
+       SET ended_at = NOW(),
+           duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (NOW() - started_at))::int)
+       WHERE uid = @uid AND ended_at IS NULL`,
+      { uid }
+    );
+  }
+
   await db.exec(
     DB,
     'UPDATE dbo.commerza_partner_staff SET is_available = @avail WHERE id = @uid',
-    { avail: isAvailable, uid: req.user.uid }
+    { avail: isAvailable, uid }
   );
-  res.json({ status: 'true', isAvailable });
+
+  const workSummary = await getWorkHoursSummary(uid);
+  res.json({ status: 'true', isAvailable, data: workSummary });
+}));
+
+router.get('/api/delivery/work-hours', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const uid = req.user.uid;
+  const workSummary = await getWorkHoursSummary(uid);
+  const sessions = await db.query(
+    DB,
+    `SELECT id, started_at, ended_at, duration_seconds, work_date
+     FROM dbo.commerza_delivery_work_sessions
+     WHERE uid = @uid
+     ORDER BY id DESC
+     LIMIT 30`,
+    { uid }
+  );
+  res.json({
+    status: 'true',
+    data: {
+      ...workSummary,
+      sessions,
+    },
+  });
 }));
 
 // ---- Live GPS Location Update --------------------------------------------------------------
@@ -408,19 +525,57 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
     `${ORDER_SELECT}
      WHERE o.pmid = @pmid
        AND o.delivery_method = 'local'
+     WHERE o.delivery_method = 'local'
        AND o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
      ORDER BY o.assigned_at DESC NULLS LAST, o.id DESC
      LIMIT 1`,
     { uid: req.user.uid, pmid }
+    { uid: req.user.uid }
   );
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
+
+function buildNearbyOrderFilter(rider) {
+  const hasRiderCoords = rider?.current_latitude != null && rider?.current_longitude != null;
+  if (!hasRiderCoords) {
+    return {
+      distSelect: '0.8::numeric AS pickup_distance_km',
+      radiusWhere: 'o.pmid = @pmid',
+      params: {},
+    };
+  }
+  const distExpr = HAVERSINE_SQL(
+    '@riderLat',
+    '@riderLng',
+    'COALESCE(sd.latitude, o.customer_latitude)',
+    'COALESCE(sd.longitude, o.customer_longitude)'
+  );
+  return {
+    distSelect: `CASE WHEN COALESCE(sd.latitude, o.customer_latitude) IS NOT NULL AND COALESCE(sd.longitude, o.customer_longitude) IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
+    radiusWhere: `(
+      (COALESCE(sd.latitude, o.customer_latitude) IS NOT NULL AND COALESCE(sd.longitude, o.customer_longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)
+      OR (COALESCE(sd.latitude, o.customer_latitude) IS NULL AND o.pmid = @pmid)
+    )`,
+    params: {
+      riderLat: Number(rider.current_latitude),
+      riderLng: Number(rider.current_longitude),
+      radiusKm: DEFAULT_RADIUS_KM,
+    },
+  };
+}
 
 router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const pmid = Number(req.user.pmid);
   // Only orders confirmed by the partner for local delivery (not shiprocket, not unconfirmed pending)
+  const rider = await db.queryOne(
+    DB,
+    'SELECT current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    { uid: req.user.uid }
+  );
+  const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
+
   const row = await db.queryOne(
     DB,
     `${ORDER_SELECT}
@@ -430,12 +585,41 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
          (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('accepted', 'preparing'))
          OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
        )
+    `SELECT sub.* FROM (
+       SELECT o.*,
+              sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
+              pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+              ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
+              ${distSelect}
+       FROM dbo.commerza_orders o
+       LEFT JOIN portal_master pm ON pm.pmid = o.pmid
+       LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+       LEFT JOIN LATERAL (
+         SELECT shortaddress, landmark, cityname, pincode
+         FROM dbo.ims_customeraddress ca
+         WHERE (lower(ca.email1) = lower(o.customer_email) OR ca.phoneno1 = o.customer_phone)
+           AND ca.isactive = TRUE
+         ORDER BY ca.isdefault DESC, ca.id DESC
+         LIMIT 1
+       ) ca ON TRUE
+       WHERE o.delivery_method = 'local'
+         AND ${radiusWhere}
+         AND (
+           (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
+           OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
+         )
+     ) sub
      ORDER BY
        CASE WHEN o.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
        CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
        o.id DESC
+       CASE WHEN sub.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
+       CASE lower(COALESCE(sub.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
+       sub.pickup_distance_km ASC,
+       sub.id DESC
      LIMIT 1`,
     { uid: req.user.uid, pmid }
+    { uid: req.user.uid, pmid, ...params }
   );
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
@@ -443,20 +627,48 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
 router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const pmid = Number(req.user.pmid);
+  const rider = await db.queryOne(
+    DB,
+    'SELECT current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    { uid: req.user.uid }
+  );
+  const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
+
   const rows = await db.query(
     DB,
     `${ORDER_SELECT}
      WHERE o.pmid = @pmid
        AND o.delivery_method = 'local'
+    `SELECT o.*,
+            sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
+            pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+            ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
+            ${distSelect}
+     FROM dbo.commerza_orders o
+     LEFT JOIN portal_master pm ON pm.pmid = o.pmid
+     LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN LATERAL (
+       SELECT shortaddress, landmark, cityname, pincode
+       FROM dbo.ims_customeraddress ca
+       WHERE (lower(ca.email1) = lower(o.customer_email) OR ca.phoneno1 = o.customer_phone)
+         AND ca.isactive = TRUE
+       ORDER BY ca.isdefault DESC, ca.id DESC
+       LIMIT 1
+     ) ca ON TRUE
+     WHERE o.delivery_method = 'local'
+       AND ${radiusWhere}
        AND (
          (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('accepted', 'preparing'))
+         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
          OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
        )
      ORDER BY
        CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
+       pickup_distance_km ASC,
        o.id DESC
      LIMIT 50`,
     { uid: req.user.uid, pmid }
+    { uid: req.user.uid, pmid, ...params }
   );
   res.json({ status: 'true', data: rows.map(formatOrderForApp) });
 }));
@@ -469,10 +681,12 @@ router.get('/api/delivery/orders/history', ...guard, asyncHandler(async (req, re
     `${ORDER_SELECT}
      WHERE o.pmid = @pmid
        AND o.assigned_delivery_user_id = @uid
+     WHERE o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('delivered', 'cancelled')
      ORDER BY o.updated_at DESC, o.id DESC
      LIMIT 50`,
     { uid: req.user.uid, pmid }
+    { uid: req.user.uid }
   );
   res.json({ status: 'true', data: rows.map(formatOrderForApp) });
 }));
@@ -484,9 +698,31 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const rider = await db.queryOne(
     DB,
     'SELECT full_name, phone FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    'SELECT full_name, phone, is_active, current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
     { uid: req.user.uid }
   );
   const updated = await db.exec(
+  if (!rider || !rider.is_active) {
+    return res.status(403).json({ status: 'false', message: 'Delivery partner account is inactive' });
+  }
+
+  const hasRiderCoords = rider.current_latitude != null && rider.current_longitude != null;
+  const distCheckSql = hasRiderCoords
+    ? `AND (
+         assigned_delivery_user_id = @uid
+         OR NOT EXISTS (
+           SELECT 1
+           FROM dbo.commerza_shop_details sd
+           WHERE sd.pmid = dbo.commerza_orders.pmid
+             AND sd.latitude IS NOT NULL
+             AND sd.longitude IS NOT NULL
+             AND ${HAVERSINE_SQL('@riderLat', '@riderLng', 'sd.latitude', 'sd.longitude')} > @radiusKm
+         )
+       )`
+    : '';
+
+  // Atomic row-locked assignment: only one delivery partner can claim an unassigned local order
+  const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = 'accepted',
@@ -502,18 +738,50 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
          (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('accepted', 'preparing'))
          OR assigned_delivery_user_id = @uid
        )`,
+       AND fulfillment_status IN ('pending', 'accepted', 'preparing')
+       AND (assigned_delivery_user_id IS NULL OR assigned_delivery_user_id = @uid)
+       ${distCheckSql}
+     RETURNING id`,
     {
       id,
       pmid,
       uid: req.user.uid,
       name: rider?.full_name || '',
       phone: rider?.phone || '',
+      name: rider.full_name || '',
+      phone: rider.phone || '',
+      riderLat: hasRiderCoords ? Number(rider.current_latitude) : 0,
+      riderLng: hasRiderCoords ? Number(rider.current_longitude) : 0,
+      radiusKm: DEFAULT_RADIUS_KM,
     }
   );
   if (!updated) {
+    const existing = await db.queryOne(
+      DB,
+      'SELECT id, assigned_delivery_user_id, fulfillment_status, delivery_method FROM dbo.commerza_orders WHERE id = @id LIMIT 1',
+      { id }
+    );
+    if (!existing) {
+      return res.status(404).json({ status: 'false', message: 'Order not found' });
+    }
+    if (existing.assigned_delivery_user_id != null && Number(existing.assigned_delivery_user_id) !== Number(req.user.uid)) {
+      return res.status(409).json({
+        status: 'false',
+        code: 'ORDER_ALREADY_ASSIGNED',
+        message: 'Order already picked by another delivery partner',
+      });
+    }
     return res.status(409).json({ status: 'false', message: 'Order is no longer available for local delivery' });
   }
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE order_id = @id AND uid <> @uid',
+    { id, uid: req.user.uid }
+  ).catch(() => {});
+
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -538,8 +806,11 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
      SET fulfillment_status = @status, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
     { id, pmid, uid: req.user.uid, status: dbStatus }
+     WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid, status: dbStatus }
   );
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -556,9 +827,73 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
          updated_at = NOW()
      WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
     { id, pmid, uid: req.user.uid, cod: isCodCollected }
+     WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid, cod: isCodCollected }
   );
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
+}));
+
+// ---- Delivery Partner Notifications (3km nearby local order alerts) -------------------------
+router.get('/api/delivery/notifications', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const rows = await db.query(
+    DB,
+    `SELECT n.id, n.order_id, n.order_number, n.order_source, n.title, n.body,
+            n.distance_km, n.is_read, n.created_at,
+            o.assigned_delivery_user_id, o.fulfillment_status
+     FROM dbo.commerza_delivery_notifications n
+     LEFT JOIN dbo.commerza_orders o ON o.id = n.order_id
+     WHERE n.uid = @uid
+     ORDER BY n.created_at DESC, n.id DESC
+     LIMIT 50`,
+    { uid: req.user.uid }
+  );
+
+  res.json({
+    status: 'true',
+    data: rows.map((r) => {
+      const pickedByOther =
+        r.assigned_delivery_user_id != null &&
+        Number(r.assigned_delivery_user_id) !== Number(req.user.uid);
+      return {
+        id: String(r.id),
+        title: pickedByOther ? `${r.title} (Picked)` : r.title,
+        body: pickedByOther
+          ? `Already picked by another delivery partner.`
+          : r.body,
+        timestamp: r.created_at,
+        category: 'order',
+        isRead: Boolean(r.is_read) || pickedByOther,
+        relatedOrderId: String(r.order_id),
+        orderSource: r.order_source,
+        distanceKm: Number(r.distance_km || 0),
+        isAvailable: !pickedByOther && r.assigned_delivery_user_id == null,
+      };
+    }),
+  });
+}));
+
+router.patch('/api/delivery/notifications/read-all', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE uid = @uid',
+    { uid: req.user.uid }
+  );
+  res.json({ status: 'true' });
+}));
+
+router.patch('/api/delivery/notifications/:id/read', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const id = parseInt(req.params.id, 10);
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE id = @id AND uid = @uid',
+    { id, uid: req.user.uid }
+  );
+  res.json({ status: 'true' });
 }));
 
 // ---- Customer Live Order & Rider Location Tracking -----------------------------------------
