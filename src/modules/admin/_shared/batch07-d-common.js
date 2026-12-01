@@ -163,7 +163,7 @@ async function getUsernameAndEmail(req, memberid, withWallets) {
  * Legacy: `if (Session["Admin_User"] == null) Response.Redirect("/")` (ends the response) => { redirect: '/' }.
  */
 async function approveReject(req, res) {
-  const RegNo = reqLong(req.p.RegNo, 'RegNo');
+  const RegNo = reqLong(req.p.RegNo, 'RegNo'); // (the member credited is the one stored on the request)
   const ID = reqLong(req.p.ID, 'ID');
   const GAKEY = nStr(req.p.GAKEY);
   const mode = nStr(req.p.mode);
@@ -190,7 +190,31 @@ async function approveReject(req, res) {
   return res.json(ret);
 }
 
+/** Data the .cshtml read itself: payment modes (all active / only the admin ones) and whether this employee needs a GA key. */
+async function viewData(req, adminOnly) {
+  const PayModes = await db.query(DB, `select pmoid, paymode from tbl_paymode where status = 1${adminOnly ? ' and isadminshow = 1' : ''} order by pmoid`, {});
+  return { PayModes, ...(await gaRequired(req)) };
+}
+async function gaRequired(req) {
+  return { GaRequired: !!(await new Admin_Security_Key().Get_Security_Key(req.user.emp_id)) };
+}
+/** "credited" SMS 1048 / e-mail 1044. Never throws: the money has already moved. */
+async function notifyCredit(Username, Amount) {
+  try {
+    const MemberDetails = await memberByUserName(Username);
+    const Id = need(MemberDetails).regNo;
+    const Frommsg = await smsAction(1048);
+    const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(Username, need(Frommsg).Sms_Content, '', '', 35, Id, 0, '', '', 0, Amount);
+    const Creditemailmsg = await emailAction(1044);
+    const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', need(Creditemailmsg).Email_Content,
+      MemberDetails.Emailid, '', 38, '', '', Id, 0, '', '', 0, 0, Amount);
+    fireSms(Frommsg, MemberDetails, Frommessg);
+    fireEmail(Creditemailmsg, MemberDetails, DynamicMsgForCredit);
+  } catch (ex) { /* swallowed like legacy */ }
+}
+
 module.exports = {
+  viewData, gaRequired, notifyCredit,
   FUND_MANAGEMENT_LIST1_PROPS, FUND_MANAGEMENT_LIST_PROPS, STOCK_DETAILS_PROPS, gaCheck, memberByUserName, smsAction, emailAction,
   need, fireSms, fireEmail, totalCountOf, decStr, reqLong, getUsernameAndEmail, approveReject,
 };

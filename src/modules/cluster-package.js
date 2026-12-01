@@ -10,6 +10,7 @@ const UtilityClass = require('../lib/UtilityClass');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
 const BlockChainAPI = require('../lib/BlockChainAPI');
 const Security_Key = require('../lib/Security_Key');
+const { checkTransactionPassword } = require('../lib/member/transactionPassword');
 
 const router = express.Router();
 
@@ -391,7 +392,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
         processingfee: '0.00',
         noofatccoin: TotalPayableAmount,
         investmentinr: InvestMentInINR,
-        fromregno: toInt32(Plid),
+        fromregno: toInt32(PayerRegNo),
         incometype: 0,
         memberofdirectincome,
         sides: side,
@@ -405,7 +406,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
       const Orderid = out1.tranids == null ? '' : String(out1.tranids);
       if (Orderid !== '' && UserName !== '') {
         const pf = await proc('affiliate', 'USP_MANAGEPAYITFORWARD', {
-          fromregno: toInt32(Plid),
+          fromregno: toInt32(PayerRegNo),
           toregno: RegNo,
           transaction_id: Orderid,
         });

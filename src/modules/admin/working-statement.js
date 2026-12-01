@@ -137,7 +137,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Working
     ViewBag.username = username;
     ViewBag.CrDrType = CrDrType;
     ViewBag.TrType = TrType;
-    const TotalRecord = B.toInt32(B.str(B.outVal(rows, 'TotalCount')));
+    const TotalRecord = rows.length ? B.toInt32(B.str(B.outVal(rows, 'TotalCount'))) : 0;
     ViewBag.CurrentPage = page;
     ViewBag.GridPageSize = MaxRows;
     ViewBag.TotalRecord = TotalRecord;

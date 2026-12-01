@@ -1,13 +1,14 @@
 'use strict';
 /** Port of Member/Controllers/CustomerPanel/KYCCheck.cs (KYCCheckController). Prefix /member. DB: 'affiliate' */
 const express = require('express');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const { queryOne, proc, procOne } = require('../../db');
 const { mapRow } = require('../../utils/shape');
 const config = require('../../config');
-const { auth } = require('../../middleware/auth');
+const { auth, requireType } = require('../../middleware/auth');
 const asyncHandler = require('../../middleware/asyncHandler');
 const paramsMw = require('../../middleware/params');
 const sessionStore = require('../../utils/sessionStore');
@@ -17,7 +18,20 @@ const QuickoKYCAPI = require('../../lib/member/QuickoKYCAPI');
 
 const router = express.Router();
 const DB = 'affiliate';
-const upload = multer({ storage: multer.memoryStorage() });
+const MAX_KYC_IMAGE = 5 * 1024 * 1024;
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_KYC_IMAGE, files: 2 } });
+/** multer errors (size / count) as a readable 400 instead of a 500 */
+const uploadKyc = (req, res, next) => upload.any()(req, res, (err) => {
+  if (!err) return next();
+  if (!(err instanceof multer.MulterError)) return next(err);
+  return res.status(400).json({ status: 'false', message: err.code === 'LIMIT_FILE_SIZE' ? 'Each image must be 5 MB or smaller.' : 'Invalid upload.' });
+});
+/** Extension from the file content (JPG / PNG only); null for anything else, whatever the client called it. */
+function kycImageExt(buf) {
+  if (buf.length > 3 && buf.subarray(0, 3).toString('hex') === 'ffd8ff') return '.jpg';
+  if (buf.length > 8 && buf.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return '.png';
+  return null;
+}
 
 // MemberKYC_details / AadhaarVerfication / VerifyPan / VerifyBankAccount / VerifyIfsc / AadhaarPanLinkStatus (bottom of KYCCheck.cs)
 const KYC_PROPS = ['PHOTOIMAGE', 'IDFRUNTIMGTYPE', 'IDFRUNTIMGNO', 'FRUNTIMG', 'BACKIMG', 'PCIDTYPE', 'PCIDNO', 'DOB', 'PANCARDIMG', 'ACCOUNTHOLDERNAME', 'ACCOUNTNO',
@@ -202,13 +216,13 @@ router.all(['/member/KYCCheck/Index{/:id}', '/member/referral/kyc{/:id}'], auth,
 }));
 
 // auth. multipart: FileUploader / TakeFile / FileUploaderBack (KYC_UploadWithDetail.FileUploader, .TakeFile, .FileUploaderBack)
-router.all('/member/KYCCheck/InsertKYC{/:id}', auth, upload.any(), asyncHandler(async (req, res) => {
+// Hardened versus legacy: member tokens only, JPG/PNG content check, random file names, approved documents locked, client-sent
+// ExistFileName / ExistBackName ignored (the procedure keeps the stored image when none is sent).
+router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), uploadKyc, asyncHandler(async (req, res) => {
   req.p = paramsMw.build(req); // re-bind now that the multipart body is parsed
   const find = (n) => (req.files || []).find((f) => f.fieldname.replace(/^ImageUpload\./i, '').toLowerCase() === n.toLowerCase() && f.size > 0) || null;
   const FileUploader = find('FileUploader');
   const FileUploaderBack = find('FileUploaderBack');
-  const ExistFileNameP = blank2null(req.p.ExistFileName);
-  const ExistBackNameP = blank2null(req.p.ExistBackName);
   let bankname = blank2null(req.p.bankname);
   let branchname = blank2null(req.p.branchname);
   let Accountholdername = blank2null(req.p.Accountholdername);
@@ -225,8 +239,6 @@ router.all('/member/KYCCheck/InsertKYC{/:id}', auth, upload.any(), asyncHandler(
   if (bankname === null && Residential_ProofType !== null && ddl_Taxdocument === null) MODE = '2'; // Residential Proof
   if (bankname === null && Residential_ProofType === null && ddl_Taxdocument !== null) MODE = '3'; // Taxation Document
   if (bankname !== null && Residential_ProofType === null && ddl_Taxdocument === null) MODE = '4'; // Bank
-  const ExistFileName = ExistFileNameP === null ? '' : ExistFileNameP;
-  const ExistBackName = ExistBackNameP === null ? '' : ExistBackNameP;
   if (bankname === null) bankname = '';
   if (branchname === null) branchname = '';
   if (Accountholdername === null) Accountholdername = '';
@@ -242,29 +254,49 @@ router.all('/member/KYCCheck/InsertKYC{/:id}', auth, upload.any(), asyncHandler(
   // PORT-NOTE: legacy saved under Server.MapPath("~/Kyc_Images/"); the folder name is aligned with the one the Index action reads (KYC_Images).
   const saveDir = path.join(config.uploadDir, str((config.app && config.app.KYC_Images) || 'KYC_Images'));
   const save = (file, name) => { fs.mkdirSync(saveDir, { recursive: true }); fs.writeFileSync(path.join(saveDir, name), file.buffer); };
-  const loginid = str(req.user.loginid); // ((Login)Session["Plid"]).LoginID
+  const fail = (message) => res.status(400).json({ status: 'false', message });
 
-  let files = '';
-  let filesbackid = '';
-  if (FileUploader !== null) {
-    const base = String(FileUploader.originalname).split(/[\\/]/).pop();
-    const extension = getExt(base);
-    // (the legacy block that built an unused "Kyc_Images<random><timestamp>.jpeg" name for non-.txt files had no effect and is omitted)
-    const filename = loginid + '_' + (await UtilityClass.GetTimestamp(new Date())) + extension;
-    save(FileUploader, filename);
-    files = filename;
-  } else {
-    files += ExistFileName;
+  if (!['1', '2', '3', '4'].includes(MODE)) return fail('Unknown KYC document type.');
+  await proc(DB, 'cmz_ensure_kyc_row', { p_regno: Plid });
+  const cur = await queryOne(DB, 'SELECT * FROM tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid: Plid });
+  const [statusCol, imageCol] = {
+    1: ['photostatus', 'photoimage'], 2: ['idfruntimgstatus', 'fruntimg'], 3: ['panstatus', 'pancardimg'], 4: ['bankstatus', 'bankimg'],
+  }[MODE];
+  if (Number(cur[statusCol]) === 2) return fail('This document is already approved. Contact support to change it.');
+  if (FileUploader === null && !str(cur[imageCol]).trim()) return fail('Choose an image to upload.');
+  if (MODE === '2') {
+    const idType = await queryOne(DB, 'SELECT 1 AS v FROM tbl_idtype WHERE status=true AND idtid::text=@t LIMIT 1', { t: String(Residential_ProofType) });
+    if (!idType) return fail('Select a valid document type.');
+    if (!/^[A-Za-z0-9 -]{4,30}$/.test(Id_Resno)) return fail('Enter a valid document number.');
   }
-  if (FileUploaderBack !== null) {
-    const base = String(FileUploaderBack.originalname).split(/[\\/]/).pop();
-    const extension = getExt(base);
-    const filenamebakimg = loginid + '_' + (await UtilityClass.GetTimestamp(new Date())) + extension;
-    save(FileUploaderBack, filenamebakimg);
-    filesbackid = filenamebakimg;
-  } else if ((FileUploader !== null && ExistBackName !== '') || (ExistFileName !== '' && ExistBackName !== '')) {
-    files += '~' + ExistBackName;
+  if (MODE === '3') {
+    Txt_TaxIdnumber = Txt_TaxIdnumber.trim().toUpperCase();
+    if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(Txt_TaxIdnumber)) return fail('Enter a valid PAN, e.g. ABCDE1234F.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(DOB) || Number.isNaN(Date.parse(DOB)) || Date.parse(DOB) > Date.now()) return fail('Enter a valid date of birth.');
+    ddl_Taxdocument = '1'; // PAN
+    if (Txt_TaxIdnumber !== str(cur.pcidno).toUpperCase()) {
+      const used = await memberKycDetails({ mode: 5, regno: 0, idtype: -1, pcidtype: 1, pcidno: Txt_TaxIdnumber });
+      if (/^Not Permission/i.test(used)) return fail('This PAN is already used by another member.');
+    }
   }
+  if (MODE === '4') {
+    IFSC = IFSC.trim().toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(IFSC)) return fail('Enter a valid 11-character IFSC.');
+    if (!/^\d{9,18}$/.test(AccountNo)) return fail('Enter a 9 to 18 digit account number.');
+    for (const v of [Accountholdername, bankname, branchname]) if (!v.trim() || v.length > 100) return fail('Fill in all the bank details.');
+  }
+  for (const f of [FileUploader, FileUploaderBack]) if (f !== null && kycImageExt(f.buffer) === null) return fail('Upload a JPG or PNG image.');
+
+  // /uploads is served publicly, so the names must not be guessable
+  const saved = [];
+  const store = (f) => {
+    const name = Plid + '_' + crypto.randomBytes(16).toString('hex') + kycImageExt(f.buffer);
+    save(f, name);
+    saved.push(name);
+    return name;
+  };
+  const files = FileUploader !== null ? store(FileUploader) : '';
+  const filesbackid = MODE === '2' && FileUploaderBack !== null ? store(FileUploaderBack) : '';
 
   const TempData = {};
   // legacy "files != null" is always true, so the "Image Not Selected" branch can never run
@@ -288,7 +320,8 @@ router.all('/member/KYCCheck/InsertKYC{/:id}', auth, upload.any(), asyncHandler(
     bankname,
     kyctype: 'OFFLINE',
   });
-  if (result === 'Failed') {
+  if (result === '' || result === 'Failed' || result === 'ERROR') {
+    for (const n of saved) fs.rmSync(path.join(saveDir, n), { force: true });
     TempData.Failed = result;
     sessionStore.set(req, 'TempData.Failed', result);
   } else {

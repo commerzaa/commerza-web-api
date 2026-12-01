@@ -9,6 +9,7 @@ const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { mapRow, mapRows, netDate } = require('../utils/shape');
 const UtilityClass = require('../lib/UtilityClass');
+const { checkTransactionPassword } = require('../lib/member/transactionPassword');
 
 const router = express.Router();
 
@@ -121,6 +122,12 @@ router.post('/api/withdrawal_request', auth, h(async (req, res) => {
   const { bankName, branchName, IFSC, accountHolderName, accountNumber } = req.p;
   const withdrawaltype = reqLong(req.p.withdrawaltype);
   const responseData = [];
+
+  // Transaction password (not checked by legacy), for member tokens, before any balance read, write or payout call.
+  if (req.user && req.user.userType === 'member') {
+    const tp = await checkTransactionPassword(Plid, req.p.TransactionPassword);
+    if (!tp.ok) return res.json([{ status: 'false', message: tp.message, data: 'error^' + tp.message }]);
+  }
 
   // legacy first block only read TBL_SMSACTION(9) / tbl_emailaction(9) / TBL_MEMBERAUTHENTICATION flags; results were unused (all uses commented out).
 

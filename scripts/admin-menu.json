@@ -1,0 +1,338 @@
+[
+ {
+  "cat": "",
+  "main": "Help Desk",
+  "icon": "bx bx-tachometer",
+  "title": "Create Ticket",
+  "href": "/AdminPanel/Create-Ticket"
+ },
+ {
+  "cat": "",
+  "main": "Help Desk",
+  "icon": "bx bx-tachometer",
+  "title": "Ticket List",
+  "href": "/AdminPanel/All-Ticket"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "All Member",
+  "href": "/AdminPanel/All-Member-List"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "Paid Member",
+  "href": "/AdminPanel/All-Member-List-Paid"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "Blocked Member",
+  "href": "/AdminPanel/Blocked-Member-List"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "Member KYC",
+  "href": "/AdminPanel/Member-KYC-List"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "Change Password",
+  "href": "/AdminPanel/Change-Password-by-Admin"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "My Downline list",
+  "href": "/AdminPanel/MyDownlineList"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Member Manage.",
+  "icon": "bx bxs-group",
+  "title": "Gernation Member",
+  "href": "/AdminPanel/All-gernation-List"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Binary Tree",
+  "href": "/AdminPanel/MyCommunity-Matrix"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Binary Downline",
+  "href": "/AdminPanel/all-downline-member-list"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Level Tree",
+  "href": "/AdminPanel/Level-Tree2"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Level Downline",
+  "href": "/AdminPanel/Level_DownLine"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Auto Matrix Tree",
+  "href": "/AdminPanel/Auto-Matrix-Tree"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Auto Purchase Tree",
+  "href": "/AdminPanel/auto-purchase-tree"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Auto Repurchase Tree",
+  "href": "/AdminPanel/auto-repurchase-tree"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Global Upline",
+  "href": "/AdminPanel/global-upline"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Block Unblock History",
+  "href": "/AdminPanel/BlockUnblock-History"
+ },
+ {
+  "cat": "Members and community",
+  "main": "Community Report",
+  "icon": "bx bxs-report",
+  "title": "Direct Referral List",
+  "href": "/AdminPanel/direct-referral-list"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Credit Wallet",
+  "href": "/AdminPanel/fund-management"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Debit Wallet",
+  "href": "/AdminPanel/debit-fund"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Wallet Statement",
+  "href": "/AdminPanel/Ewallet-statements"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Cr/Dr Report",
+  "href": "/AdminPanel/E-Wallet-Cr-Dr"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "E-Wallet Request",
+  "href": "/AdminPanel/Ewallet-Request-List"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Credit Income Wallet",
+  "href": "/AdminPanel/E-wallet-management"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "E-Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Debit Income Wallet",
+  "href": "/AdminPanel/Debit-Commission"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "Cash Wallet",
+  "icon": "bx bxs-wallet",
+  "title": "Wallet Statement",
+  "href": "/AdminPanel/Working-Statement"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "Shopping Wallet",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Wallet Statement",
+  "href": "/AdminPanel/Shopping-Wallet-Statement"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "CP Points",
+  "icon": "bx bxs-wallet-alt",
+  "title": "CP Ponits Request",
+  "href": "/AdminPanel/cppointrequest"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "CP Points",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Merchant Transfer Report",
+  "href": "/AdminPanel/member-all_cp-point"
+ },
+ {
+  "cat": "Wallet Management",
+  "main": "CP Points",
+  "icon": "bx bxs-wallet-alt",
+  "title": "Merchant Transfer Distribute",
+  "href": "/AdminPanel/merchant-transfer-distribute"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Direct Income",
+  "href": "/AdminPanel/referral-bonus-report"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Referral Income",
+  "href": "/AdminPanel/Rollup-bonus-report"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Smart Work Income",
+  "href": "/AdminPanel/smart-work-income"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Auto Repurchase Income",
+  "href": "/AdminPanel/leadership-bonus-report"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Generation Income",
+  "href": "/AdminPanel/binary-level-income"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Income Report",
+  "icon": "bx bx-dollar-circle",
+  "title": "Auto Purchase Income",
+  "href": "/AdminPanel/auto-purchase-income"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Financial Reports",
+  "icon": "bx bx-money",
+  "title": "Purchased Packages",
+  "href": "/AdminPanel/subscription-request"
+ },
+ {
+  "cat": "Financial Management",
+  "main": "Financial Reports",
+  "icon": "bx bx-money",
+  "title": "Upgrade Member List",
+  "href": "/AdminPanel/Upgrade-package-List"
+ },
+ {
+  "cat": "Payout Management",
+  "main": "Bank Withdrawals",
+  "icon": "bx bxs-bank",
+  "title": "Pending Payout",
+  "href": "/AdminPanel/Bank-Withdrawal-Request"
+ },
+ {
+  "cat": "Payout Management",
+  "main": "Bank Withdrawals",
+  "icon": "bx bxs-bank",
+  "title": "Payout History",
+  "href": "/AdminPanel/withdrawal-history"
+ },
+ {
+  "cat": "CMS Management",
+  "main": "CMS Master",
+  "icon": "bx bxs-component",
+  "title": "Visitor News",
+  "href": "/AdminPanel/Visitor-news?type=v"
+ },
+ {
+  "cat": "Settings",
+  "main": "Master Settings",
+  "icon": "bx bx-cog",
+  "title": "Package (Kit) Master",
+  "href": "/AdminPanel/Manage-Kits"
+ },
+ {
+  "cat": "Settings",
+  "main": "Member Rights & Permissions",
+  "icon": "bx bx-cog",
+  "title": "Member Menu Right",
+  "href": "/AdminPanel/List-Member-Role"
+ },
+ {
+  "cat": "User Management",
+  "main": "User Manager",
+  "icon": "bx bxs-user",
+  "title": "Add New Employee",
+  "href": "/AdminPanel/new-employee"
+ },
+ {
+  "cat": "User Management",
+  "main": "User Manager",
+  "icon": "bx bxs-user",
+  "title": "Employee List",
+  "href": "/AdminPanel/employee-list"
+ },
+ {
+  "cat": "User Management",
+  "main": "User Manager",
+  "icon": "bx bxs-user",
+  "title": "Admin Role List",
+  "href": "/AdminPanel/List-Admin-Role"
+ },
+ {
+  "cat": "User Management",
+  "main": "User Manager",
+  "icon": "bx bxs-user",
+  "title": "Add Admin Role",
+  "href": "/AdminPanel/add-Admin-Role"
+ }
+]

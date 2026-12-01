@@ -86,8 +86,8 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/auto-pu
   const AllFreeList = mapRows(rows, PROPS);
   const tc = str(col(rows[0], 'totalcount'));
   const TotalRecord = parseInt(tc === '' ? '0' : tc, 10);
-  const TOTALNETINCOMES = dec(col(rows[0], 'totalnetincome'));
-  const TOTALINCOMES = dec(col(rows[0], 'totalincome'));
+  const TOTALNETINCOMES = rows.length ? dec(col(rows[0], 'totalnetincome')) : 0;
+  const TOTALINCOMES = rows.length ? dec(col(rows[0], 'totalincome')) : 0;
   ViewBag.CurrentPage = page;
   ViewBag.GridPageSize = MaxRows; ViewBag.dynamicpagging = dynamicpagging;
   ViewBag.TotalRecord = TotalRecord;

@@ -134,7 +134,7 @@ router.all(`/admin/${C}/ChangePassword{/:id}`, adminAuth, asyncHandler(async (re
       if (result > 0) {
         const EmailContenForKycApprove = await db.queryOne(DB, 'select * from tbl_emailaction where eid = 1049 limit 1', {});
         const ChangedPassword = await db.queryOne(DB, 'select * from tbl_smsaction where id = 1053 limit 1', {});
-        if (!ChangedPassword || !EmailContenForKycApprove) throw NRE();
+        if (ChangedPassword && EmailContenForKycApprove) {
         const ChangedMessage = await UtilityClass.FindingSmsContentWithUserIdPassword(username, col(ChangedPassword, 'sms_content'), '', newpass, 40, 0, 0, '',
           '', 0, 0, newpass, getselectedval);
         const EmailSubject = col(EmailContenForKycApprove, 'email_subject');
@@ -151,6 +151,7 @@ router.all(`/admin/${C}/ChangePassword{/:id}`, adminAuth, asyncHandler(async (re
         if (Number(col(ChangedPassword, 'sms_send_status')) === 1) {
           (async () => { await UtilityClass.SendSMSWithAPI(col(Row, 'mobile'), ChangedMessage, '1'); })()
             .catch((e) => console.error('[Change_Password_by_Admin] sms thread:', e.message));
+        }
         }
       }
       let PasswordType = '';

@@ -35,7 +35,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/cppoint
     // [USP_MDREQUESTEDWITHDRAWALLIST] @STARTROWINDEX,@MAXROWS,@SEARCHFIELD,@SEARCHVALUE,@STATUS,@FROMDATE,@TODATE,@TOTALCOUNT OUT,@TDMID
     const rows = await db.proc(DB, 'USP_MDREQUESTEDWITHDRAWALLIST', {
       STARTROWINDEX: page, MAXROWS: MaxRows, SEARCHFIELD: '', SEARCHVALUE: searchvalue.trim(), STATUS: RequestType, FROMDATE: fromDate, TODATE: toDate,
-      TDMID: '0',
+      TMDID: '0',
     });
     const list = mapRows(rows, PROPS);
     const ViewBag = { fromDate, toDate, searchvalue, RequestType };

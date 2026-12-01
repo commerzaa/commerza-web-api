@@ -25,7 +25,7 @@ let url1 = '';
 /** [USP_FUND_HISTORY] @TFHID,@FROMDATE,@TODATE,@StartRowIndex,@MaxRows,@StrResult,@TotalCount OUT,@TOTALCRAMOUNT OUT,@TOTALDRAMOUNT OUT,@CRDRTYPE,
  *  @TRTYPE,@CRAMOUNT OUT,@DRAMOUNT OUT,@AVALIBALEFUND OUT,@MODE,@ORDERBYDATE,@Emp_ID,@SessionID,@Remark,@SearchFields,@SearchValue,@transtype */
 const fundHistory = (o) => db.proc(DB, 'USP_FUND_HISTORY', {
-  TFHID: o.Plid, FROMDATE: o.FromDate, TODATE: o.ToDate, StartRowIndex: o.Page, MaxRows: o.MaxRows, StrResult: '', CRDRTYPE: o.SearchField,
+  TFHID: o.Plid, FROMDATE: o.FromDate, TODATE: o.ToDate, StartRowIndex: o.Page, MaxRows: o.MaxRows, CRDRTYPE: o.SearchField,
   TRTYPE: 0, MODE: 1, ORDERBYDATE: o.orderbydate, Emp_ID: o.Empid, SessionID: '0', Remark: o.Remark, SearchFields: o.SearchFields,
   SearchValue: o.SearchValue, transtype: o.transtype,
 });

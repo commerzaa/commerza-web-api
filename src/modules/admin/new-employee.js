@@ -46,7 +46,9 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/new-emp
     ViewBag.RoleList = await new Roll_master().AllRoleList(req);
     const Empid = req.user.emp_id;
     // SELECT ISNULL(MAX(EMP_ID),0)+1 FROM TBL_EMPLOYEE_MASTER
-    const EmpId = firstCol(await db.query(DB, 'select coalesce(max(emp_id),0)+1 from tbl_employee_master', {}));
+    let EmpId = Number(firstCol(await db.query(DB, 'select coalesce(max(emp_id),0)+1 from tbl_employee_master', {})));
+    // the code is also the login id: skip codes that are already taken
+    while (await db.queryOne(DB, 'select 1 as x from tbl_employee_master where emp_code = @c or emp_loginid = @c limit 1', { c: '50000' + EmpId })) EmpId += 1;
     if (ViewBag.AutoEmpCode === undefined || ViewBag.AutoEmpCode === null) ViewBag.AutoEmpCode = '50000' + EmpId;
     const _DashboardRole = mapRows(await db.proc(DB, 'USP_GET_DASHBOARDROLLROLEDETAIL', { EMPID: Empid }), DASHROLE_PROPS);
     if (_DashboardRole.length > 0) ViewBag.dashboardrole = _DashboardRole;
@@ -105,7 +107,7 @@ async function addOrUpdate(req, res, intflag) {
   const Emp_Email = nStr(req.p.Emp_Email);
   const Emp_Mobile = nStr(req.p.Emp_Mobile);
   const Emp_PanNo = nStr(req.p.Emp_PanNo);
-  const Emp_Image = nStr(req.p.Emp_Image);
+  const Emp_Image = nStr(req.p.Emp_Image) || '';
   const ext = nStr(req.p.ext);
   const Maxlimit = nStr(req.p.Maxlimit);
   const TotalDashboardRoles = nStr(req.p.TotalDashboardRoles);

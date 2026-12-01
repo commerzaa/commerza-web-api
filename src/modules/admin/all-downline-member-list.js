@@ -128,7 +128,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/all-dow
     const LRMember = mapRows(rows, ADMLR_PROPS);
     const tc = outStr(col(rows[0], 'totalcount'));
     const TotalRecord = parseInt(tc === '' ? '0' : tc, 10);
-    const TotalInvesments = toDec(outStr(col(rows[0], 'totalinvesment'))); // Convert.ToDecimal(Value.ToString()) ("" => FormatException => catch)
+    const TotalInvesments = rows.length ? toDec(outStr(col(rows[0], 'totalinvesment'))) : 0; // Convert.ToDecimal(Value.ToString()) ("" => FormatException => catch)
     Object.assign(ViewBag, {
       CurrentPage: page, GridPageSize: MaxRows, dynamicpagging, orderbydate, TotalRecord, TotalInvesments, NoPerPage: await UtilityClass.GridNumbersPerPage(),
       fromDate: fromdate, orderbylevel, SearchValue, SearchField, toDate: todate, side: Side, SponserID, Name, Username, Level,

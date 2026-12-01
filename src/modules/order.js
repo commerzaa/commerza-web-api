@@ -10,6 +10,7 @@ const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const UtilityClass = require('../lib/UtilityClass');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
+const { findShoppingCustomer } = require('../lib/member/shoppingAccount');
 
 const router = express.Router();
 
@@ -163,7 +164,15 @@ async function statusOrderList(req, res, status) {
 router.post('/api/OrderList', auth, asyncHandler(async (req, res) => {
   const p = req.p;
   const page = toInt32Nullable(p.page);
-  const list = await orderListCore(p.Plid, p.SearchField, p.loginID, p.SearchValue, page, p.fromDate, p.toDate, p.Orderid);
+  // PORT-NOTE (security): the order list is filtered by the shopping LOGINID, which legacy took from the request (loginID),
+  // so any caller could read another customer's orders. For a member token it is now the shopping account of the signed-in
+  // member (lib/member/shoppingAccount.js); the client value is ignored.
+  let loginID = p.loginID;
+  if (req.user && req.user.userType === 'member') {
+    const customer = await findShoppingCustomer(req.user.plid);
+    loginID = customer ? customer.loginid : '';
+  }
+  const list = await orderListCore(p.Plid, p.SearchField, loginID, p.SearchValue, page, p.fromDate, p.toDate, p.Orderid);
   res.json([{ status: 'true', message: 'success', data: groupOrders(list) }]);
 }));
 

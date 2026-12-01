@@ -177,7 +177,8 @@ async function SendConfirmationEmail(req, ToEmail, Username, Text) {
 // route-config: "AdminPanel/Create-Ticket" -> Create_Ticket/Index
 router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Create-Ticket'], adminAuth, asyncHandler(async (req, res) => {
   void req.p.transID;
-  return res.json({ view: '~/Views/AdminPanel/Create_Ticket/Index.cshtml', ImageName: '../../icons/Noimg.png' });
+  const categories = await db.query(DB, "select catid, categoryname from categorymaster where status = '1' order by catid", {}); // the view called categorymasterList()
+  return res.json({ view: '~/Views/AdminPanel/Create_Ticket/Index.cshtml', ImageName: '../../icons/Noimg.png', categories });
 }));
 
 // ---------------------------------------------------------------- JsonResult CreateTicket(...)
@@ -195,7 +196,7 @@ router.all(`/admin/${C}/CreateTicket{/:id}`, adminAuth, asyncHandler(async (req,
     let AllImageName = '';
     let toRegNo = 0;
     // PORT-NOTE: legacy concatenated memberid into the SQL (injection); parameterised.
-    const reg = await db.scalar(DB, 'select regno from member_master where username = @memberid and status = 1 limit 1', { memberid });
+    const reg = await db.scalar(DB, 'select regno from member_master where username = @memberid and status = true limit 1', { memberid });
     toRegNo = reg === null || reg === undefined ? 0 : Number(reg); // Convert.ToDouble(null) => 0
     const PanImage = popupimg; void PanImage;
     let OneByOneImageName = '';

@@ -122,6 +122,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/Member-
     const r = await ExportReport(req, res, dynamicpagging, page, SearchField, AllStatus, SearchValue, FromDate, ToDate, Userkycattempt, ViewBag);
     if (r.sent) return undefined;
   }
+  ViewBag.ListKycType = await db.query(DB, 'select ktid, title from tbl_kyctype where status = true order by ktid', {});
   return res.json({ view: '~/Views/AdminPanel/Member_KYC_List/Index.cshtml', Model: ListKyc_Deatils, ...ViewBag });
 }));
 
@@ -148,7 +149,8 @@ function readFirstLine(MemberURL, name) {
 }
 async function kycImage(Regno, MODE) {
   const WebsiteUrls = firstCol(await db.query(DB, 'select software_url from tbl_companymaster where comid = 1', {}));
-  const rows = await db.proc(DB, 'USP_MEMBERKYC_STATUSIMG', { MODE, REGNO: Regno });
+  void MODE; // T-SQL modes 1-4 return image columns of this one row
+  const rows = await db.query(DB, 'select photoimage, fruntimg, backimg, pancardimg, bankimg from tbl_member_kyc_details where regno = @Regno limit 1', { Regno });
   if (!rows.length) throw nullRef(); // lstimg.X on a null row
   return { WebsiteUrls: WebsiteUrls === null ? '' : WebsiteUrls, lstimg: mapRow(rows[0], GET_ALL_IMAGE) };
 }

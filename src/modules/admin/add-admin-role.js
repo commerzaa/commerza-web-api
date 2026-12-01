@@ -42,9 +42,9 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/add-Adm
     const GEtorlldetails = await db.queryOne(DB, 'select rid, rolename, description, date, status from tbl_rolemaster where rid = @rid limit 1', { rid });
     if (GEtorlldetails) {
       ViewBag.rid = rid;
-      if (col(GEtorlldetails, 'rolename') == null || col(GEtorlldetails, 'description') == null) throw new Error('Object reference not set to an instance of an object.');
+      if (col(GEtorlldetails, 'rolename') == null) throw new Error('Object reference not set to an instance of an object.');
       ViewBag.rollName = String(col(GEtorlldetails, 'rolename')).trim();
-      ViewBag.discription = String(col(GEtorlldetails, 'description')).trim();
+      ViewBag.discription = String(col(GEtorlldetails, 'description') ?? '').trim();
     }
   }
   // USP_ROLELIST @rid,@EID

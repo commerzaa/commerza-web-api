@@ -390,11 +390,8 @@ router.all(`${BASE}/BindDistrict{/:id}`, asyncHandler(async (req, res) => {
 // BindCITy(int SID, int? DID)
 // public
 router.all(`${BASE}/BindCITy{/:id}`, asyncHandler(async (req, res) => {
-  const did = parseInt(req.p.DID, 10);
-  const rows = !Number.isNaN(did) && did > 0
-    ? await query(DB, 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where did = @did and active = true order by cityname', { did })
-    : await query(DB, 'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
-  res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'DID', 'CITYNAME', 'PINCODE', 'ACTIVE']));
+  const rows = await query(DB, 'select ctid_col as ctid, cid, sid, cityname, active from city where sid = @sid and active = true order by cityname', { sid: reqInt(req.p.SID) });
+  res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'CITYNAME', 'ACTIVE']));
 }));
 
 // CheckCheckboxOnTheBehalfOfPermission()

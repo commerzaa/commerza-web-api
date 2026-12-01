@@ -1,0 +1,100 @@
+'use strict';
+/**
+ * Who may call which backoffice route (src/modules/adminApi.js).
+ * super_admin may call everything. Every other role may call only the routes listed here, so a new route is
+ * super_admin-only until it is added. Keys are "METHOD <route path exactly as declared>".
+ */
+const db = require('../db');
+
+const DB = 'shopping';
+const ADMIN_ROLES = ['super_admin', 'moderator', 'finance', 'support'];
+const STAFF = ['moderator', 'finance', 'support'];
+
+const ROUTE_ROLES = {
+  // Everyone: own session, dashboard, order list
+  'POST /api/admin/logout': STAFF,
+  'GET /api/admin/stats': STAFF,
+  'GET /api/admin/orders': STAFF,
+
+  // Moderator: review shops and products, read the catalog
+  'GET /api/admin/shops': ['moderator', 'support'],
+  'PATCH /api/admin/shops/:pmid/verify': ['moderator'],
+  'GET /api/admin/products': ['moderator', 'support'],
+  'PATCH /api/admin/products/:sprid/review': ['moderator'],
+  'PATCH /api/admin/products/:sprid/toggle-active': ['moderator'],
+  'GET /api/admin/categories': ['moderator'],
+  'GET /api/admin/categories/:catid/catalog-rules': ['moderator'],
+  'GET /api/admin/units': ['moderator'],
+  'GET /api/admin/sizes': ['moderator'],
+
+  // Finance: packages (read), subscription and top-up payments
+  'GET /api/admin/packages': ['finance'],
+  'GET /api/admin/subscriptions': ['finance'],
+  'PATCH /api/admin/subscriptions/:id/review': ['finance'],
+  'GET /api/admin/topups': ['finance'],
+  'PATCH /api/admin/topups/:id/review': ['finance'],
+
+  // Backoffice pages: any staff role reaches the route, then boAccess (adminBackoffice.js) checks the page
+  'GET /api/admin/bo-summary': STAFF,
+  'GET /api/admin/bo/:page': STAFF,
+  'GET /api/admin/bo/:page/:id': STAFF,
+  'POST /api/admin/bo/:page': STAFF,
+  'POST /api/admin/bo/:page/bulk': STAFF,
+  'PUT /api/admin/bo/:page/:id': STAFF,
+  'POST /api/admin/bo/:page/:id/action/:name': STAFF,
+  'POST /api/admin/bo/:page/:id/reply': STAFF,
+
+  // Finance: record a refund that was paid out
+  'PATCH /api/admin/orders/:id/refund': ['finance'],
+
+  // Support: order status and disputes
+  'PATCH /api/admin/orders/:id/status': ['support'],
+  'GET /api/admin/disputes': ['moderator', 'support'],
+  'POST /api/admin/disputes': ['support'],
+  'PATCH /api/admin/disputes/:id': ['support'],
+};
+
+const anyParam = (path) => path.replace(/:[a-z]+/gi, ':x');
+/** True when the role may call the route; parameter names in the path do not matter. */
+function roleMayCall(role, method, path) {
+  if (role === 'super_admin') return true;
+  const key = `${method} ${anyParam(path)}`;
+  return Object.entries(ROUTE_ROLES).some(([k, roles]) => anyParam(k) === key && roles.includes(role));
+}
+
+const normEmail = (v) => String(v || '').trim().toLowerCase();
+
+/** Current role of the account behind a token/session payload, or null when it may no longer sign in. */
+async function currentAdminRole(payload, runner) {
+  if (!payload || payload.userType !== 'admin' || !Number.isInteger(payload.staffId)) return null;
+  const email = normEmail(payload.userName);
+  if (payload.staffId === 0) { // the ADMIN_EMAIL / ADMIN_PASSWORD account
+    const adminEmail = normEmail(process.env.ADMIN_EMAIL);
+    return adminEmail && process.env.ADMIN_PASSWORD && email === adminEmail ? 'super_admin' : null;
+  }
+  const sql = 'SELECT role FROM commerza_admin_users WHERE id = @id AND lower(email) = @email AND is_active = true LIMIT 1';
+  const params = { id: payload.staffId, email };
+  const row = runner ? await runner.queryOne(sql, params) : await db.queryOne(DB, sql, params);
+  return row && ADMIN_ROLES.includes(row.role) ? row.role : null;
+}
+
+/** Runs after `auth`. Uses the role stored now, not the one in the token, so changes apply at once. */
+async function adminAccess(req, res, next) {
+  try {
+    const role = req.user && req.user.sid ? await currentAdminRole(req.user) : null;
+    if (!role) {
+      return res.status(401).json({ status: 'false', message: 'Your session is no longer valid. Please sign in again.', code: 'SESSION_ENDED' });
+    }
+    const method = req.method === 'HEAD' ? 'GET' : req.method;
+    const allowed = role === 'super_admin' || (ROUTE_ROLES[`${method} ${req.route.path}`] || []).includes(role);
+    if (!allowed) {
+      return res.status(403).json({ status: 'false', message: 'You do not have permission to do this', code: 'ROLE_FORBIDDEN' });
+    }
+    req.user.role = role;
+    return next();
+  } catch (e) {
+    return next(e);
+  }
+}
+
+module.exports = { ADMIN_ROLES, ROUTE_ROLES, roleMayCall, currentAdminRole, adminAccess };

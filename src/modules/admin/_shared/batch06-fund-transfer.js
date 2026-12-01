@@ -24,6 +24,8 @@ async function debitFunds(req, res, procName) {
   const ga = await gaCheck(EmpId, GAKEY);
   if (ga) return res.json(ga);
   const MemberDetails = await memberByUserName(Username);
+  // PORT-NOTE: the regno and the username come from the browser; they must be the same member.
+  if (!MemberDetails || Number(MemberDetails.regNo) !== Id) return res.json('Error^Some error occured.Try typing username again.');
   const Employeeid = req.user.emp_id;
   // [<proc>] @Mode,@RegNo,@ByUserRegNo,@Type,@Amount,@Remark,@StrResult OUT,@TotalCount OUT,@FromDate,@ToDate,@StartRowIndex,@MaxRows,@TFHID,
   //   @EMAILID,@MINAMOUNT,@MAXAMOUNT,@ISVERIFIEDBYADMIN,@ORDERBYFIELD,@PaymentMode,@TransactionId,@ACTIVITYBYUSER,@ACTIVITY_BY_EMP_ID,@TXID,
@@ -36,12 +38,14 @@ async function debitFunds(req, res, procName) {
   });
   ret = outStr(row, 'StrResult');
   if (ret === 'success') {
+    try { // the money has moved: a missing template must not look like a failed debit
     const Frommsg = await smsAction(1049);
     const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(Username, need(Frommsg).Sms_Content, '', '', 36, Id, 0, '', '', Amount, 0);
     const Debitemailmsg = await emailAction(1045);
     const DynamicMsgForDebit = await UtilityClass.FindingEmailContentWithUserIdPassword('', need(Debitemailmsg).Email_Content, need(MemberDetails).Emailid, '', 39, '', '', Id, 0, '', '', 0, Amount, 0);
     fireSms(Frommsg, MemberDetails, Frommessg);
     fireEmail(Debitemailmsg, MemberDetails, DynamicMsgForDebit);
+    } catch (ex) { console.error('[admin] debit notification failed:', ex.message); }
   }
   return res.json(ret);
 }

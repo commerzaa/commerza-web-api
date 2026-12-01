@@ -108,7 +108,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/fund-ma
     ISVERIFIEDBYADMIN: IsVerifiedByAdmin, ORDERBYFIELD: OrderBy, PAYMENTMODE: Paymentmode, TransactionId, ACTIVITYBYUSER: '', ACTIVITY_BY_EMP_ID: 0,
   });
   const Obj = mapRows(rows, D.FUND_MANAGEMENT_LIST1_PROPS);
-  const TotalRecord = D.totalCountOf(rows, 'TotalCount', true); // Convert.ToInt32(TotalCount.Value.ToString())
+  const TotalRecord = D.totalCountOf(rows, 'TotalCount', false); // Convert.ToInt32(TotalCount.Value.ToString())
   ViewBag.CurrentPage = page;
   ViewBag.GridPageSize = MaxRows;
   ViewBag.TotalRecord = TotalRecord;
@@ -128,7 +128,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/fund-ma
     await DownloadExcelForBulkApprovalProcessedOpen(req, res, fromdate, todate, Paymentmode, ViewBag);
     return undefined; // legacy Response.Redirect ended the request
   }
-  return res.json({ view: '~/Views/AdminPanel/Fund_Management/Index.cshtml', Model: Obj, ...ViewBag });
+  return res.json({ view: '~/Views/AdminPanel/Fund_Management/Index.cshtml', Model: Obj, ...ViewBag, ...(await D.viewData(req, true)) });
 }));
 
 // ---------------------------------------------------------------- public void DownloadExcelForBulkApprovalProcessedOpen(string FromDate, string ToDate, string Paymentmode)
@@ -155,6 +155,7 @@ router.all(`/admin/${C}/AddFunds{/:id}`, optionalAuth, asyncHandler(async (req, 
   if (ga) return res.json(ga);
 
   const MemberDetails = await D.memberByUserName(Username);
+  if (!MemberDetails || Number(MemberDetails.regNo) !== Id) return res.json('Error^Some error occured.Try typing username again.');
   const Employeeid = req.user.emp_id;
   // [Usp_Fund_Transfer] ... @AMTTOTAL out,@EID,@orderbydate,@SessionID  (TransactionalBehavior.DoNotEnsureTransaction, CommandTimeout 1000)
   const row = await db.procOne(DB, 'Usp_Fund_Transfer', {
@@ -164,17 +165,7 @@ router.all(`/admin/${C}/AddFunds{/:id}`, optionalAuth, asyncHandler(async (req, 
     orderbydate: '', SessionID: '0',
   });
   ret = B.outStr(row, 'StrResult');
-  if (ret === 'success') {
-    try {
-      const Frommsg = await D.smsAction(1048);
-      const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(Username, D.need(Frommsg).Sms_Content, '', '', 35, Id, 0, '', '', 0, Amount);
-      const Creditemailmsg = await D.emailAction(1044);
-      const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', D.need(Creditemailmsg).Email_Content,
-        D.need(MemberDetails).Emailid, '', 38, '', '', Id, 0, '', '', 0, 0, Amount);
-      D.fireSms(Frommsg, MemberDetails, Frommessg);
-      D.fireEmail(Creditemailmsg, MemberDetails, DynamicMsgForCredit);
-    } catch (ex) { /* swallowed like legacy */ }
-  }
+  // PORT-NOTE: nothing is credited here any more (see USP_FUND_TRANSFER mode 1); TopupRequest credits and notifies.
   return res.json(ret);
 }));
 
@@ -192,19 +183,14 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
   const ReferenceNumber = B.nStr(req.p.ReferenceNumber);
   const IFSCCode = B.nStr(req.p.IFSCCode);
   const Username = B.nStr(req.p.Username);
+  const ga = await D.gaCheck(req.user.emp_id, B.nStr(req.p.GAKEY), 1); // PORT-NOTE: legacy checked the key only in AddFunds, so this call alone skipped it
+  if (ga) return res.json(ga);
+  if (Username === null) return res.json('Error^Username cannot be left blank.');
 
   let TransactionId = '';
   const BTCAddress = ''; let OTPCODE = ''; const BtcUserId = ''; const BTCLabelName = ''; const BitCoinAmount = '';
   const BWAFW = 0;
-  {
-    const msg = await D.smsAction(5);
-    const emailmsg = await D.emailAction(5);
-    if (Number(D.need(msg).Sms_Send_Status) === 0 && Number(D.need(emailmsg).Email_Send_Status) === 0) {
-      if ((config.app.MasterCode || '') === OTPCODE) {
-        sessionStore.set(req, 'SessionOTP', OTPCODE); // Session["SessionOTP"] = OTPCODE ("")
-      }
-    }
-  }
+  // PORT-NOTE: the OTP switch (SMS / e-mail template 5) had no effect here and crashed when the templates were missing.
   if (PaymentMode === '14') {
     try {
       // PORT-NOTE: TempData["TransactionId"] is never written anywhere in the admin app => always "" here.
@@ -218,7 +204,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
   if (PaymentMode === '3') TransactionId = ReferenceNumber;
   if (OTPCODE === null) OTPCODE = '0';
   const Employeeid = req.user.emp_id;
-  if (Amount <= 0 || PaymentMode === '' || PaymentMode === '0') {
+  if (Amount <= 0 || PaymentMode === null || PaymentMode === '' || PaymentMode === '0') {
     return res.json('error^Mandatory fields are required.');
   }
   let ImageName = ''; let FullUrlWithFolder = '';
@@ -230,7 +216,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
     RegNo = Employeeid;
     if (req.user.emp_code === null || req.user.emp_code === undefined) throw B.nullRef(); // Emp_Code.ToString()
     const ActivityByUser = `${req.user.emp_code} (${req.user.emp_name === null || req.user.emp_name === undefined ? '' : req.user.emp_name})`;
-    if (ChallanImage !== '') {
+    if (ChallanImage !== null && ChallanImage !== '') {
       // string.Format("{0}://{1}", uri.Scheme, uri.Authority) + "/Challen_Image/"
       FullUrlWithFolder = `${req.protocol}://${req.get('host')}/Challen_Image/`;
       ImageName = await UtilityClass.ImageUploadMasterMethod(ChallanImage, '../Challen_Image', '../Challen_Image', UtilityClass.ImageMode.Both, String(RegNo));
@@ -246,6 +232,7 @@ router.all(`/admin/${C}/TopupRequest{/:id}`, adminAuth, asyncHandler(async (req,
     const sr = B.outStr(row, 'StrResult');
     if (sr.toLowerCase() === 'success') {
       ReturnOutput = 'success^Thank you! Topup Request has been sent successfully.';
+      await D.notifyCredit(Username, Amount);
       sessionStore.set(req, 'SessionOTP', null); // Session.Remove("SessionOTP")
     } else {
       ReturnOutput = sr;

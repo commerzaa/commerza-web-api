@@ -160,7 +160,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/All-Mem
     ACTIVATIONDATE: p.activationdate, ORDERBYDATE: p.orderbydate, MAINSEARCH: p.MainSearch, DDLIDSTATUS: p.ddlIDStatus, RANKID: '0',
   });
   const AllEPinRequestsList = mapRows(rows, ALLMEMBERLIST_PROPS);
-  const TotalRecord = toInt32(str(col(rows[0], 'totalcount')) || 'x'); // Int32.Parse(DBNull.ToString()) => FormatException
+  const TotalRecord = toInt32(str(col(rows[0], 'totalcount')) || (rows.length ? 'x' : '0')); // Int32.Parse(DBNull.ToString()) => FormatException
   ViewBag.orderbydate = p.orderbydate;
   ViewBag.dynamicpagging = dynamicpagging;
   // objDb._TBL_COMPANYMASTER.Where(a => a.COMID == 1).Select(a => a.SOFTWARE_URL).FirstOrDefault()

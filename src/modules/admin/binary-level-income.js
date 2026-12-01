@@ -42,8 +42,8 @@ async function ExportReport(req, res, ViewBag, SearchField, SearchValue, fromdat
   if (page === null) page = 1;
   if (fromdate === null || todate === null || SearchField === null || SearchValue === null) nullRef();
   const AllFreeEpinList = mapRows(await db.proc(DB, 'USP_LEVELINCOME_REPORTS', {
-    STARTROWINDEX: page, MAXROWS: 10000000, FROMDATE: fromdate.trim(), TODATE: todate.trim(), SEARCHFIELD: SearchField.trim(),
-    SEARCHVALUE: SearchValue.trim(), INCOMETYPE: 1, ISHOLD: IsHold,
+    STARTROWINDEX: page, MAXROWS: 10000000, FROMDATE: fromdate.trim(), TODATE: todate.trim(), SEARCHFIEL: SearchField.trim(),
+    SEARCHVALUE: SearchValue.trim(), LEVELINCOMETYPE: 1, ISHOLD: IsHold,
   }), PROPS);
   if (AllFreeEpinList.length > 0) {
     return tsvExport({
@@ -117,13 +117,13 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/binary-
     const MaxRows = Number(dynamicpagging);
     if (page === null) page = 1;
     const rows = await db.proc(DB, 'USP_LEVELINCOME_REPORTS', {
-      STARTROWINDEX: page, MAXROWS: MaxRows, FROMDATE: String(fromdate).trim(), TODATE: String(todate).trim(), SEARCHFIELD: String(SearchField).trim(),
-      SEARCHVALUE: String(SearchValue).trim(), INCOMETYPE: 1, ISHOLD: IsHold,
+      STARTROWINDEX: page, MAXROWS: MaxRows, FROMDATE: String(fromdate).trim(), TODATE: String(todate).trim(), SEARCHFIEL: String(SearchField).trim(),
+      SEARCHVALUE: String(SearchValue).trim(), LEVELINCOMETYPE: 1, ISHOLD: IsHold,
     });
     AllFreeEpinList = mapRows(rows, PROPS);
     const tc = str(col(rows[0], 'totalcount'));
     const TotalRecord = parseInt(tc === '' ? '0' : tc, 10);
-    const TOTALINCOMES = toDecimal(str(col(rows[0], 'totalincome')) || 'x'); // decimal.Parse(DBNull.ToString()) => FormatException
+    const TOTALINCOMES = toDecimal(str(col(rows[0], 'totalincome')) || (rows.length ? 'x' : '0')); // decimal.Parse(DBNull.ToString()) => FormatException
     ViewBag.CurrentPage = page;
     ViewBag.GridPageSize = MaxRows; ViewBag.dynamicpagging = dynamicpagging;
     ViewBag.orderbydate = orderbydate;
