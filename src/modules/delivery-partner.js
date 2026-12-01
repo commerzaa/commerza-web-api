@@ -33,7 +33,7 @@ async function ensureDeliveryColumns() {
        duration_seconds INTEGER NOT NULL DEFAULT 0,
        work_date DATE NOT NULL DEFAULT CURRENT_DATE
      );`
-  ).catch(() => {});
+  ).catch(() => { });
   deliveryColumnsEnsured = true;
 }
 
@@ -525,13 +525,11 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
     `${ORDER_SELECT}
      WHERE o.pmid = @pmid
        AND o.delivery_method = 'local'
-     WHERE o.delivery_method = 'local'
        AND o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
      ORDER BY o.assigned_at DESC NULLS LAST, o.id DESC
      LIMIT 1`,
     { uid: req.user.uid, pmid }
-    { uid: req.user.uid }
   );
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
@@ -578,47 +576,36 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
 
   const row = await db.queryOne(
     DB,
-    `${ORDER_SELECT}
-     WHERE o.pmid = @pmid
-       AND o.delivery_method = 'local'
-       AND (
-         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('accepted', 'preparing'))
-         OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
-       )
-    `SELECT sub.* FROM (
-       SELECT o.*,
-              sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
-              pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
-              ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
-              ${distSelect}
+    `SELECT sub.* FROM(
+      SELECT o.*,
+      sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
+      pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+      ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
+      ${ distSelect }
        FROM dbo.commerza_orders o
        LEFT JOIN portal_master pm ON pm.pmid = o.pmid
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
-       LEFT JOIN LATERAL (
-         SELECT shortaddress, landmark, cityname, pincode
+       LEFT JOIN LATERAL(
+        SELECT shortaddress, landmark, cityname, pincode
          FROM dbo.ims_customeraddress ca
-         WHERE (lower(ca.email1) = lower(o.customer_email) OR ca.phoneno1 = o.customer_phone)
+         WHERE(lower(ca.email1) = lower(o.customer_email) OR ca.phoneno1 = o.customer_phone)
            AND ca.isactive = TRUE
          ORDER BY ca.isdefault DESC, ca.id DESC
          LIMIT 1
-       ) ca ON TRUE
+      ) ca ON TRUE
        WHERE o.delivery_method = 'local'
-         AND ${radiusWhere}
-         AND (
-           (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
-           OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
-         )
-     ) sub
+         AND ${ radiusWhere }
+         AND(
+        (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN('accepted', 'preparing'))
+           OR(o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
+    )
+  ) sub
      ORDER BY
-       CASE WHEN o.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
-       CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
-       o.id DESC
        CASE WHEN sub.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
-       CASE lower(COALESCE(sub.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
-       sub.pickup_distance_km ASC,
-       sub.id DESC
+    CASE lower(COALESCE(sub.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
+      sub.pickup_distance_km ASC,
+        sub.id DESC
      LIMIT 1`,
-    { uid: req.user.uid, pmid }
     { uid: req.user.uid, pmid, ...params }
   );
   res.json({ status: 'true', data: formatOrderForApp(row) });
@@ -636,9 +623,6 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
 
   const rows = await db.query(
     DB,
-    `${ORDER_SELECT}
-     WHERE o.pmid = @pmid
-       AND o.delivery_method = 'local'
     `SELECT o.*,
             sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
             pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
@@ -659,7 +643,6 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
        AND ${radiusWhere}
        AND (
          (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('accepted', 'preparing'))
-         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
          OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
        )
      ORDER BY
@@ -667,10 +650,9 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
        pickup_distance_km ASC,
        o.id DESC
      LIMIT 50`,
-    { uid: req.user.uid, pmid }
-    { uid: req.user.uid, pmid, ...params }
-  );
-  res.json({ status: 'true', data: rows.map(formatOrderForApp) });
+  { uid: req.user.uid, pmid, ...params }
+);
+res.json({ status: 'true', data: rows.map(formatOrderForApp) });
 }));
 
 router.get('/api/delivery/orders/history', ...guard, asyncHandler(async (req, res) => {
@@ -681,12 +663,10 @@ router.get('/api/delivery/orders/history', ...guard, asyncHandler(async (req, re
     `${ORDER_SELECT}
      WHERE o.pmid = @pmid
        AND o.assigned_delivery_user_id = @uid
-     WHERE o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('delivered', 'cancelled')
      ORDER BY o.updated_at DESC, o.id DESC
      LIMIT 50`,
     { uid: req.user.uid, pmid }
-    { uid: req.user.uid }
   );
   res.json({ status: 'true', data: rows.map(formatOrderForApp) });
 }));
@@ -697,11 +677,9 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const id = parseInt(req.params.id, 10);
   const rider = await db.queryOne(
     DB,
-    'SELECT full_name, phone FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
     'SELECT full_name, phone, is_active, current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
     { uid: req.user.uid }
   );
-  const updated = await db.exec(
   if (!rider || !rider.is_active) {
     return res.status(403).json({ status: 'false', message: 'Delivery partner account is inactive' });
   }
@@ -737,17 +715,13 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
        AND (
          (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('accepted', 'preparing'))
          OR assigned_delivery_user_id = @uid
-       )`,
-       AND fulfillment_status IN ('pending', 'accepted', 'preparing')
-       AND (assigned_delivery_user_id IS NULL OR assigned_delivery_user_id = @uid)
-       ${distCheckSql}
+  )
+       ${ distCheckSql }
      RETURNING id`,
     {
       id,
       pmid,
       uid: req.user.uid,
-      name: rider?.full_name || '',
-      phone: rider?.phone || '',
       name: rider.full_name || '',
       phone: rider.phone || '',
       riderLat: hasRiderCoords ? Number(rider.current_latitude) : 0,
@@ -773,7 +747,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     }
     return res.status(409).json({ status: 'false', message: 'Order is no longer available for local delivery' });
   }
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
 
   await db.exec(
     DB,
@@ -781,7 +755,6 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     { id, uid: req.user.uid }
   ).catch(() => {});
 
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -806,12 +779,9 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
      SET fulfillment_status = @status, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
     { id, pmid, uid: req.user.uid, status: dbStatus }
-     WHERE id = @id AND assigned_delivery_user_id = @uid`,
-    { id, uid: req.user.uid, status: dbStatus }
   );
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
-  res.json({ status: 'true', data: formatOrderForApp(row) });
+const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
 router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (req, res) => {
@@ -827,11 +797,8 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
          updated_at = NOW()
      WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
     { id, pmid, uid: req.user.uid, cod: isCodCollected }
-     WHERE id = @id AND assigned_delivery_user_id = @uid`,
-    { id, uid: req.user.uid, cod: isCodCollected }
   );
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
+  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -841,8 +808,8 @@ router.get('/api/delivery/notifications', ...guard, asyncHandler(async (req, res
   const rows = await db.query(
     DB,
     `SELECT n.id, n.order_id, n.order_number, n.order_source, n.title, n.body,
-            n.distance_km, n.is_read, n.created_at,
-            o.assigned_delivery_user_id, o.fulfillment_status
+    n.distance_km, n.is_read, n.created_at,
+    o.assigned_delivery_user_id, o.fulfillment_status
      FROM dbo.commerza_delivery_notifications n
      LEFT JOIN dbo.commerza_orders o ON o.id = n.order_id
      WHERE n.uid = @uid
@@ -859,7 +826,7 @@ router.get('/api/delivery/notifications', ...guard, asyncHandler(async (req, res
         Number(r.assigned_delivery_user_id) !== Number(req.user.uid);
       return {
         id: String(r.id),
-        title: pickedByOther ? `${r.title} (Picked)` : r.title,
+        title: pickedByOther ? `${ r.title }(Picked)` : r.title,
         body: pickedByOther
           ? `Already picked by another delivery partner.`
           : r.body,
@@ -903,13 +870,13 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
   const row = await db.queryOne(
     DB,
     `SELECT o.id, o.order_number, o.fulfillment_status, o.delivery_method, o.assigned_at, o.updated_at,
-            o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
-            pm.companyname AS shop_name, pm.address AS shop_address,
-            sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
-            du.id AS rider_id, du.full_name AS rider_name, du.phone AS rider_phone,
-            du.vehicle_type, du.vehicle_number,
-            du.current_latitude AS rider_latitude, du.current_longitude AS rider_longitude,
-            du.location_updated_at AS rider_location_updated_at
+    o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
+    pm.companyname AS shop_name, pm.address AS shop_address,
+    sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
+    du.id AS rider_id, du.full_name AS rider_name, du.phone AS rider_phone,
+    du.vehicle_type, du.vehicle_number,
+    du.current_latitude AS rider_latitude, du.current_longitude AS rider_longitude,
+    du.location_updated_at AS rider_location_updated_at
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
@@ -962,9 +929,9 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
             googleMapsUrl: (rLat != null && rLng != null)
                 ? `https://www.google.com/maps/search/?api=1&query=${rLat},${rLng}`
                 : null,
-            googleMapsDirectionsUrl: (rLat != null && rLng != null && cLat != null && cLng != null)
-                ? `https://www.google.com/maps/dir/?api=1&origin=${rLat},${rLng}&destination=${cLat},${cLng}&travelmode=two_wheeler`
-                : null,
+    googleMapsDirectionsUrl: (rLat != null && rLng != null && cLat != null && cLng != null)
+    ? `https://www.google.com/maps/dir/?api=1&origin=${rLat},${rLng}&destination=${cLat},${cLng}&travelmode=two_wheeler`
+    : null,
           }
         : null,
     },
