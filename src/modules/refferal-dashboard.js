@@ -111,13 +111,15 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
   const parseIntOrNull = (v) => (v === undefined || v === null || v === '' || !/^[+-]?\d+$/.test(String(v).trim()) ? null : parseInt(v, 10));
   let page = parseIntOrNull(p.page); if (page == null) page = 0; // unused further (kept as in legacy)
   let ActivationStatus = parseIntOrNull(p.ActivationStatus); if (ActivationStatus == null) ActivationStatus = 0; // unused
-  const liginid = p.liginid === undefined || p.liginid === null ? '' : String(p.liginid); // null concatenated into SQL => ''
+  let liginid = p.liginid === undefined || p.liginid === null ? '' : String(p.liginid);
+  if (!liginid && req.user?.loginid) liginid = String(req.user.loginid);
   try {
     // Convert.ToDouble(plid): null => 0, bad format => FormatException
     let Plid;
-    if (p.plid === undefined || p.plid === null || p.plid === '') Plid = 0;
+    const rawPlid = (p.plid !== undefined && p.plid !== null && p.plid !== '') ? p.plid : req.user?.plid;
+    if (rawPlid === undefined || rawPlid === null || rawPlid === '') Plid = 0;
     else {
-      const t = String(p.plid).trim();
+      const t = String(rawPlid).trim();
       if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) throw new Error('Input string was not in a correct format.');
       Plid = parseFloat(t);
     }
@@ -147,16 +149,22 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     await dm(4); // LastUpdateCommissionWallet
     await dm(5); // LastUpdatedDepositHistory
     await dm(6); // LastMakeInvestmentHistory
-    await dm(7); // RankName
+    const rankRows = await dm(7); // RankName
+    const rankname = String(rankRows?.[0]?.label || '').trim() || 'N/A';
 
     // PORT-NOTE: @RESULT OUT parameter not requested; legacy passed empty-string values for @REGNO/@IMAGENAME.
     await proc('affiliate', 'usp_insertmemberkycimages', { regno: '', imagename: '', mode: 11 });
 
-    await proc('affiliate', 'usp_get_newsfordashboard', { mode: 1 }); // NewsDetailsforDashboard (not returned)
+    const newsRows = await proc('affiliate', 'usp_get_newsfordashboard', { mode: 1 }).catch(() => []);
 
     const PackagePurchase1 = mapD(await proc('affiliate', 'usp_get_packagepurchase', { regno: Plid }), PackagePurchaseProps, ['PuchaseDate']);
 
-    await proc('affiliate', 'usp_logindetails', { regno: Plid }); // LoginHistory (not returned)
+    const loginRows = await proc('affiliate', 'usp_logindetails', { regno: Plid }).catch(() => []);
+    const logindetails = (loginRows || []).slice(0, 6).map((l) => ({
+      ipaddress: l.ipaddress || '',
+      logindate: netDate(l.logindate),
+      status: l.status || 'Success',
+    }));
     await proc('affiliate', 'usp_get2fasecurity', {}); // TwoFADetails (not returned)
 
     const Rewardlist1 = mapD(await proc('affiliate', 'usp_all_life_timerewardachivers', {
@@ -165,7 +173,7 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
 
     await proc('affiliate', 'usp_get_newsfordashboard', { mode: 2 }); // DashboardColor (not returned)
 
-    const KycTypenew = mapRows(await proc('affiliate', 'usp_scalerdatanew', { mode: 6, regno: Plid }), KycTypeProps);
+    const KycTypenew = mapRows(await dashboardKyc(Plid), KycTypeProps);
 
     const AvailableCommissionWallet = num(await scalar('affiliate', 'select coalesce(availablecommissionwallet,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
     await scalar('affiliate', 'select coalesce(sum(income),0) from level_income where COALESCE(isskip::int, 0)=0 and COALESCE(ishold::int, 0)=1 and levelincometype=1 and toid = @liginid', { liginid }); // GenerationIncome (unused)
@@ -174,19 +182,53 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       + num(await scalar('affiliate', 'select coalesce(sum(bv),0) from tbl_repurchasedetails where COALESCE(status::int, 0)=1 and payid=0 and regno = @plid', { plid: Plid }));
     const Availablefund = num(await scalar('affiliate', 'select coalesce(available_fund,0) from member_performance where regno = @plid limit 1', { plid: Plid }));
     await scalar('affiliate', 'select coalesce(sum(cr_amount),0) from money_statements where regno = @plid', { plid: Plid }); // TotalIncomeAmount (unused)
-    const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(tas.totalpayableamount),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where m1.sponserid::text = @liginid', { liginid }));
+    if (!liginid) {
+      const lrow = await scalar('affiliate', 'select loginid from member_master where regno = @plid limit 1', { plid: Math.trunc(Plid) });
+      if (lrow) liginid = String(lrow);
+    }
+    const TOTALREFERRALAMOUNT = num(await scalar('affiliate', 'select coalesce(sum(coalesce(tas.totalpayableamount, m1.kitprice, 0)),0) from member_master m1 left join tbl_allsubscriptionmaster tas on m1.regno = tas.regno where lower(coalesce(m1.sponserid::text, \'\')) = lower(@liginid)', { liginid }));
     const AvailableWithdrawallWallet = num(await scalar('affiliate', "select coalesce(sum(withdrawamount),0) from tbl_withdrawals where status = 'PAID' and plid = @plid", { plid: Plid }));
     // Reselling Bonus: the live widget list comes from TBL_DASHBOARD_CONTENT, whose rows were not migrated. The retail-profit
     // bonus table (bonus earned on resold orders) is the closest match in the schema.
     const ResellingBonus = num(await scalar('affiliate', 'select coalesce(sum(bonusamount),0) from tbl_retailprofitbonusdetails where regno = @plid and coalesce(active::int, 1) = 1', { plid: Math.trunc(Plid) }));
     // "Activation" on the legacy Profile Details card: package (kit) title and the price paid, e.g. "Free Activation (2949.0000)".
-    const act = (await query('affiliate', `select coalesce(k.title, 'Inactive Account') as title, m.kitprice
+    const act = (await query('affiliate', `select coalesce(k.title, 'Inactive Account') as title, m.kitprice,
+      k.kid, k.pcode, k.type as pkgtype, k.amount as pkgamount, k.pv, k.bv, k.directincome, k.binaryincome, k.capping, k.noofmonth, k.decription
       from member_master m left join kit_master k on k.kid = m.kid where m.regno = @plid limit 1`, { plid: Math.trunc(Plid) }))[0];
     const activation = act ? (num(act.kitprice) > 0 ? `${act.title} (${num(act.kitprice).toFixed(4)})` : act.title) : '';
+    const activepackage = act && act.kid ? {
+      kid: Number(act.kid),
+      pcode: act.pcode || '',
+      title: act.title || '',
+      type: act.pkgtype || 'Paid',
+      amount: num(act.pkgamount || act.kitprice),
+      pv: num(act.pv),
+      bv: num(act.bv),
+      directincome: num(act.directincome),
+      binaryincome: num(act.binaryincome),
+      capping: num(act.capping),
+      noofmonth: num(act.noofmonth),
+      features: act.decription ? String(act.decription).split('|').map((s) => s.trim()).filter(Boolean) : [],
+    } : null;
 
     // Member_Master.Get_member_details(Plid)
     const mrows = await query('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Math.trunc(Plid) });
     const member_details1 = mrows.length ? mapD(mrows, Member_MasterProps, mainMemberDate)[0] : null;
+
+    let sponsordetails = null;
+    if (mrows.length) {
+      const m0 = mrows[0];
+      const spRows = await query(
+        'affiliate',
+        `SELECT loginid, username, emailid, mobile, TRIM(CONCAT_WS(' ', fname, mname, lname)) AS name
+         FROM member_master
+         WHERE (regno = @intro AND @intro > 0)
+            OR (COALESCE(@spid, '') <> '' AND lower(loginid) = lower(@spid))
+         LIMIT 1`,
+        { intro: Number(m0.introregno || 0), spid: String(m0.sponserid || '') }
+      ).catch(() => []);
+      if (spRows.length) sponsordetails = spRows[0];
+    }
 
     const MyCommunityMemberDetails = mapRows(await dashboardCommunity(Plid), CommunityProps);
 
@@ -213,6 +255,11 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       businessdetails: MyCommunityMemberDetails[0],
       rewardachivements: Rewardlist1,
       packagepurchase: PackagePurchase1,
+      logindetails,
+      news: newsRows,
+      sponsordetails,
+      rankname,
+      activepackage,
     });
   } catch (e) {
     console.error(e);
@@ -223,6 +270,17 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     }
     return res.json({ status: 'false', message: 'ErrorMessage', _error: e.message });
   }
+}));
+
+// auth - Set preferred referral placement side (0 = Auto/Both, 1 = Left, 2 = Right)
+router.post('/api/SetPreferredSide', auth, asyncHandler(async (req, res) => {
+  const plid = Number(req.p.plid ?? req.user?.plid ?? 0);
+  const side = Number(req.p.side);
+  if (!plid || ![0, 1, 2].includes(side)) {
+    return res.status(400).json({ status: 'false', message: 'Invalid side' });
+  }
+  await query('affiliate', 'UPDATE member_master SET defaultsponserside = @side WHERE regno = @plid', { side, plid });
+  res.json({ status: 'true', message: 'Preferred side updated', side });
 }));
 
 module.exports = router;

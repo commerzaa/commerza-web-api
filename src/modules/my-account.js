@@ -411,4 +411,48 @@ router.get('/api/getResidentialProofList', asyncHandler(async (req, res) => {
   return res.json(res_);
 }));
 
+// ---------------------------------------------------------------- IFSC Lookup (Razorpay Open API)
+async function lookupIfsc(rawCode) {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(code)) {
+    return { status: 'false', valid: false, message: 'Enter a valid 11-character IFSC code (e.g. SBIN0000143).' };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch(`https://ifsc.razorpay.com/${encodeURIComponent(code)}`, { signal: ctrl.signal });
+    if (r.status === 404) {
+      return { status: 'false', valid: false, message: `IFSC code "${code}" not found.` };
+    }
+    if (!r.ok) {
+      return { status: 'false', valid: false, message: 'IFSC verification service unavailable.' };
+    }
+    const d = await r.json();
+    return {
+      status: 'true',
+      valid: true,
+      ifsc: d.IFSC || code,
+      bank: d.BANK || '',
+      branch: d.BRANCH || '',
+      city: d.CITY || '',
+      state: d.STATE || '',
+      address: d.ADDRESS || '',
+    };
+  } catch {
+    return { status: 'false', valid: false, message: 'Could not verify IFSC code right now.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+router.get('/api/ifsc/:code', asyncHandler(async (req, res) => {
+  const result = await lookupIfsc(req.params.code);
+  return res.status(result.valid ? 200 : 404).json(result);
+}));
+
+router.post('/api/CheckIFSC', auth, asyncHandler(async (req, res) => {
+  const result = await lookupIfsc(req.p.ifsc || req.p.IFSC || req.p.code);
+  return res.json(result);
+}));
+
 module.exports = router;
