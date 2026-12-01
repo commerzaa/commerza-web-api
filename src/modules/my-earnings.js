@@ -34,7 +34,7 @@ const AutoPurchaseProps = ['ROWNUMBER', 'USERNAME', 'Name', 'MOBILE', 'DATE', 'A
 /** Common prologue: returns normalized params or sends the "invalid" reply (returns null). */
 function prep(req, res, invalidMsg) {
   const p = req.p;
-  const plid = S(p.plid);
+  const plid = S(p.plid ?? req.user?.plid);
   if (plid == null) { res.json({ status: 'false', message: invalidMsg }); return null; }
   return {
     plid,

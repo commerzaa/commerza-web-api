@@ -51,7 +51,8 @@ const UPGRADE_LIST_PROPS = ['rownumber', 'URID', 'OldTitle', 'OldPrice', 'NewTit
 // buyclusterpackage
 // auth
 router.post('/api/buyclusterpackage', auth, asyncHandler(async (req, res) => {
-  const { plid, mname } = req.p;
+  const plid = req.p.plid ?? req.user?.plid;
+  const { mname } = req.p;
   if (plid == null) {
     return res.json({ status: 'false', message: 'Invalid user' });
   }
@@ -97,6 +98,7 @@ router.post('/api/buyclusterpackage', auth, asyncHandler(async (req, res) => {
 // auth
 router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
   let { plid, fromdate, todate, Username, PaymentMode, page, ddlcustpage } = req.p;
+  if (plid == null) plid = req.user?.plid;
   page = optInt(page);
   ddlcustpage = optInt(ddlcustpage);
   if (plid == null) {
@@ -147,6 +149,7 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
 // auth
 router.all('/api/ClusterPackage/updgradepackage', auth, asyncHandler(async (req, res) => {
   let { plid, fromdate, todate, SearchField, SearchValue, page } = req.p;
+  if (plid == null) plid = req.user?.plid;
   page = optInt(page);
   if (plid == null) {
     return res.json({ status: 'false', message: 'Invalid user' });

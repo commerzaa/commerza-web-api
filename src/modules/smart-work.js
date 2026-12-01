@@ -49,6 +49,7 @@ router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
 // auth
 router.post('/api/SmartWorkIncome', auth, asyncHandler(async (req, res) => {
   let { plid, SearchField, SearchValue, fromdate, todate, page, ddlcustpage } = req.p;
+  if (plid == null) plid = req.user?.plid;
   page = (page === undefined || page === null || page === '') ? null : Number(page);
   ddlcustpage = (ddlcustpage === undefined || ddlcustpage === null || ddlcustpage === '') ? null : Number(ddlcustpage);
   if (plid == null) {

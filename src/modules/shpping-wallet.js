@@ -36,7 +36,7 @@ router.post('/api/Shipping_WalletStatement', auth, asyncHandler(async (req, res)
   try {
     const MaxRows = ddlcustpage;
     if (page == null) page = 1;
-    const Plid = toInt64(plid);
+    const Plid = toInt64(plid ?? req.user?.plid);
     if (!/^[+-]?\d+$/.test(String(TrType).trim())) throw new Error('Input string was not in a correct format.');
     const rows = await proc('affiliate', 'USP_SHOPINGSTATEMENTHISTORY', {
       plid: Plid,
