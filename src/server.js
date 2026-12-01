@@ -1,4 +1,5 @@
 'use strict';
+process.env.TZ = 'Asia/Kolkata';
 const config = require('./config');
 const app = require('./app');
 const db = require('./db');

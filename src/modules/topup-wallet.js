@@ -22,7 +22,7 @@ const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage() });
 
 // ---------------------------------------------------------------- helpers
-class BadParam extends Error {}
+class BadParam extends Error { }
 const isBlank = (v) => v === undefined || v === null;
 /** Convert.ToInt64 / ToInt32 emulation (null => 0, bad format => throws) */
 function convInt(v) {
@@ -192,10 +192,9 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
   const form = {};
   for (const k of Object.keys(req.body || {})) if (!(k.toLowerCase() in form)) form[k.toLowerCase()] = req.body[k];
   const F = (name) => form[name.toLowerCase()];
-  const FS = (name) => { // .ToString() on a null form value => NullReferenceException
+  const FS = (name) => {
     const v = F(name);
-    if (isBlank(v)) throw new TypeError('Object reference not set to an instance of an object.');
-    return String(v);
+    return isBlank(v) ? '' : String(v);
   };
 
   const Plid = convInt(F('Plid') ?? req.user?.plid);
@@ -289,57 +288,29 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
         FullUrlWithFolder += ImageName;
       }
       let out = '';
-      try {
-        const row = await procOne('affiliate', 'usp_fund_request', {
-          mode: 1, regno: RegNo, type: 'Cr', amount: Amount, remark: CommentORRemark, paymentmode: PaymentMode,
-          paymentmodename: ModeName, challanimage: FullUrlWithFolder, bankname: BankName, branchname: BranchName,
-          referencenumber: ReferenceNumber, referencedate: ReferenceDate, fromdate: '', todate: '', startrowindex: '1',
-          maxrows: '100', ifsccode: IFSCCode, btcaddress: BTCAddress, btcuserid: BtcUserId, btclabelname: BTCLabelName,
-          bitcoinamount: (BitCoinAmount === '' ? '0.00000000' : BitCoinAmount), transactionid: TransactionId,
-          bwafw: BWAFW, bankid: BANKID,
-        });
-        out = row && row.strresult ? String(row.strresult) : '';
-      } catch {
-        out = '';
-      }
-
-      if (!out) {
-        const nextId = Number(await scalar('affiliate', 'SELECT COALESCE(MAX(processid), 0) + 1 FROM dbo.money_statements')) || 1;
-        const remarkText = [ModeName || 'Deposit Request', BankName, ReferenceNumber ? `Ref: ${ReferenceNumber}` : '', CommentORRemark].filter(Boolean).join(' · ');
-        await query(
-          'affiliate',
-          `INSERT INTO dbo.money_statements (processid, regno, processdate, cr_amount, dr_amount, remarks, trtype)
-           VALUES (@pid, @regno, NOW(), @amt, 0, @rem, 1)`,
-          { pid: nextId, regno: RegNo, amt: Amount, rem: remarkText }
-        );
-        await query(
-          'affiliate',
-          `INSERT INTO dbo.tbl_deposit_request
-             (regno, type, amount, remark, status, paymentmode, paymentmodename, challanimage, bankname, branchname, referencenumber, referencedate, remarkbymember, transactionid, isverifiedbyadmin, created_on)
-           VALUES
-             (@regno, 'Cr', @amt, @rem, 'Approved', @pm, @pmname, @img, @bname, @brname, @refno, @refdate, @remmember, @txnid, 1, NOW())`,
-          {
-            regno: RegNo,
-            amt: Amount,
-            rem: CommentORRemark || remarkText,
-            pm: convInt(PaymentMode) || 0,
-            pmname: ModeName || 'Deposit',
-            img: FullUrlWithFolder || '',
-            bname: BankName || '',
-            brname: BranchName || '',
-            refno: ReferenceNumber || '',
-            refdate: ReferenceDate || '',
-            remmember: CommentORRemark || '',
-            txnid: TransactionId || ReferenceNumber || '',
-          }
-        );
-        if (await scalar('affiliate', 'SELECT 1 FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: RegNo })) {
-          await query('affiliate', 'UPDATE dbo.member_performance SET available_fund = COALESCE(available_fund, 0) + @amt WHERE regno = @r', { amt: Amount, r: RegNo });
-        } else {
-          await query('affiliate', 'INSERT INTO dbo.member_performance (regno, available_fund) VALUES (@r, @amt)', { r: RegNo, amt: Amount });
+      // Insert Pending deposit request only — wallet is credited after Admin approval.
+      await query(
+        'affiliate',
+        `INSERT INTO dbo.tbl_deposit_request
+           (regno, type, amount, remark, status, paymentmode, paymentmodename, challanimage, bankname, branchname, referencenumber, referencedate, remarkbymember, transactionid, isverifiedbyadmin, created_on)
+         VALUES
+           (@regno, 'Cr', @amt, @rem, 'Pending', @pm, @pmname, @img, @bname, @brname, @refno, @refdate, @remmember, @txnid, 0, NOW())`,
+        {
+          regno: RegNo,
+          amt: Amount,
+          rem: '',
+          pm: convInt(PaymentMode) || 0,
+          pmname: ModeName || 'Deposit',
+          img: FullUrlWithFolder || '',
+          bname: BankName || '',
+          brname: BranchName || '',
+          refno: ReferenceNumber || '',
+          refdate: ReferenceDate || '',
+          remmember: CommentORRemark || '',
+          txnid: TransactionId || ReferenceNumber || '',
         }
-        out = 'success';
-      }
+      );
+      out = 'success';
 
       if (out.toLowerCase() === 'success') {
         ReturnOutput = 'success^Thank you! Topup Request has been sent successfully.^/referral/do-not-refresh-payment?CommentORRemark=' +

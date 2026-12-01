@@ -52,7 +52,8 @@ async function SaveImage(imgecode) {
 
 // auth
 router.post('/api/CreateTicket', auth, formOnly, asyncHandler(async (req, res) => {
-  const plid = form(req, 'plid'), CategoryId = form(req, 'CategoryId'), CategoryName = form(req, 'CategoryName'),
+  const plid = form(req, 'plid') ?? (req.user?.plid != null ? String(req.user.plid) : null),
+    CategoryId = form(req, 'CategoryId'), CategoryName = form(req, 'CategoryName'),
     Subject = form(req, 'Subject'), Message = form(req, 'Message');
   let TicketAllImage = form(req, 'TicketAllImage');
   let Result = '';
@@ -117,7 +118,7 @@ router.post('/api/CreateTicket', auth, formOnly, asyncHandler(async (req, res) =
 
 // auth
 router.post('/api/TicketList', auth, asyncHandler(async (req, res) => {
-  const plid = str(req.p.plid);
+  const plid = str(req.p.plid ?? req.user?.plid);
   let dynamicpagging = intOpt(req.p.dynamicpagging), page = intOpt(req.p.page);
   let orderbydate = str(req.p.orderbydate), SearchField = str(req.p.SearchField), SearchValue = str(req.p.SearchValue),
     fromDate = str(req.p.fromDate), toDate = str(req.p.toDate), status = str(req.p.status);

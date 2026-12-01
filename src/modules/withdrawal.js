@@ -61,6 +61,7 @@ const HISTORY_NUM = ['ROWNUMBER', 'AMOUNT', 'WITHDRWALAMOUNT', 'ADMINCHARGE', 'T
 // auth
 router.post('/api/BankWithdrawalHistory', auth, h(async (req, res) => {
   let { plid, fromdate, todate, SearchField, SearchValue, page, ddlstatus } = req.p;
+  if (isBlank(plid)) plid = req.user?.plid;
   if (isBlank(plid)) {
     return res.json({ status: 'false', message: 'Invalid user' });
   }
@@ -90,7 +91,7 @@ router.post('/api/BankWithdrawalHistory', auth, h(async (req, res) => {
 // ---------------------------------------------------------------- MemberBankDetailList
 // auth
 router.post('/api/MemberBankDetailList', auth, h(async (req, res) => {
-  const Plid = reqLong(req.p.Plid);
+  const Plid = reqLong(req.p.Plid ?? req.p.plid ?? req.user?.plid);
   const responseData = [];
   let regno = 0;
   const row = await queryOne('affiliate', 'select regno from member_master where regno = @plid limit 1', { plid: Plid });
@@ -115,7 +116,7 @@ router.post('/api/MemberBankDetailList', auth, h(async (req, res) => {
 // ---------------------------------------------------------------- withdrawal_request
 // auth
 router.post('/api/withdrawal_request', auth, h(async (req, res) => {
-  const Plid = reqLong(req.p.Plid);
+  const Plid = reqLong(req.p.Plid ?? req.p.plid ?? req.user?.plid);
   reqLong(req.p.paymode); // int paymode (unused)
   const amount = reqDecimal(req.p.amount);
   // paymodename, masterOtp unused (OTP checks commented out in legacy)
@@ -185,9 +186,9 @@ router.post('/api/withdrawal_request', auth, h(async (req, res) => {
 // ---------------------------------------------------------------- withdrawal_Balance
 // auth
 router.post('/api/withdrawal_Balance', auth, h(async (req, res) => {
-  const Plid = reqLong(req.p.Plid);
+  const Plid = reqLong(req.p.Plid ?? req.p.plid ?? req.user?.plid);
   const Row = await queryOne('affiliate', 'select * from member_performance where regno = @regno limit 1', { regno: Plid });
-  const currentincome = Row.availablecommissionwallet; // Row null => NullReferenceException (500) as in legacy
+  const currentincome = Row ? (Row.availablecommissionwallet ?? 0) : 0;
   res.json([{ status: 'true', message: 'success', data: currentincome }]);
 }));
 

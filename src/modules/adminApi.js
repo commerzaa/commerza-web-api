@@ -132,7 +132,11 @@ router.get('/api/admin/stats', ...guard, asyncHandler(async (_req, res) => {
     db.scalar(DB, "SELECT COALESCE(SUM(amount_paid), 0)::numeric(12,2) FROM commerza_partner_subscriptions WHERE status = 'approved'"),
     db.scalar(DB, "SELECT COUNT(*)::int FROM commerza_disputes WHERE status = 'open'"),
     db.scalar(DB, "SELECT COUNT(*)::int FROM commerza_partner_subscriptions WHERE status = 'pending'"),
-    db.scalar(DB, "SELECT COUNT(*)::int FROM commerza_partner_topup_requests WHERE status = 'pending'"),
+    (async () => {
+      const pCnt = await db.scalar(DB, "SELECT COUNT(*)::int FROM commerza_partner_topup_requests WHERE status = 'pending'");
+      const mCnt = await db.scalar('affiliate', "SELECT COUNT(*)::int FROM dbo.tbl_deposit_request WHERE lower(COALESCE(status,'')) = 'pending'").catch(() => 0);
+      return Number(pCnt || 0) + Number(mCnt || 0);
+    })(),
     db.scalar(DB, 'SELECT COUNT(*)::int FROM commerza_coupons WHERE is_active = true'),
     db.scalar(DB, 'SELECT COUNT(*)::int FROM commerza_admin_users WHERE is_active = true'),
     db.scalar(DB, "SELECT COUNT(DISTINCT pm.pmid)::int FROM portal_master pm JOIN commerza_partner_subscriptions s ON s.pmid = pm.pmid AND s.status = 'approved' WHERE COALESCE(pm.active, true) = true"),
@@ -1343,48 +1347,135 @@ router.get('/api/admin/topups', ...guard, asyncHandler(async (req, res) => {
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
   const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
   const search = String(req.query.search || '').trim();
-  const conds = ['1=1'];
-  const params = { limit, offset };
+
+  const partnerConds = ['1=1'];
+  const partnerParams = {};
   if (['pending', 'approved', 'rejected'].includes(statusFilter)) {
-    conds.push('t.status = @statusFilter');
-    params.statusFilter = statusFilter;
+    partnerConds.push('t.status = @statusFilter');
+    partnerParams.statusFilter = statusFilter;
   }
   if (search) {
-    conds.push('(pm.companyname ILIKE @q OR pm.comemailid ILIKE @q OR pm.mobileno ILIKE @q OR COALESCE(t.transaction_ref, \'\') ILIKE @q)');
-    params.q = `%${search}%`;
+    partnerConds.push("(pm.companyname ILIKE @q OR pm.comemailid ILIKE @q OR pm.mobileno ILIKE @q OR COALESCE(t.transaction_ref, '') ILIKE @q)");
+    partnerParams.q = `%${search}%`;
   }
-  const where = conds.join(' AND ');
-  const [total, topups] = await Promise.all([
-    db.scalar(
-      DB,
-      `SELECT COUNT(*)::int
-       FROM commerza_partner_topup_requests t
-       LEFT JOIN portal_master pm ON pm.pmid = t.pmid
-       WHERE ${where}`,
-      params
-    ),
+
+  const memberConds = ['1=1'];
+  const memberParams = {};
+  if (['pending', 'approved', 'rejected'].includes(statusFilter)) {
+    memberConds.push('lower(COALESCE(d.status, \'\')) = @statusFilter');
+    memberParams.statusFilter = statusFilter;
+  }
+  if (search) {
+    memberConds.push("(COALESCE(m.loginid,'') ILIKE @q OR COALESCE(m.fname,'') ILIKE @q OR COALESCE(m.mobile,'') ILIKE @q OR COALESCE(m.emailid,'') ILIKE @q OR COALESCE(d.referencenumber,'') ILIKE @q OR COALESCE(d.transactionid,'') ILIKE @q)");
+    memberParams.q = `%${search}%`;
+  }
+
+  const [partnerRows, memberRows] = await Promise.all([
     db.query(
       DB,
       `SELECT t.*, pm.companyname, pm.comemailid, pm.mobileno
        FROM commerza_partner_topup_requests t
        LEFT JOIN portal_master pm ON pm.pmid = t.pmid
-       WHERE ${where}
-       ORDER BY t.id DESC
-       LIMIT @limit OFFSET @offset`,
-      params
+       WHERE ${partnerConds.join(' AND ')}
+       ORDER BY t.id DESC`,
+      partnerParams
     ),
+    db.query(
+      'affiliate',
+      `SELECT d.tfhid, d.regno, d.amount, d.remark, d.status, d.paymentmodename, d.challanimage,
+              d.bankname, d.referencenumber, d.remarkbymember, d.transactionid, d.created_on,
+              m.loginid, m.username, m.mobile, m.emailid,
+              TRIM(CONCAT_WS(' ', m.fname, m.mname, m.lname)) AS fullname
+       FROM dbo.tbl_deposit_request d
+       LEFT JOIN dbo.member_master m ON m.regno = d.regno
+       WHERE ${memberConds.join(' AND ')}
+       ORDER BY d.tfhid DESC`,
+      memberParams
+    ).catch(() => []),
   ]);
+
+  const mappedPartner = partnerRows.map((r) => ({ ...r, source: 'partner' }));
+  const mappedMember = memberRows.map((d) => ({
+    id: `member-${d.tfhid}`,
+    source: 'member',
+    regno: d.regno,
+    companyname: `${d.fullname || d.username || 'Member'} (${d.loginid || d.regno})`,
+    comemailid: d.emailid || '',
+    mobileno: d.mobile || '',
+    amount: Number(d.amount || 0),
+    payment_method: d.paymentmodename || 'Deposit',
+    transaction_ref: d.referencenumber || d.transactionid || '',
+    payment_proof_url: d.challanimage || '',
+    notes: d.remarkbymember || d.bankname || '',
+    status: String(d.status || 'pending').toLowerCase(),
+    admin_remark: d.remark || '',
+    created_at: d.created_on,
+  }));
+
+  const combined = [...mappedMember, ...mappedPartner].sort(
+    (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+  );
+  const total = combined.length;
+  const topups = combined.slice(offset, offset + limit);
   res.json({ status: 'true', topups, pagination: buildPagination(page, limit, total) });
 }));
 
 router.patch('/api/admin/topups/:id/review', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const id = parseInt(req.params.id, 10);
+  const rawId = String(req.params.id || '');
   const { action, verifiedAmount, remark = '' } = req.body || {};
   if (!['approve', 'reject'].includes(action)) {
     return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
   }
 
+  if (rawId.startsWith('member-')) {
+    const tfhid = parseInt(rawId.replace('member-', ''), 10);
+    if (!Number.isFinite(tfhid) || tfhid <= 0) {
+      return res.status(400).json({ status: 'false', message: 'Invalid member deposit request ID' });
+    }
+    const depRow = await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_deposit_request WHERE tfhid = @tfhid', { tfhid });
+    if (!depRow) return res.status(404).json({ status: 'false', message: 'Member deposit request not found' });
+    if (String(depRow.status || '').toLowerCase() === 'approved') {
+      return res.status(409).json({ status: 'false', message: 'Deposit request is already approved' });
+    }
+
+    await db.tx('affiliate', async (t) => {
+      if (action === 'approve') {
+        const amount = verifiedAmount !== undefined ? Number(verifiedAmount) : Number(depRow.amount);
+        await t.query(
+          `UPDATE dbo.tbl_deposit_request
+           SET status = 'Approved', isverifiedbyadmin = 1, amount = @amount, remark = @remark
+           WHERE tfhid = @tfhid`,
+          { tfhid, amount, remark: String(remark || 'Approved by Admin') }
+        );
+        const nextPidRow = await t.query('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
+        const nextPid = Number(nextPidRow?.[0]?.pid || 1);
+        const remarkText = [depRow.paymentmodename || 'Deposit Approved', depRow.bankname, depRow.referencenumber ? `Ref: ${depRow.referencenumber}` : '', remark].filter(Boolean).join(' · ');
+        await t.query(
+          `INSERT INTO dbo.money_statements (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, status, transactiontype, referencenumber)
+           VALUES (@pid, @regno, NOW(), 'Cr', @amt, 0, @rem, true, 1, @refno)`,
+          { pid: nextPid, regno: depRow.regno, amt: amount, rem: remarkText, refno: depRow.referencenumber || depRow.transactionid || '' }
+        );
+        const mpRes = await t.query('SELECT 1 FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: depRow.regno });
+        if (mpRes.length > 0) {
+          await t.query('UPDATE dbo.member_performance SET available_fund = COALESCE(available_fund, 0) + @amt WHERE regno = @r', { amt: amount, r: depRow.regno });
+        } else {
+          await t.query('INSERT INTO dbo.member_performance (regno, available_fund) VALUES (@r, @amt)', { r: depRow.regno, amt: amount });
+        }
+      } else {
+        await t.query(
+          `UPDATE dbo.tbl_deposit_request
+           SET status = 'Rejected', isverifiedbyadmin = 2, remark = @remark
+           WHERE tfhid = @tfhid`,
+          { tfhid, remark: String(remark || 'Payment verification failed') }
+        );
+      }
+    });
+
+    return res.json({ status: 'true', message: `Member deposit ${action === 'approve' ? 'approved and credited to wallet' : 'rejected'}` });
+  }
+
+  const id = parseInt(rawId, 10);
   const reqRow = await db.queryOne(DB, 'SELECT * FROM commerza_partner_topup_requests WHERE id = @id', { id });
   if (!reqRow) return res.status(404).json({ status: 'false', message: 'Top-up request not found' });
   if (reqRow.status === 'approved') {
