@@ -311,7 +311,7 @@ async function findAffiliateMember(identifier) {
     'affiliate',
     `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
             mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
-            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.active, mm.status
+            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
      FROM dbo.member_master mm
      WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
         OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
@@ -465,7 +465,7 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
       reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
     }
     if (!eligibility.kycComplete) {
-      reasons.push('KYC details are not completed');
+      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
     }
     return res.status(400).json({
       status: 'false',
@@ -563,7 +563,7 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
     }
     if (!eligibility.kycComplete) {
-      reasons.push('KYC details are not completed');
+      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
     }
     return res.status(400).json({
       status: 'false',
@@ -571,6 +571,24 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       ...eligibility,
       message: `Partner login cannot be created: ${reasons.join(' and ')}.`,
     });
+  }
+
+  if (Number(m.kid || 0) > 0) {
+    const purchasedKit = await db.queryOne(
+      'affiliate',
+      'SELECT type, title FROM dbo.kit_master WHERE kid = @kid LIMIT 1',
+      { kid: Number(m.kid) }
+    ).catch(() => null);
+    const kitType = String(purchasedKit?.type || '').trim();
+    if (['seller', 'professional', 'service'].includes(kitType.toLowerCase())
+      && kitType.toLowerCase() !== businessType.toLowerCase()) {
+      return res.status(400).json({
+        status: 'false',
+        code: 'PACKAGE_TYPE_MISMATCH',
+        purchasedPackageType: kitType,
+        message: `Your purchased Member Package (${purchasedKit?.title || kitType}) is a ${kitType} package. Please select '${kitType}' instead of '${businessType}'.`,
+      });
+    }
   }
 
   const otpKeyLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
@@ -3428,7 +3446,15 @@ router.post('/api/partner/wallet/transfer', ...guard, asyncHandler(async (req, r
   });
 }));
 
-router.post('/api/partner/wallet/topup', ...guard, asyncHandler(async (req, res) => {
+router.post('/api/partner/wallet/topup', ...guard, asyncHandler(async (_req, res) => {
+  return res.status(403).json({
+    status: 'false',
+    code: 'MEMBER_PORTAL_ONLY',
+    message: 'Wallet top-up requests can only be submitted from the Member Portal.',
+  });
+}));
+
+router.post('/api/partner/wallet/topup-disabled-legacy', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const { amount, paymentMethod = 'upi', transactionRef = '', paymentProofUrl = '', notes = '' } = req.body || {};

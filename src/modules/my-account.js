@@ -229,7 +229,7 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
   if (!ObjKycDetatls || !ObjKycDetatls.PHOTOSTATUS) {
     ObjKycDetatls = {
       PHOTOIMAGE: kycRow?.photoimage || '',
-      IDFRUNTIMGTYPE: kycRow?.idfruntimgtype ? String(kycRow.idfruntimgtype) : (mmRow?.kycidnumber ? '1' : ''),
+      IDFRUNTIMGTYPE: kycRow?.idfruntimgtype ? (String(kycRow.idfruntimgtype) === '1' ? '2' : String(kycRow.idfruntimgtype)) : (mmRow?.kycidnumber ? '2' : ''),
       IDFRUNTIMGNO: kycRow?.idfruntimgno || mmRow?.kycidnumber || '',
       FRUNTIMG: kycRow?.fruntimg || '',
       BACKIMG: kycRow?.backimg || '',
@@ -453,6 +453,89 @@ router.get('/api/ifsc/:code', asyncHandler(async (req, res) => {
 router.post('/api/CheckIFSC', auth, asyncHandler(async (req, res) => {
   const result = await lookupIfsc(req.p.ifsc || req.p.IFSC || req.p.code);
   return res.json(result);
+}));
+
+router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
+  const regno = Number(req.user?.plid || 0);
+  if (!regno) return res.json({ status: 'true', notifications: [] });
+
+  const [mm, kyc, deposits] = await Promise.all([
+    queryOne('affiliate', 'SELECT kycstatus, panno, kycidnumber FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
+    queryOne('affiliate', 'SELECT allstatus, photoremark, idfruntimgremark, panremark, bankremark, updateddate FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
+    query('affiliate', 'SELECT tfhid, amount, status, paymentmodename, referencenumber, remark, created_on FROM dbo.tbl_deposit_request WHERE regno = @r ORDER BY tfhid DESC LIMIT 5', { r: regno }).catch(() => []),
+  ]);
+
+  const notifications = [];
+  const kycAll = Number(kyc?.allstatus || 0);
+  const kycRemark = kyc?.idfruntimgremark || kyc?.panremark || kyc?.bankremark || kyc?.photoremark || '';
+  if (mm?.kycstatus === true || kycAll === 1) {
+    notifications.push({
+      id: 'kyc-approved',
+      type: 'kyc',
+      status: 'approved',
+      title: 'KYC Approved',
+      reason: kycRemark || 'Your KYC has been approved by Admin. You can now create a Partner login.',
+      href: '/merchant-signup',
+      date: kyc?.updateddate || null,
+    });
+  } else if (kycAll === 2 || kycAll === 3) {
+    notifications.push({
+      id: 'kyc-rejected',
+      type: 'kyc',
+      status: 'rejected',
+      title: 'KYC Rejected by Admin',
+      reason: kycRemark || 'Please review your KYC documents and resubmit.',
+      href: '/member/kyc',
+      date: kyc?.updateddate || null,
+    });
+  } else if (kyc || mm?.panno || mm?.kycidnumber) {
+    notifications.push({
+      id: 'kyc-pending',
+      type: 'kyc',
+      status: 'pending',
+      title: 'KYC Pending Admin Approval',
+      reason: 'Your KYC documents are under review by Admin.',
+      href: '/member/kyc',
+      date: kyc?.updateddate || null,
+    });
+  }
+
+  for (const d of deposits || []) {
+    const st = String(d.status || 'Pending').toLowerCase();
+    if (st === 'rejected') {
+      notifications.push({
+        id: `topup-${d.tfhid}`,
+        type: 'topup',
+        status: 'rejected',
+        title: `Wallet Deposit Rejected (₹${Number(d.amount || 0).toLocaleString('en-IN')})`,
+        reason: d.remark || 'Payment verification failed. Please check UTR & receipt and resubmit.',
+        href: '/member/wallet/deposit',
+        date: d.created_on || null,
+      });
+    } else if (st === 'approved') {
+      notifications.push({
+        id: `topup-${d.tfhid}`,
+        type: 'topup',
+        status: 'approved',
+        title: `Wallet Deposit Approved (₹${Number(d.amount || 0).toLocaleString('en-IN')})`,
+        reason: d.remark || 'Credited to your Top-up Wallet.',
+        href: '/member/wallet/deposit-history',
+        date: d.created_on || null,
+      });
+    } else {
+      notifications.push({
+        id: `topup-${d.tfhid}`,
+        type: 'topup',
+        status: 'pending',
+        title: `Wallet Deposit Pending (₹${Number(d.amount || 0).toLocaleString('en-IN')})`,
+        reason: d.referencenumber ? `UTR: ${d.referencenumber} — awaiting Admin approval.` : 'Awaiting Admin approval.',
+        href: '/member/wallet/deposit-history',
+        date: d.created_on || null,
+      });
+    }
+  }
+
+  res.json({ status: 'true', notifications });
 }));
 
 module.exports = router;

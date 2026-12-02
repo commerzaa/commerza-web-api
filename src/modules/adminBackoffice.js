@@ -200,6 +200,12 @@ router.get('/api/admin/bo/:page', ...pageGuard, handle(async (req, res) => {
   return res.json({ status: 'true', meta, rows, total: Number(total) });
 }));
 
+router.get('/api/admin/bo/:page/meta', ...pageGuard, handle(async (req, res) => {
+  const def = getPage(req);
+  const meta = await pageMeta(def, req.user.role);
+  return res.json({ status: 'true', meta });
+}));
+
 router.get('/api/admin/bo/:page/:id', ...pageGuard, handle(async (req, res) => {
   const def = getPage(req);
   const id = getId(req.params.id);
@@ -281,7 +287,7 @@ router.post('/api/admin/bo/:page/:id/action/:name', ...pageGuard, handle(async (
   const id = getId(req.params.id);
   const action = Array.isArray(def.actions) ? undefined : own(def.actions, req.params.name);
   if (!action) throw fail(404, 'Action not found');
-  if (!(await db.exec(DB, action.sql, { id }))) throw fail(404, 'Record not found');
+  if (!(await db.exec(DB, action.sql, { id, remark: String(req.body?.remark || '').trim() }))) throw fail(404, 'Record not found');
   res.json({ status: 'true', message: `${action.label}: done` });
 }));
 

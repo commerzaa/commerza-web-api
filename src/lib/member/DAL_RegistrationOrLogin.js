@@ -174,16 +174,6 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         return 'Username Allready Exists !';
       }
 
-      const nextRegno = await db.scalar('affiliate', 'SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
-      const regnoNum = Number(nextRegno);
-      let loginId = '';
-      for (let seq = Math.max(100001, regnoNum), i = 0; i < 1000; i++, seq++) {
-        const cand = `CG${seq}`;
-        const taken = await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
-        if (!taken) { loginId = cand; break; }
-      }
-      if (!loginId) loginId = `CG${regnoNum}`;
-      const finalUsername = cleanUsername || loginId;
       const plainPw = (() => {
         try { return UtilityClass.Decryptword(password.trim()) || password.trim(); } catch { return password.trim(); }
       })();
@@ -197,15 +187,27 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         : null;
       const parentRegno = parentRow ? Number(parentRow.regno) : introRegno;
 
-      await db.tx('affiliate', async (t) => {
+      const { regnoNum, loginId } = await db.tx('affiliate', async (t) => {
+        await t.query('SELECT pg_advisory_xact_lock(100001)');
+        const nextRegno = await t.scalar('SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
+        const nextNum = Number(nextRegno);
+        let generatedId = '';
+        for (let seq = Math.max(100001, nextNum), i = 0; i < 1000; i++, seq++) {
+          const cand = `CG${seq}`;
+          const taken = await t.scalar('SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
+          if (!taken) { generatedId = cand; break; }
+        }
+        if (!generatedId) generatedId = `CG${nextNum}`;
+        const finalUsername = cleanUsername || generatedId;
+
         await t.query(
           `INSERT INTO dbo.member_master
              (regno, loginid, username, fname, lname, mobile, emailid, address, city_id, cityname, statename, pincode, cid, sid, introregno, parentregno, side, regdate, doc, active, status)
            VALUES
              (@regno, @loginid, @username, @fname, @lname, @mobile, @email, @address, @ctid, @cityname, @statename, @pincode, @cid, @sid, @intro, @parent, @side, NOW(), NOW(), true, true)`,
           {
-            regno: regnoNum,
-            loginid: loginId,
+            regno: nextNum,
+            loginid: generatedId,
             username: finalUsername,
             fname: FullName.trim(),
             lname: Lastname.trim(),
@@ -226,8 +228,9 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         await t.query(
           `INSERT INTO dbo.member_login (regno, loginid, password, tpassword, lastlogin, islogin, status, isverify)
            VALUES (@regno, @loginid, @password, @tpassword, NOW(), false, true, true)`,
-          { regno: regnoNum, loginid: loginId, password: password.trim(), tpassword: tPass }
+          { regno: nextNum, loginid: generatedId, password: password.trim(), tpassword: tPass }
         );
+        return { regnoNum: nextNum, loginId: generatedId };
       });
       return `success^${regnoNum}^${loginId}^${plainPw}`;
     }
