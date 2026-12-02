@@ -54,13 +54,73 @@ async function getPartnerSubscriptionState(pmid) {
      WHERE mp.companyid = @pmid`,
     { pmid }
   );
-  const pm = await db.queryOne(DB, 'SELECT isverified FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
-  const isVerifiedPartner = Number(pm?.isverified || 0) === 1;
-  const maxProducts = active ? Number(active.max_products || 25) : 1000;
+
+  let memberPackage = null;
+  if (!active) {
+    const pl = await db.queryOne(
+      DB,
+      'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1',
+      { pmid }
+    );
+    if (pl) {
+      const mm = await db.queryOne(
+        'affiliate',
+        `SELECT mm.regno, mm.kid, mm.kitprice, km.pcode, km.title, km.type
+         FROM dbo.member_master mm
+         LEFT JOIN dbo.kit_master km ON km.kid = mm.kid
+         WHERE lower(COALESCE(mm.loginid, '')) = lower(@login)
+            OR (@email <> '' AND lower(COALESCE(mm.emailid, '')) = lower(@email))
+            OR (@phone <> '' AND COALESCE(mm.mobile, '') = @phone)
+         LIMIT 1`,
+        {
+          login: String(pl.loginid || '').trim(),
+          email: String(pl.emailid || '').trim(),
+          phone: String(pl.phone || '').trim(),
+        }
+      ).catch(() => null);
+
+      const kid = Number(mm?.kid || 0);
+      if (kid > 0) {
+        const pkgByKid = {
+          1: { code: 'CMZ-START', name: 'Starter Kit', package_type: 'Seller', max_products: 10, local_delivery_allowed: true, shiprocket_allowed: false },
+          2: { code: 'CMZ-SILVER', name: 'Silver Kit', package_type: 'Seller', max_products: 25, local_delivery_allowed: true, shiprocket_allowed: false },
+          3: { code: 'CMZ-GOLD', name: 'Gold Kit', package_type: 'Seller', max_products: 200, local_delivery_allowed: true, shiprocket_allowed: true },
+          4: { code: 'CMZ-PLAT', name: 'Platinum Kit', package_type: 'Seller', max_products: 9999, local_delivery_allowed: true, shiprocket_allowed: true },
+          5: { code: 'CMZ-PROF-START', name: 'Professional Starter', package_type: 'Professional', max_products: 25, local_delivery_allowed: true, shiprocket_allowed: false },
+          6: { code: 'CMZ-PROF-PRO', name: 'Professional Pro', package_type: 'Professional', max_products: 200, local_delivery_allowed: true, shiprocket_allowed: true },
+          7: { code: 'CMZ-SERV-START', name: 'Service Starter', package_type: 'Service', max_products: 25, local_delivery_allowed: true, shiprocket_allowed: false },
+          8: { code: 'CMZ-SERV-PRO', name: 'Service Pro', package_type: 'Service', max_products: 200, local_delivery_allowed: true, shiprocket_allowed: true },
+        };
+        const mapped = pkgByKid[kid] || {
+          code: mm.pcode || `KIT-${kid}`,
+          name: mm.title || `Member Package #${kid}`,
+          package_type: mm.type || 'Seller',
+          max_products: Number(mm.kitprice || 0) >= 7500 ? 9999 : Number(mm.kitprice || 0) >= 2500 ? 200 : Number(mm.kitprice || 0) >= 1000 ? 25 : 10,
+          local_delivery_allowed: true,
+          shiprocket_allowed: Number(mm.kitprice || 0) >= 2500,
+        };
+        memberPackage = {
+          source: 'member_package',
+          kid,
+          package_type: mapped.package_type,
+          package_code: mapped.code,
+          package_name: mapped.name,
+          amount_paid: Number(mm.kitprice || 0),
+          max_products: mapped.max_products,
+          local_delivery_allowed: mapped.local_delivery_allowed,
+          shiprocket_allowed: mapped.shiprocket_allowed,
+          status: 'approved',
+        };
+      }
+    }
+  }
+
+  const effectivePlan = active || memberPackage;
+  const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
   return {
-    canAddProducts: Boolean(active || isVerifiedPartner),
-    activeSubscription: active || null,
-    latestSubscription: latest || null,
+    canAddProducts: Boolean(effectivePlan),
+    activeSubscription: effectivePlan || null,
+    latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
     maxProducts,
     remainingProducts: Math.max(0, maxProducts - Number(usedProducts || 0)),
@@ -297,17 +357,22 @@ async function evaluateMemberEligibility(m) {
     );
   } catch { kycRow = null; }
 
+  const kycSubmitted = Boolean(
+    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
+    (kycRow && (kycRow.idfruntimgno || kycRow.pcidno || kycRow.bankname))
+  );
   const kycComplete = Boolean(
     m.kycstatus === true ||
-    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
-    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true || ((kycRow.idfruntimgno || kycRow.pcidno) && kycRow.bankname)))
+    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true))
   );
 
   return {
     profilePercent,
     profileComplete,
     missingProfileFields,
+    kycSubmitted,
     kycComplete,
+    kycPendingReview: Boolean(kycSubmitted && !kycComplete),
     eligibleForPartner: profileComplete && kycComplete,
   };
 }

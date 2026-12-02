@@ -106,14 +106,19 @@ async function history(req, Plid, OldPassword, NewPassword, ConfirmPassword, Sta
   let IAddress = '';
   if (String(host).toLowerCase() === 'localhost') IAddress = '67.225.214.45';
   else IAddress = await GetIP.GetLocalIP(req);
-  const url = 'https://extreme-ip-lookup.com/json/' + IAddress;
-  const r = await axios.get(url, { transformResponse: [(d) => d], responseType: 'text' });
-  const location = JSON.parse(r.data);
-  sessionStore.set(req, 'COUNTRYNAME', location.country);
-  sessionStore.set(req, 'STATENAME', location.region);
-  sessionStore.set(req, 'CITYNAME', location.city);
-  sessionStore.set(req, 'Latitude', location.lat);
-  sessionStore.set(req, 'longitude', location.lon);
+  let location = {};
+  try {
+    const url = 'https://extreme-ip-lookup.com/json/' + IAddress;
+    const r = await axios.get(url, { timeout: 2000, transformResponse: [(d) => d], responseType: 'text' });
+    location = JSON.parse(r.data) || {};
+  } catch {
+    location = {};
+  }
+  sessionStore.set(req, 'COUNTRYNAME', location.country || '');
+  sessionStore.set(req, 'STATENAME', location.region || '');
+  sessionStore.set(req, 'CITYNAME', location.city || '');
+  sessionStore.set(req, 'Latitude', location.lat || '');
+  sessionStore.set(req, 'longitude', location.lon || '');
   await procOne(DB, 'usp_changepasswordhistory', {
     plid: Plid, username: userName(req), oldpassword: OldPassword, newpassword: NewPassword, confirmpassword: ConfirmPassword,
     ipaddress: IAddress, latitude: sessionStore.get(req, 'Latitude'), longitude: sessionStore.get(req, 'longitude'),

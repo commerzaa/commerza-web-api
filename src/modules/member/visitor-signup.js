@@ -307,13 +307,18 @@ router.all(`${BASE}/ForgetPassword{/:id}`, asyncHandler(async (req, res) => {
 // public
 router.all(`${BASE}/SignUpNow{/:id}`, asyncHandler(async (req, res) => {
   const p = req.p;
-  const Country = reqInt(p.Country);
-  const State = reqInt(p.State);
-  const chkreffval = reqInt(p.chkreffval);
-  const Gender = reqInt(p.Gender);
-  const Ctid = reqInt(p.Ctid);
-  const Title = reqInt(p.Title);
-  const { email, username, MobileNo, Sponser, Cityname, FullName, GoogleCaptcha, side, DOB, parentid, Lastname, StateName, Otp, VerificationEmailOtp, Pincode, CouponCode, Btcaddress, Facebooklink, Address, pancard, MaritalStatus } = p;
+  const Country = Number(p.Country || 0);
+  const State = Number(p.State || 0);
+  const chkreffval = Number(p.chkreffval || 0);
+  const Gender = Number(p.Gender ?? 1);
+  const Ctid = Number(p.Ctid || 0);
+  const Title = Number(p.Title || 1);
+  const {
+    email = '', username = '', MobileNo = '', Sponser = '', Cityname = '', FullName = '',
+    GoogleCaptcha = '', side = '1', DOB = '', parentid = '', Lastname = '', StateName = '',
+    Otp = '', VerificationEmailOtp = '', Pincode = '', CouponCode = '', Btcaddress = '',
+    Facebooklink = '', Address = '', pancard = '', MaritalStatus = '',
+  } = p;
   let password = p.password;
   try {
     const OtpShowActive = String(await showActive(22));

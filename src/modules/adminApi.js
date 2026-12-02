@@ -1728,6 +1728,104 @@ router.patch('/api/admin/members/:pmid/kyc', ...guard, asyncHandler(async (req, 
   });
 }));
 
+// ---- Affiliate Member KYC Review (Step 2 before Partner creation) ----------------------------
+router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+  const kycStatus = String(req.query.kycStatus || 'ALL').toUpperCase();
+  const search = String(req.query.search || '').trim();
+
+  const rows = await db.query(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
+            mm.panno, mm.kycidtype, mm.kycidnumber, mm.kycstatus, mm.doc,
+            k.allstatus, k.idfruntimgno, k.pcidno, k.bankname, k.accountno, k.ifsccode,
+            COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
+     FROM dbo.member_master mm
+     LEFT JOIN dbo.tbl_member_kyc_details k ON k.regno = mm.regno
+     WHERE (
+       mm.kycstatus = true
+       OR COALESCE(mm.panno, '') <> ''
+       OR COALESCE(mm.kycidnumber, '') <> ''
+       OR k.regno IS NOT NULL
+     )
+     ORDER BY mm.regno DESC`
+  ).catch(() => []);
+
+  const mapped = rows
+    .map((r) => {
+      const status = (r.kycstatus === true || r.allstatus === 1 || r.allstatus === true)
+        ? 'APPROVED'
+        : (r.allstatus === 2 ? 'REJECTED' : 'PENDING');
+      return {
+        regno: Number(r.regno),
+        loginid: r.loginid || r.username || `CG${r.regno}`,
+        fullname: [r.fname, r.lname].filter(Boolean).join(' ').trim() || r.loginid || `CG${r.regno}`,
+        mobile: r.mobile || '',
+        emailid: r.emailid || '',
+        panno: r.panno || r.pcidno || '',
+        kycidtype: r.kycidtype || '',
+        kycidnumber: r.kycidnumber || r.idfruntimgno || '',
+        bankname: r.bankname || '',
+        accountno: r.accountno || '',
+        ifsccode: r.ifsccode || '',
+        kyc_status: status,
+        remark: r.remark || '',
+        created_at: r.doc || null,
+      };
+    })
+    .filter((item) => {
+      if (['PENDING', 'APPROVED', 'REJECTED'].includes(kycStatus) && item.kyc_status !== kycStatus) return false;
+      if (search) {
+        const q = search.toLowerCase();
+        return [item.loginid, item.fullname, item.mobile, item.emailid, item.panno, item.kycidnumber]
+          .some((v) => String(v || '').toLowerCase().includes(q));
+      }
+      return true;
+    });
+
+  const total = mapped.length;
+  res.json({
+    status: 'true',
+    members: mapped.slice(offset, offset + limit),
+    pagination: buildPagination(page, limit, total),
+  });
+}));
+
+router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, res) => {
+  const regno = parseInt(req.params.regno, 10);
+  if (!Number.isFinite(regno) || regno <= 0) {
+    return res.status(400).json({ status: 'false', message: 'Invalid member regno' });
+  }
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  const remark = String(req.body?.remark || '').trim();
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
+  }
+
+  const approved = action === 'approve';
+  await db.exec('affiliate', 'UPDATE dbo.member_master SET kycstatus = @st WHERE regno = @regno', { st: approved, regno });
+  await db.exec(
+    'affiliate',
+    `UPDATE dbo.tbl_member_kyc_details
+     SET allstatus = @allst,
+         photostatus = @allst,
+         idfruntimgstatus = @allst,
+         panstatus = @allst,
+         bankstatus = @allst,
+         allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
+         idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
+         updateddate = NOW()
+     WHERE regno = @regno`,
+    { allst: approved ? 1 : 2, remark, regno }
+  ).catch(() => {});
+
+  res.json({
+    status: 'true',
+    kyc_status: approved ? 'APPROVED' : 'REJECTED',
+    message: approved ? 'Member KYC approved. Member can now create a Partner login.' : 'Member KYC rejected.',
+  });
+}));
+
 router.post('/api/admin/members/change-password', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { username, passwordType = 'login', newPassword } = req.body || {};

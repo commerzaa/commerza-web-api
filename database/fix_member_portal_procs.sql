@@ -319,7 +319,7 @@ BEGIN
       COALESCE(to_char(r.date, 'DD Mon YYYY HH12:MI AM'), '')::text,
       COALESCE(r.trid::text, '')::text,
       ''::text,
-      COALESCE(r.imageurl, '')::text,
+      COALESCE(r.image, '')::text,
       COALESCE(r.fromtype::text, '0')::text,
       ''::text,
       ''::text
@@ -381,6 +381,85 @@ BEGIN
   );
 
   RETURN QUERY SELECT 'success'::text;
+END;
+$function$;
+
+-- 7. Change Password procedures (usp_getpassworddetails, usp_contactpasswordchange, usp_changepasswordhistory)
+CREATE OR REPLACE FUNCTION dbo.usp_getpassworddetails(
+  mode integer DEFAULT 1,
+  regno bigint DEFAULT 0
+)
+RETURNS TABLE(
+  loginid text,
+  password bytea,
+  tpassword bytea
+)
+LANGUAGE plpgsql
+AS $function$
+BEGIN
+  RETURN QUERY
+  SELECT COALESCE(m.loginid, '')::text, m.password, m.tpassword
+  FROM dbo.member_login m
+  WHERE m.regno = $2
+  LIMIT 1;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION dbo.usp_contactpasswordchange(
+  plid bigint DEFAULT 0,
+  oldpass text DEFAULT ''::text,
+  newpass text DEFAULT ''::text,
+  confpass text DEFAULT ''::text,
+  mode text DEFAULT '1'::text
+)
+RETURNS TABLE(intresult text)
+LANGUAGE plpgsql
+AS $function$
+DECLARE
+  v_cur bytea;
+BEGIN
+  IF COALESCE($3, '') = '' OR COALESCE($3, '') <> COALESCE($4, '') THEN
+    RETURN QUERY SELECT 'error^Passwords do not match.'::text;
+    RETURN;
+  END IF;
+
+  IF $5 = '2' THEN
+    SELECT tpassword INTO v_cur FROM dbo.member_login WHERE regno = $1 LIMIT 1;
+    IF v_cur IS NOT NULL AND encode(v_cur, 'escape') <> $2 AND convert_from(v_cur, 'UTF8') <> $2 THEN
+      RETURN QUERY SELECT 'error^Current transaction password is incorrect.'::text;
+      RETURN;
+    END IF;
+    UPDATE dbo.member_login SET tpassword = convert_to($3, 'UTF8') WHERE regno = $1;
+  ELSE
+    SELECT password INTO v_cur FROM dbo.member_login WHERE regno = $1 LIMIT 1;
+    IF v_cur IS NOT NULL AND encode(v_cur, 'escape') <> $2 AND convert_from(v_cur, 'UTF8') <> $2 THEN
+      RETURN QUERY SELECT 'error^Current password is incorrect.'::text;
+      RETURN;
+    END IF;
+    UPDATE dbo.member_login SET password = convert_to($3, 'UTF8') WHERE regno = $1;
+  END IF;
+
+  RETURN QUERY SELECT 'success^Password updated successfully.'::text;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION dbo.usp_changepasswordhistory(
+  plid bigint DEFAULT 0,
+  username text DEFAULT ''::text,
+  oldpassword text DEFAULT ''::text,
+  newpassword text DEFAULT ''::text,
+  confirmpassword text DEFAULT ''::text,
+  ipaddress text DEFAULT ''::text,
+  latitude text DEFAULT ''::text,
+  longitude text DEFAULT ''::text,
+  type text DEFAULT ''::text,
+  status text DEFAULT ''::text
+)
+RETURNS TABLE(ok integer)
+LANGUAGE plpgsql
+AS $function$
+BEGIN
+  RETURN QUERY SELECT 1;
 END;
 $function$;
 

@@ -82,10 +82,9 @@ async function Login_Check(LoginID, Password, ip, Loginfrom = 1) {
 
 async function validate(email, username, password) {
   try {
-    const validateemail = await db.queryOne('affiliate', 'select validationactive, status from tbl_detailspagemasterforregistration where tdpmfrid = 5 limit 1');
-    if (validateemail === null) throw NRE();
-    const validateEmail = validateemail.validationactive;
-    const validateEstatus = validateemail.status;
+    const validateemail = await db.queryOne('affiliate', 'select validationactive, status from tbl_detailspagemasterforregistration where tdpmfrid = 5 limit 1').catch(() => null);
+    const validateEmail = validateemail ? validateemail.validationactive : 1;
+    const validateEstatus = validateemail ? validateemail.status : 1;
 
     if (validateEmail === 1 && validateEstatus === 1) {
       if (email.trim() === '') {
