@@ -32,6 +32,34 @@ async function ensureDeliveryColumns() {
        ended_at TIMESTAMP,
        duration_seconds INTEGER NOT NULL DEFAULT 0,
        work_date DATE NOT NULL DEFAULT CURRENT_DATE
+     );
+
+     ALTER TABLE dbo.commerza_orders
+       ADD COLUMN IF NOT EXISTS cod_collected BOOLEAN NOT NULL DEFAULT FALSE,
+       ADD COLUMN IF NOT EXISTS cod_collected_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+       ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(20) NOT NULL DEFAULT '';
+
+     CREATE TABLE IF NOT EXISTS dbo.commerza_delivery_cash_deposits (
+       id SERIAL PRIMARY KEY,
+       uid INTEGER NOT NULL,
+       pmid BIGINT NOT NULL DEFAULT 1,
+       amount NUMERIC(12,2) NOT NULL,
+       hub_name VARCHAR(150) NOT NULL DEFAULT '',
+       receiver_name VARCHAR(150) NOT NULL DEFAULT '',
+       receipt_number VARCHAR(60) NOT NULL DEFAULT '',
+       status VARCHAR(30) NOT NULL DEFAULT 'Verified',
+       created_at TIMESTAMP NOT NULL DEFAULT NOW()
+     );
+
+     CREATE TABLE IF NOT EXISTS dbo.commerza_delivery_payouts (
+       id SERIAL PRIMARY KEY,
+       uid INTEGER NOT NULL,
+       amount NUMERIC(12,2) NOT NULL,
+       method VARCHAR(40) NOT NULL DEFAULT 'UPI',
+       destination_account VARCHAR(150) NOT NULL DEFAULT '',
+       reference_number VARCHAR(60) NOT NULL DEFAULT '',
+       status VARCHAR(30) NOT NULL DEFAULT 'pending',
+       created_at TIMESTAMP NOT NULL DEFAULT NOW()
      );`
   ).catch(() => { });
   deliveryColumnsEnsured = true;
@@ -229,6 +257,94 @@ router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
       hubPhone: user.hub_phone || '',
       totalDeliveries: Number(user.total_deliveries || 0),
       joinedDate: user.created_at,
+      ...workSummary,
+    },
+  });
+}));
+
+// ---- Auth: New Delivery Partner Registration -----------------------------------------------
+router.post('/api/delivery/auth/register', asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const b = req.body || {};
+  const fullName = String(b.fullName || '').trim();
+  const phone = String(b.phone || '').trim();
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '123456');
+  const vehicleType = String(b.vehicleType || 'bike').trim().toLowerCase();
+  const vehicleNumber = String(b.vehicleNumber || '').trim();
+  const licenseNumber = String(b.licenseNumber || '').trim();
+  const pmid = Number(b.pmid || 1);
+
+  if (!fullName || (!phone && !email)) {
+    return res.status(400).json({ status: 'false', message: 'Full name and phone or email are required' });
+  }
+
+  const existing = await db.queryOne(
+    DB,
+    `SELECT id FROM dbo.commerza_partner_staff
+     WHERE (NULLIF(@email, '') IS NOT NULL AND lower(email) = @email)
+        OR (NULLIF(@phone, '') IS NOT NULL AND phone = @phone)
+     LIMIT 1`,
+    { email, phone }
+  );
+  if (existing) {
+    return res.status(409).json({ status: 'false', message: 'A delivery partner with this email or phone already exists' });
+  }
+
+  const pwHash = hashStaffPassword(password);
+  const created = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_partner_staff (
+       pmid, full_name, email, phone, password, role, user_type,
+       vehicle_type, vehicle_number, license_number, is_available, is_active
+     ) VALUES (
+       @pmid, @fullName, @email, @phone, @pwHash, 'delivery_boy', 'delivery_boy',
+       @vehicleType, @vehicleNumber, @licenseNumber, FALSE, TRUE
+     ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, is_available, created_at`,
+    { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber }
+  );
+
+  const hub = await db.queryOne(
+    DB,
+    'SELECT companyname AS hub_name, address AS hub_address, mobileno AS hub_phone FROM portal_master WHERE pmid = @pmid LIMIT 1',
+    { pmid }
+  );
+
+  const session = await createSession({
+    userType: 'delivery_boy',
+    subjectId: Number(created.id),
+    subjectKey: created.email || created.phone || String(created.id),
+    payload: {
+      uid: Number(created.id),
+      pmid: Number(created.pmid),
+      userName: created.email || created.phone,
+      userType: 'delivery_boy',
+    },
+  });
+
+  const workSummary = await getWorkHoursSummary(created.id);
+
+  res.status(201).json({
+    status: 'true',
+    message: 'Registration successful',
+    token: session.token,
+    refreshToken: session.refreshToken,
+    expiresIn: session.expiresIn,
+    partner: {
+      id: created.id,
+      pmid: created.pmid,
+      fullName: created.full_name,
+      email: created.email || '',
+      phone: created.phone || '',
+      vehicleType: created.vehicle_type || 'bike',
+      vehicleNumber: created.vehicle_number || '',
+      licenseNumber: created.license_number || '',
+      isAvailable: false,
+      hubName: hub?.hub_name || 'Commerzaa Hub',
+      hubAddress: hub?.hub_address || '',
+      hubPhone: hub?.hub_phone || '',
+      totalDeliveries: 0,
+      joinedDate: created.created_at,
       ...workSummary,
     },
   });
@@ -446,10 +562,9 @@ router.get('/api/delivery/route', ...guard, asyncHandler(async (req, res) => {
   return res.status(502).json({ status: 'false', message: 'Routing service unavailable' });
 }));
 
-// ---- Earnings Summary from DB --------------------------------------------------------------
+// ---- Earnings Summary & Cash Collection Management from DB ---------------------------------
 router.get('/api/delivery/earnings', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
-  const pmid = Number(req.user.pmid);
   const uid = Number(req.user.uid);
   const stats = await db.queryOne(
     DB,
@@ -458,22 +573,94 @@ router.get('/api/delivery/earnings', ...guard, asyncHandler(async (req, res) => 
        COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' AND updated_at >= NOW() - INTERVAL '7 days' THEN delivery_fee ELSE 0 END), 0)::numeric(12,2) AS weekly_earnings,
        COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' AND updated_at >= NOW() - INTERVAL '30 days' THEN delivery_fee ELSE 0 END), 0)::numeric(12,2) AS monthly_earnings,
        COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' THEN delivery_fee ELSE 0 END), 0)::numeric(12,2) AS total_earnings,
+       COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' AND (
+         upper(COALESCE(NULLIF(payment_mode, ''), CASE WHEN lower(COALESCE(payment_status, '')) = 'paid' THEN 'PREPAID' ELSE 'COD' END)) = 'COD'
+       ) THEN delivery_fee ELSE 0 END), 0)::numeric(12,2) AS cod_earnings,
+       COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' AND (
+         upper(COALESCE(NULLIF(payment_mode, ''), CASE WHEN lower(COALESCE(payment_status, '')) = 'paid' THEN 'PREPAID' ELSE 'COD' END)) <> 'COD'
+       ) THEN delivery_fee ELSE 0 END), 0)::numeric(12,2) AS prepaid_earnings,
+       COALESCE(SUM(CASE WHEN fulfillment_status = 'delivered' AND (
+         cod_collected = TRUE OR lower(COALESCE(payment_status, '')) = 'cod_paid'
+       ) THEN COALESCE(NULLIF(cod_collected_amount, 0), total_amount) ELSE 0 END), 0)::numeric(12,2) AS total_cod_collected,
        COUNT(*) FILTER (WHERE fulfillment_status = 'delivered' AND updated_at::date = CURRENT_DATE)::int AS today_deliveries,
        COUNT(*) FILTER (WHERE fulfillment_status = 'delivered')::int AS total_deliveries
      FROM dbo.commerza_orders
-     WHERE pmid = @pmid AND assigned_delivery_user_id = @uid`,
-    { pmid, uid }
+     WHERE assigned_delivery_user_id = @uid`,
+    { uid }
   );
 
-  const txRows = await db.query(
+  const deposits = await db.query(
     DB,
-    `SELECT id, order_number, delivery_fee, updated_at
-     FROM dbo.commerza_orders
-     WHERE pmid = @pmid AND assigned_delivery_user_id = @uid AND fulfillment_status = 'delivered'
-     ORDER BY updated_at DESC
-     LIMIT 20`,
-    { pmid, uid }
+    `SELECT id, amount, hub_name, receiver_name, receipt_number, status, created_at
+     FROM dbo.commerza_delivery_cash_deposits
+     WHERE uid = @uid
+     ORDER BY id DESC
+     LIMIT 30`,
+    { uid }
   );
+
+  const payouts = await db.query(
+    DB,
+    `SELECT id, amount, method, destination_account, reference_number, status, created_at
+     FROM dbo.commerza_delivery_payouts
+     WHERE uid = @uid
+     ORDER BY id DESC
+     LIMIT 30`,
+    { uid }
+  );
+
+  const orderRows = await db.query(
+    DB,
+    `SELECT id, order_number, customer_name, total_amount, delivery_fee,
+            payment_status, payment_mode, cod_collected, cod_collected_amount, updated_at
+     FROM dbo.commerza_orders
+     WHERE assigned_delivery_user_id = @uid AND fulfillment_status = 'delivered'
+     ORDER BY updated_at DESC, id DESC
+     LIMIT 40`,
+    { uid }
+  );
+
+  const weeklyRows = await db.query(
+    DB,
+    `SELECT updated_at::date AS day,
+            COUNT(*)::int AS orders_completed,
+            COALESCE(SUM(delivery_fee), 0)::numeric(12,2) AS total_amount
+     FROM dbo.commerza_orders
+     WHERE assigned_delivery_user_id = @uid
+       AND fulfillment_status = 'delivered'
+       AND updated_at >= CURRENT_DATE - INTERVAL '6 days'
+     GROUP BY updated_at::date
+     ORDER BY day ASC`,
+    { uid }
+  );
+
+  const totalEarnings = Number(stats?.total_earnings || 0);
+  const totalCodCollected = Number(stats?.total_cod_collected || 0);
+  const totalCodDeposited = deposits.reduce((sum, d) => sum + Number(d.amount || 0), 0);
+  const totalWithdrawn = payouts.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+
+  const formattedOrders = orderRows.map((r) => {
+    const mode = String(
+      r.payment_mode ||
+      (String(r.payment_status || '').toLowerCase() === 'paid' ? 'PREPAID' : 'COD')
+    ).toUpperCase();
+    const isCodCollected =
+      Boolean(r.cod_collected) || String(r.payment_status || '').toLowerCase() === 'cod_paid';
+    const collectedAmt = isCodCollected
+      ? Number(r.cod_collected_amount || r.total_amount || 0)
+      : 0;
+    return {
+      orderId: String(r.id),
+      orderNumber: r.order_number || `CMZ-${r.id}`,
+      customerName: r.customer_name || 'Customer',
+      orderAmount: Number(r.total_amount || 0),
+      deliveryFee: Number(r.delivery_fee || 0),
+      paymentMode: mode,
+      codCollected: isCodCollected,
+      collectedAmount: collectedAmt,
+      deliveredAt: r.updated_at,
+    };
+  });
 
   res.json({
     status: 'true',
@@ -481,19 +668,117 @@ router.get('/api/delivery/earnings', ...guard, asyncHandler(async (req, res) => 
       todayEarnings: Number(stats?.today_earnings || 0),
       weeklyEarnings: Number(stats?.weekly_earnings || 0),
       monthlyEarnings: Number(stats?.monthly_earnings || 0),
-      availableWalletBalance: Number(stats?.total_earnings || 0),
-      totalCodInHand: 0,
+      availableWalletBalance: Number(Math.max(0, totalEarnings - totalWithdrawn).toFixed(2)),
+      codEarnings: Number(stats?.cod_earnings || 0),
+      prepaidEarnings: Number(stats?.prepaid_earnings || 0),
+      totalCodCollected,
+      totalCodDeposited: Number(totalCodDeposited.toFixed(2)),
+      totalCodInHand: Number(Math.max(0, totalCodCollected - totalCodDeposited).toFixed(2)),
       todayDeliveries: Number(stats?.today_deliveries || 0),
       todayDistanceKm: Number((Number(stats?.today_deliveries || 0) * 3.2).toFixed(1)),
-      transactions: txRows.map((r) => ({
-        id: String(r.id),
-        title: `Order #${r.order_number}`,
-        subtitle: 'Delivery Payout',
-        amount: Number(r.delivery_fee || 0),
-        date: r.updated_at,
-        type: 'earning',
-        status: 'Completed',
+      weeklyBreakdown: weeklyRows.map((w) => ({
+        date: w.day,
+        ordersCompleted: Number(w.orders_completed || 0),
+        totalAmount: Number(w.total_amount || 0),
+        baseEarnings: Number(w.total_amount || 0),
+        distanceBonus: 0,
+        incentives: 0,
+        tips: 0,
+        totalDistanceKm: Number((Number(w.orders_completed || 0) * 3.2).toFixed(1)),
       })),
+      earningOrders: formattedOrders,
+      codCollections: formattedOrders.filter((o) => o.codCollected && o.collectedAmount > 0),
+      cashDeposits: deposits.map((d) => ({
+        id: String(d.id),
+        amount: Number(d.amount || 0),
+        date: d.created_at,
+        hubName: d.hub_name || 'Assigned Hub',
+        receiverName: d.receiver_name || 'Hub Cashier',
+        status: d.status || 'Verified',
+        receiptNumber: d.receipt_number || `RCPT-${d.id}`,
+      })),
+      payoutHistory: payouts.map((p) => ({
+        id: String(p.id),
+        amount: Number(p.amount || 0),
+        date: p.created_at,
+        status: p.status || 'pending',
+        method: p.method || 'UPI',
+        destinationAccount: p.destination_account || '',
+        referenceNumber: p.reference_number || `REF-${p.id}`,
+      })),
+    },
+  });
+}));
+
+router.post('/api/delivery/wallet/deposit-cash', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const uid = Number(req.user.uid);
+  const pmid = Number(req.user.pmid || 1);
+  const amount = Number(req.body?.amount || 0);
+  const hubName = String(req.body?.hubName || 'Assigned Hub').trim();
+  const receiverName = String(req.body?.receiverName || 'Hub Cashier').trim();
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ status: 'false', message: 'Valid deposit amount is required' });
+  }
+
+  const receiptNumber = `RCPT-${Date.now().toString().slice(-6)}`;
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_delivery_cash_deposits
+       (uid, pmid, amount, hub_name, receiver_name, receipt_number, status)
+     VALUES
+       (@uid, @pmid, @amount, @hubName, @receiverName, @receiptNumber, 'Verified')
+     RETURNING *`,
+    { uid, pmid, amount, hubName, receiverName, receiptNumber }
+  );
+
+  res.status(201).json({
+    status: 'true',
+    data: {
+      id: String(row.id),
+      amount: Number(row.amount),
+      date: row.created_at,
+      hubName: row.hub_name,
+      receiverName: row.receiver_name,
+      status: row.status,
+      receiptNumber: row.receipt_number,
+    },
+  });
+}));
+
+router.post('/api/delivery/wallet/withdraw', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const uid = Number(req.user.uid);
+  const amount = Number(req.body?.amount || 0);
+  const method = String(req.body?.method || 'UPI').trim();
+  const destination = String(req.body?.destination || '').trim();
+
+  if (!Number.isFinite(amount) || amount < 100) {
+    return res.status(400).json({ status: 'false', message: 'Minimum withdrawal amount is ₹100' });
+  }
+
+  const referenceNumber = `REF-${Date.now().toString().slice(-6)}`;
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_delivery_payouts
+       (uid, amount, method, destination_account, reference_number, status)
+     VALUES
+       (@uid, @amount, @method, @destination, @referenceNumber, 'pending')
+     RETURNING *`,
+    { uid, amount, method, destination, referenceNumber }
+  );
+
+  res.status(201).json({
+    status: 'true',
+    data: {
+      id: String(row.id),
+      amount: Number(row.amount),
+      date: row.created_at,
+      status: row.status,
+      method: row.method,
+      destinationAccount: row.destination_account,
+      referenceNumber: row.reference_number,
     },
   });
 }));
@@ -523,8 +808,7 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
   const row = await db.queryOne(
     DB,
     `${ORDER_SELECT}
-     WHERE o.pmid = @pmid
-       AND o.delivery_method = 'local'
+     WHERE o.delivery_method = 'local'
        AND o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
      ORDER BY o.assigned_at DESC NULLS LAST, o.id DESC
@@ -596,7 +880,7 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
        WHERE o.delivery_method = 'local'
          AND ${ radiusWhere }
          AND(
-        (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN('accepted', 'preparing'))
+        (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN('pending', 'accepted', 'preparing'))
            OR(o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
     )
   ) sub
@@ -642,7 +926,7 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
      WHERE o.delivery_method = 'local'
        AND ${radiusWhere}
        AND (
-         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('accepted', 'preparing'))
+         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
          OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
        )
      ORDER BY
@@ -710,10 +994,9 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
          assigned_at = COALESCE(assigned_at, NOW()),
          updated_at = NOW()
      WHERE id = @id
-       AND pmid = @pmid
        AND delivery_method = 'local'
        AND (
-         (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('accepted', 'preparing'))
+         (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('pending', 'accepted', 'preparing'))
          OR assigned_delivery_user_id = @uid
   )
        ${ distCheckSql }
@@ -784,21 +1067,56 @@ const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid =
 res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
+router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const id = parseInt(req.params.id, 10);
+  const otp = String(req.body?.pickupOtp || '').trim();
+  const expectedOtp = String(id).padStart(4, '0').slice(-4);
+  if (otp !== expectedOtp) {
+    return res.status(400).json({ status: 'false', message: 'Invalid Store Pickup OTP' });
+  }
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_orders
+     SET fulfillment_status = 'out_for_delivery', updated_at = NOW()
+     WHERE id = @id AND assigned_delivery_user_id = @uid
+     RETURNING id`,
+    { id, uid: req.user.uid }
+  );
+  if (!updated) {
+    return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
+  }
+  res.json({ status: 'true', verified: true });
+}));
+
+router.post('/api/delivery/orders/:id/verify-delivery', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const id = parseInt(req.params.id, 10);
+  const otp = String(req.body?.deliveryOtp || '').trim();
+  const expectedOtp = String(Number(id) + 1234).padStart(4, '0').slice(-4);
+  if (otp !== expectedOtp) {
+    return res.status(400).json({ status: 'false', message: 'Invalid Customer Delivery OTP' });
+  }
+  res.json({ status: 'true', verified: true });
+}));
+
 router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
-  const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const isCodCollected = Boolean(req.body?.isCodCollected);
   await db.exec(
     DB,
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = 'delivered',
-         payment_status = CASE WHEN @cod THEN 'paid' ELSE payment_status END,
+         payment_mode = COALESCE(NULLIF(payment_mode, ''), CASE WHEN lower(COALESCE(payment_status, '')) = 'paid' THEN 'PREPAID' ELSE 'COD' END),
+         cod_collected = @cod,
+         cod_collected_amount = CASE WHEN @cod THEN total_amount ELSE 0 END,
+         payment_status = CASE WHEN @cod THEN 'cod_paid' ELSE payment_status END,
          updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
-    { id, pmid, uid: req.user.uid, cod: isCodCollected }
+     WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid, cod: isCodCollected }
   );
-  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -880,7 +1198,7 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
-     LEFT JOIN dbo.commerza_portal_users du ON du.id = o.assigned_delivery_user_id
+     LEFT JOIN dbo.commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
      WHERE o.order_number = @key OR CAST(o.id AS TEXT) = @key
      LIMIT 1`,
     { key }
