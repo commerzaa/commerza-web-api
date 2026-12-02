@@ -47,7 +47,7 @@ begin
     with me as (select * from member_master m where lower(m.username) = lower($2) limit 1),
     d as (select b.leg, coalesce(x.active, false) act, x.regno from me, cmz_binary_downline(me.loginid) b join member_master x on x.loginid = b.loginid),
     cur as (select d.leg, sum(t.package_salesvolume_without_tax) v from d join tbl_tempdirectincomedistribution t on t.regno = d.regno where t.isactive::integer = 1 group by d.leg)
-    select me.regno, me.loginid::text, coalesce(me.emailid, '')::text, cmz_adm_name(me), coalesce(s.loginid, '')::text,
+    select me.regno, me.loginid::text, coalesce(me.emailid, '')::text, cmz_adm_name(me::member_master), coalesce(s.loginid, '')::text,
       case when s.regno is null then '' else cmz_adm_name(s) end, p.ppv::numeric, me.active, me.imagename::text, coalesce(p.tlbv, 0)::numeric, coalesce(p.trbv, 0)::numeric,
       coalesce(p.paidbv, 0)::numeric, me.username::text, coalesce(s.username, '')::text, to_char(me.regdate, 'DD-MM-YYYY'), to_char(me.doc, 'DD-MM-YYYY'), p.pbv::numeric, p.dlbv::numeric,
       p.drbv::numeric, case me.gender when 1 then 'MALE' when 0 then 'FEMALE' end,

@@ -19,7 +19,7 @@ const UtilityClass = require('./UtilityClass');
 const Base = defineModel('NewEmployees', 'tbl_employee_master', { Emp_ID: 0, Emp_Code: null, Emp_LoginID: null, Emp_Password: null, Current_Balance: 0, Emp_Name: null, Emp_Email: null, Emp_Mobile: null, Emp_PanNo: null, Emp_Image: null, TotalRoles: null, isDelete: false, Active: false, WHITELIST_IP: null, LOGINAVALIABLE_FROMTIME: null, LOGINAVALIABLE_TOTIME: null, LOGINAVALIABLE_ALLWAYS: 0, MaxLlimit: null });
 const NewEployeeSendMailDetails = defineModel('NewEployeeSendMailDetails', null, { Emp_ID: 0, Emp_Code: null, Emp_LoginID: null, Emp_Password: null, Emp_Name: null, Emp_Mobile: null, Emp_Email: null });
 
-const trimCaret = (v) => v.replace(/^\^+|\^+$/g, ''); // C# Trim('^')
+const trimCaret = (v) => String(v ?? '').replace(/^\^+|\^+$/g, ''); // C# Trim('^') (null => '': the form may send no dashboard role)
 function at(arr, i) {
   if (i >= arr.length) throw new RangeError('Index was outside the bounds of the array.');
   return arr[i];
@@ -32,12 +32,8 @@ class NewEmployees extends Base {
 
   async AddEmployeeDetail(TotalRoles, Emp_ID, Emp_Password, Emp_Name, Emp_Email, Emp_Mobile, Emp_PanNo, Emp_Image, intflag, ext, Maxlimit, TotalDashboardRoles, Emp_IP, Emp_FromTime, Emp_ToTime, LoginAllways, Emp_Code, status, CreatedByid) {
     let MailLoginURl = '';
-    let SaperatedWithIP = '';
-    if (Emp_IP !== null || Emp_IP !== '') { // legacy condition is always true (NullReferenceException for null Emp_IP)
-      SaperatedWithIP = Emp_IP.split(',').join('^');
-    } else {
-      SaperatedWithIP = '';
-    }
+    // PORT-NOTE: legacy "if (Emp_IP != null || Emp_IP != '')" was always true and crashed on an empty Whitelist IP; an empty field now saves no IP list.
+    const SaperatedWithIP = (Emp_IP || '').split(',').map((s) => s.trim()).filter(Boolean).join('^');
     const AdminUrl = String(config.app.AdminLoginUrl || '');
     let DecryptPassword = '';
     const r = await procOne(DB, 'usp_add_update_delete_employee', {

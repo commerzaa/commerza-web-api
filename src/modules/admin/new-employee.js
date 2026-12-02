@@ -130,7 +130,14 @@ async function addOrUpdate(req, res, intflag) {
   if (trimS(Emp_Image) !== '') imgname = 'image';
   if (LoginAllways !== null) LoginTime = cvtInt(LoginAllways);
   const createdBy = req.user.emp_id; // ((Employee_Master)Session["Admin_User"]).Emp_ID  (Emp_Code read but unused)
-  Emp_Password = await UtilityClass.Encryptword(Emp_Password);
+  // PORT-NOTE: the edit form never shows the stored password; a blank one on Update keeps it instead of saving an encrypted empty string.
+  if ((Emp_Password || '').trim() === '') {
+    if (intflag !== '1') return res.json('Please enter password.');
+    Emp_Password = firstCol(await db.query(DB, 'select emp_password from tbl_employee_master where emp_id = @id', { id: Emp_ID }));
+    if (!Emp_Password) return res.json('Please enter password.');
+  } else {
+    Emp_Password = await UtilityClass.Encryptword(Emp_Password);
+  }
   returnmess = await new NewEmployees().AddEmployeeDetail(TotalRoles, Emp_ID, Emp_Password, Emp_Name, Emp_Email, Emp_Mobile, Emp_PanNo, imgname,
     intflag, ext, Limit, TotalDashboardRoles, Emp_IP, Emp_FromTime, Emp_ToTime, LoginTime, Emp_Code, status, createdBy);
   const retrunv = String(returnmess).split('^');
