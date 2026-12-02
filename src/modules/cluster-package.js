@@ -213,7 +213,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   let side;
   try { Plid = toInt64(p.Plid); joining = toInt32(p.joining); side = toInt32(p.side); } catch (e) { return badRequest(res); }
   const LoginID = str(p.LoginID);
-  const TotalPayableAmount = str(p.TotalPayableAmount);
+  let TotalPayableAmount = str(p.TotalPayableAmount);
   const PaymentMode = str(p.PaymentMode);
   const ModeName = str(p.ModeName);
   let CommentORRemark = str(p.CommentORRemark);
@@ -245,13 +245,6 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   }
 
   {
-    if (PaymentMode === '14') {
-      const v = await scalar('affiliate', 'select coalesce(Available_Fund,0) as availbleewallet from MEMBER_PERFORMANCE where Regno = @regno', { regno: Plid });
-      const availbleewallet = v == null ? 0 : Number(v);
-      if (availbleewallet < (toDecimal(TotalPayableAmount) * toDecimal(joining))) {
-        return res.json('INSUFUND');
-      }
-    }
     if (PaymentMode === '12') {
       const c = await scalar('affiliate', 'select coalesce(INR,0) as coinrate from Tbl_Atc_INR_Ratio_Master limit 1');
       const coinrate = c == null ? 0 : Number(c);
@@ -297,7 +290,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   }
 
   const Rate = 1;
-  const InvestMentInINR = toDecimal(TotalPayableAmount) / Rate;
+  let InvestMentInINR = toDecimal(TotalPayableAmount) / Rate;
 
   let ReturnOutput = 'success';
   let RegNo = 0;
@@ -309,6 +302,39 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
       RegNo = toInt32(RowSp.regno);
     } else {
       return res.json('6^Invalid User Name Sorry.');
+    }
+  }
+  let isUpgrade = false;
+  {
+    const targetMem = await queryOne('affiliate', 'SELECT COALESCE(kid, 0) AS kid FROM member_master WHERE regno = @r LIMIT 1', { r: RegNo });
+    const currentKid = Number(targetMem?.kid || 0);
+    const reqKid = Number(String(AllPackageId || '').replace(/\D/g, '')) || 0;
+    const reqKit = reqKid > 0
+      ? await queryOne('affiliate', 'SELECT COALESCE(amount, 0) AS price FROM kit_master WHERE kid = @k LIMIT 1', { k: reqKid })
+      : null;
+    const pkgPrice = reqKit && Number(reqKit.price) > 0 ? Number(reqKit.price) : toDecimal(TotalPayableAmount);
+
+    if (currentKid > 0) {
+      const curKit = await queryOne('affiliate', 'SELECT COALESCE(amount, 0) AS price FROM kit_master WHERE kid = @k LIMIT 1', { k: currentKid });
+      const curPrice = Number(curKit?.price || 0);
+      if (reqKid === currentKid || pkgPrice <= curPrice) {
+        return res.json('Error^You have already purchased this package. You can only upgrade to a higher package.');
+      }
+      isUpgrade = true;
+      const upgradeBalance = Math.max(0, pkgPrice - curPrice);
+      TotalPayableAmount = String(upgradeBalance);
+      InvestMentInINR = upgradeBalance / Rate;
+    } else {
+      TotalPayableAmount = String(pkgPrice);
+      InvestMentInINR = pkgPrice / Rate;
+    }
+
+    if (PaymentMode === '14') {
+      const v = await scalar('affiliate', 'select coalesce(Available_Fund,0) as availbleewallet from MEMBER_PERFORMANCE where Regno = @regno', { regno: Plid });
+      const availbleewallet = v == null ? 0 : Number(v);
+      if (availbleewallet < (toDecimal(TotalPayableAmount) * toDecimal(joining))) {
+        return res.json('INSUFUND');
+      }
     }
   }
   if (PaymentMode === '1' || PaymentMode === '2') {
@@ -397,8 +423,8 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
         noofatccoin: TotalPayableAmount,
         investmentinr: InvestMentInINR,
         fromregno: toInt32(PayerRegNo),
-        incometype: 0,
-        memberofdirectincome,
+        incometype: isUpgrade ? 1 : 0,
+        memberofdirectincome: isUpgrade ? '' : memberofdirectincome,
         sides: side,
         memberofparent,
       });
