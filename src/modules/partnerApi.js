@@ -11,6 +11,7 @@ const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require(
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
+const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -1704,6 +1705,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
   const validationErr = firstError([
     checkNumber(b.local_radius_km, 'Local radius (km)', { required: false, min: 0.5, max: 200 }),
     checkNumber(b.local_fee, 'Local delivery fee', { required: false, min: 0, max: 10000 }),
+    checkNumber(b.per_km_fee, 'Per-km delivery fee', { required: false, min: 0, max: 1000 }),
     checkNumber(b.default_weight_kg, 'Default weight (kg)', { required: false, min: 0.05, max: 500 }),
     checkNumber(b.default_length_cm, 'Length (cm)', { required: false, min: 1, max: 500 }),
     checkNumber(b.default_breadth_cm, 'Breadth (cm)', { required: false, min: 1, max: 500 }),
@@ -1717,11 +1719,11 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
   await db.query(
     DB,
     `INSERT INTO commerza_shop_delivery_settings (
-       pmid, local_delivery_enabled, local_pincodes, local_radius_km, local_fee, local_eta_text,
+       pmid, local_delivery_enabled, local_pincodes, local_radius_km, local_fee, per_km_fee, local_eta_text,
        local_rider_type, shiprocket_enabled, shiprocket_pickup_location,
        default_weight_kg, default_length_cm, default_breadth_cm, default_height_cm, updated_at
      ) VALUES (
-       @pmid, @localEnabled, @localPincodes, @localRadius, @localFee, @localEta,
+       @pmid, @localEnabled, @localPincodes, @localRadius, @localFee, @perKmFee, @localEta,
        @riderType, @srEnabled, @srPickup,
        @w, @l, @br, @h, NOW()
      )
@@ -1730,6 +1732,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
        local_pincodes = EXCLUDED.local_pincodes,
        local_radius_km = EXCLUDED.local_radius_km,
        local_fee = EXCLUDED.local_fee,
+       per_km_fee = EXCLUDED.per_km_fee,
        local_eta_text = EXCLUDED.local_eta_text,
        local_rider_type = EXCLUDED.local_rider_type,
        shiprocket_enabled = EXCLUDED.shiprocket_enabled,
@@ -1745,6 +1748,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
       localPincodes: String(b.local_pincodes ?? ''),
       localRadius: Number(b.local_radius_km ?? 5),
       localFee: Number(b.local_fee ?? 30),
+      perKmFee: Number(b.per_km_fee ?? 10),
       localEta: String(b.local_eta_text ?? '45-60 mins'),
       riderType: String(b.local_rider_type ?? 'self'),
       srEnabled: Boolean(b.shiprocket_enabled),
@@ -2450,47 +2454,52 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
     return res.status(400).json({ status: 'false', message: 'customerName, phone, address, and pincode are required' });
   }
 
-  // Resolve shop pmid for each item from ims_subproduct -> ims_masterproduct
-  const groupedByShop = new Map();
-  for (const item of items) {
-    const sprid = parseInt(item.sprid || item.id || 0, 10);
-    let shopPmid = parseInt(item.pmid || 0, 10) || 0;
-    if (!shopPmid && sprid > 0) {
-      const row = await db.queryOne(
-        DB,
-        'SELECT mp.companyid AS pmid FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid WHERE sp.sprid = @sprid LIMIT 1',
-        { sprid }
-      );
-      if (row?.pmid) shopPmid = Number(row.pmid);
-    }
-    if (!shopPmid) shopPmid = 1; // fallback to primary demo shop if catalog item has no companyid
-    if (!groupedByShop.has(shopPmid)) groupedByShop.set(shopPmid, []);
-    groupedByShop.get(shopPmid).push(item);
-  }
+  // Group by store (pmid) and auto-route each store between local (per-km) and shiprocket (product shipping)
+  const quote = await calculateStoreDeliveryQuotes({
+    items,
+    pincode,
+    city: b.city,
+    state: b.state,
+    latitude: b.latitude,
+    longitude: b.longitude,
+    deliveryMethod: b.deliveryMethod || 'auto',
+  });
 
   const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
   const createdOrders = [];
   let idx = 0;
 
-  for (const [pmid, shopItems] of groupedByShop.entries()) {
+  for (const storeQuote of quote.stores) {
     idx += 1;
-    const orderNumber = groupedByShop.size > 1 ? `${baseOrderNo}-${idx}` : baseOrderNo;
-    const shopSubtotal = shopItems.reduce((sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1), 0);
-    const deliveryFee = idx === 1 ? Number(b.shipping || b.deliveryFee || 0) : 0;
-    const totalAmount = Number((shopSubtotal + deliveryFee).toFixed(2));
+    const pmid = storeQuote.pmid;
+    const orderNumber = quote.stores.length > 1 ? `${baseOrderNo}-${idx}` : baseOrderNo;
+    const shopSubtotal = storeQuote.subtotal;
+    const deliveryFee = storeQuote.deliveryFee;
+    const totalAmount = storeQuote.total;
+    const breakdown = {
+      storeName: storeQuote.storeName,
+      distanceKm: storeQuote.distanceKm,
+      baseFee: storeQuote.baseFee,
+      perKmFee: storeQuote.perKmFee,
+      distanceFee: storeQuote.distanceFee,
+      localDeliveryFee: storeQuote.localDeliveryFee,
+      productShippingFee: storeQuote.productShippingFee,
+      deliveryFee: storeQuote.deliveryFee,
+      etaText: storeQuote.etaText,
+    };
 
     const row = await db.queryOne(
       DB,
       `INSERT INTO commerza_orders (
          order_number, pmid, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, customer_latitude, customer_longitude,
-         delivery_method, order_source, delivery_fee, subtotal, total_amount,
-         payment_status, fulfillment_status, items_json
+         delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
+         subtotal, total_amount, payment_status, fulfillment_status, items_json
        ) VALUES (
          @orderNumber, @pmid, @name, @phone, @email,
          @addr, @pin, @lat, @lng,
-         @method, @orderSource, @fee, @sub, @total,
-         @payStatus, 'pending', @items::jsonb
+         @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
+         @sub, @total, @payStatus, 'pending', @items::jsonb
        ) RETURNING *`,
       {
         orderNumber,
@@ -2500,27 +2509,36 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
         email: customerEmail,
         addr: address,
         pin: pincode,
-        lat: b.latitude !== undefined ? Number(b.latitude) : null,
-        lng: b.longitude !== undefined ? Number(b.longitude) : null,
-        method: String(b.deliveryMethod || 'local').toLowerCase(),
+        lat: quote.customerLocation.latitude,
+        lng: quote.customerLocation.longitude,
+        method: storeQuote.deliveryMethod,
         orderSource: String(b.orderSource || b.source || 'customer').toLowerCase(),
         fee: deliveryFee,
+        distKm: Number(storeQuote.distanceKm || 0),
+        breakdown: JSON.stringify(breakdown),
         sub: shopSubtotal,
         total: totalAmount,
         payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
-        items: JSON.stringify(shopItems),
+        items: JSON.stringify(storeQuote.items),
       }
     );
     if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
       await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
     }
-    createdOrders.push(row);
+    createdOrders.push({
+      ...row,
+      storeName: storeQuote.storeName,
+      deliveryBreakdown: breakdown,
+    });
   }
 
   res.status(201).json({
     status: 'true',
-    message: 'Order placed and sent to partner shop(s)',
+    message: createdOrders.length > 1
+      ? `Placed ${createdOrders.length} separate store orders`
+      : 'Order placed and sent to partner shop',
     orders: createdOrders,
+    quote,
   });
 }));
 

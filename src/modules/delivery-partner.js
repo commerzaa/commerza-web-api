@@ -5,7 +5,7 @@ const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
-const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, ensureDispatchSchema } = require('../lib/deliveryDispatch');
+const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, haversineKm, ensureDispatchSchema } = require('../lib/deliveryDispatch');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 
 const router = express.Router();
@@ -128,6 +128,14 @@ function formatOrderForApp(row) {
     .filter(Boolean)
     .join(', ');
 
+  const storedDist = Number(row.delivery_distance_km || 0);
+  const computedDist =
+    storedDist > 0
+      ? storedDist
+      : (row.shop_latitude != null && row.shop_longitude != null && row.customer_latitude != null && row.customer_longitude != null
+          ? haversineKm(Number(row.shop_latitude), Number(row.shop_longitude), Number(row.customer_latitude), Number(row.customer_longitude))
+          : 2.5);
+
   return {
     id: String(row.id),
     orderNumber: row.order_number || `CMZ-${row.id}`,
@@ -137,11 +145,13 @@ function formatOrderForApp(row) {
     priority: String(row.priority || 'normal').toLowerCase(),
     orderSource: String(row.order_source || 'customer'),
     totalAmount: Number(row.total_amount || 0),
-    estimatedEarnings: Number(row.delivery_fee || 40),
-    pickupDistanceKm: 0.8,
+    estimatedEarnings: row.delivery_fee != null ? Number(row.delivery_fee) : 40,
+    deliveryBreakdown: typeof row.delivery_breakdown_json === 'string'
+      ? (() => { try { return JSON.parse(row.delivery_breakdown_json); } catch (_) { return null; } })()
+      : (row.delivery_breakdown_json || null),
     pickupDistanceKm: row.pickup_distance_km != null ? Number(Number(row.pickup_distance_km).toFixed(2)) : 0.8,
-    deliveryDistanceKm: 2.5,
-    estimatedMinutes: 20,
+    deliveryDistanceKm: Number(computedDist.toFixed(2)),
+    estimatedMinutes: Math.max(10, Math.round(10 + computedDist * 4)),
     paymentType: String(row.payment_status || '').toLowerCase() === 'paid' ? 'prepaid' : 'cod',
     isCodCollected: String(row.payment_status || '').toLowerCase() === 'paid',
     pickupOtp: String(row.id).padStart(4, '0').slice(-4),

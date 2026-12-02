@@ -17,8 +17,9 @@ async function ensureCommerzaSchema() {
       pmid BIGINT PRIMARY KEY,
       local_delivery_enabled BOOLEAN NOT NULL DEFAULT TRUE,
       local_pincodes TEXT NOT NULL DEFAULT '',
-      local_radius_km NUMERIC(8,2) NOT NULL DEFAULT 5,
+      local_radius_km NUMERIC(8,2) NOT NULL DEFAULT 10,
       local_fee NUMERIC(10,2) NOT NULL DEFAULT 30,
+      per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 10,
       local_eta_text VARCHAR(100) NOT NULL DEFAULT '45-60 mins',
       local_rider_type VARCHAR(30) NOT NULL DEFAULT 'self',
       shiprocket_enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -105,6 +106,12 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMP;
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS priority VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(8,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS delivery_breakdown_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE dbo.commerza_shop_delivery_settings
+      ADD COLUMN IF NOT EXISTS per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 10;
     ALTER TABLE dbo.product_category
       ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
     ALTER TABLE dbo.product_subcategory
