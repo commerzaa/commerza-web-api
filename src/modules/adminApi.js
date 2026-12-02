@@ -1478,18 +1478,21 @@ router.patch('/api/admin/topups/:id/review', ...guard, asyncHandler(async (req, 
     // Unqualified table names: the connection search_path is dbo,public, so this works whether the tables live in dbo or public.
     const done = await db.tx('affiliate', async (t) => {
       // Claim the row atomically: a concurrent second click finds no Pending row and credits nothing.
+      const isApprove = action === 'approve';
+      const remarkVal = `${String(remark || (isApprove ? 'Approved by Admin' : '')).trim()} ${adminTag}`.trim();
       const claimed = await t.query(
-        `UPDATE tbl_deposit_request
-         SET status = @st, isverifiedbyadmin = @iv, amount = CASE WHEN @st = 'Approved' THEN @amount ELSE amount END, remark = @remark
-         WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
-         RETURNING tfhid`,
-        {
-          tfhid,
-          st: action === 'approve' ? 'Approved' : 'Rejected',
-          iv: action === 'approve' ? 1 : 2,
-          amount,
-          remark: `${String(remark || (action === 'approve' ? 'Approved by Admin' : '')).trim()} ${adminTag}`.trim(),
-        }
+        isApprove
+          ? `UPDATE tbl_deposit_request
+             SET status = @st, isverifiedbyadmin = @iv, amount = @amount, remark = @remark
+             WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
+             RETURNING tfhid`
+          : `UPDATE tbl_deposit_request
+             SET status = @st, isverifiedbyadmin = @iv, remark = @remark
+             WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
+             RETURNING tfhid`,
+        isApprove
+          ? { tfhid, st: 'Approved', iv: 1, amount, remark: remarkVal }
+          : { tfhid, st: 'Rejected', iv: 2, remark: remarkVal }
       );
       if (!claimed.length) return false;
       if (action === 'approve') {

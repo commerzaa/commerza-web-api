@@ -178,9 +178,13 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         try { return UtilityClass.Decryptword(password.trim()) || password.trim(); } catch { return password.trim(); }
       })();
       const tPass = UtilityClass.Encryptword('1234') || '1234';
+      const adminRefCode = String(process.env.ADMIN_REFERRAL_LOGINID || '').trim();
       const introRow = SponsorID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
-        : null;
+        : (adminRefCode
+            ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
+            : await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
+          || await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
       const introRegno = introRow ? Number(introRow.regno) : 0;
       const parentRow = ParentID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@p) OR lower(username) = lower(@p) OR regno::text = @p LIMIT 1', { p: ParentID.trim() })
@@ -199,6 +203,19 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         }
         if (!generatedId) generatedId = `CG${nextNum}`;
         const finalUsername = cleanUsername || generatedId;
+
+        const targetSide = String(side || '').toLowerCase() === 'right' || String(side) === '2' ? 2 : 1;
+        let placedParent = parentRegno;
+        if (placedParent > 0) {
+          for (let depth = 0; depth < 10000; depth++) {
+            const existingChild = await t.scalar(
+              'SELECT regno FROM dbo.member_master WHERE parentregno = @p AND side = @s ORDER BY regno ASC LIMIT 1',
+              { p: placedParent, s: targetSide }
+            );
+            if (!existingChild) break;
+            placedParent = Number(existingChild);
+          }
+        }
 
         await t.query(
           `INSERT INTO dbo.member_master
@@ -221,8 +238,8 @@ async function Registration(SponsorID, Email, password, currency, country, usern
             cid: Number(Country) || 96,
             sid: Number(State) || 0,
             intro: introRegno,
-            parent: parentRegno,
-            side: String(side || '').toLowerCase() === 'right' || String(side) === '2' ? 2 : 1,
+            parent: placedParent,
+            side: targetSide,
           }
         );
         await t.query(
