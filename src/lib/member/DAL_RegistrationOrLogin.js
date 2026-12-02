@@ -178,12 +178,12 @@ async function Registration(SponsorID, Email, password, currency, country, usern
       const nextRegno = await db.scalar('affiliate', 'SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
       const regnoNum = Number(nextRegno);
       let loginId = '';
-      for (let seq = 1; seq <= 99999; seq++) {
-        const cand = 'CO' + String(seq).padStart(5, '0');
+      for (let seq = Math.max(100001, regnoNum), i = 0; i < 1000; i++, seq++) {
+        const cand = `CG${seq}`;
         const taken = await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
         if (!taken) { loginId = cand; break; }
       }
-      if (!loginId) loginId = `CO${String(regnoNum).padStart(5, '0')}`;
+      if (!loginId) loginId = `CG${regnoNum}`;
       const finalUsername = cleanUsername || loginId;
       const plainPw = (() => {
         try { return UtilityClass.Decryptword(password.trim()) || password.trim(); } catch { return password.trim(); }
