@@ -411,7 +411,8 @@ router.get('/api/admin/subscriptions', ...guard, asyncHandler(async (req, res) =
 router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10);
-  const { action, verifiedAmount, remark = '' } = req.body || {};
+  const { action, verifiedAmount, remark: rawRemark, admin_remark } = req.body || {};
+  const remark = String(rawRemark ?? admin_remark ?? '');
   if (!['approve', 'reject'].includes(action)) {
     return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
   }
@@ -1412,18 +1413,43 @@ router.get('/api/admin/topups', ...guard, asyncHandler(async (req, res) => {
     created_at: d.created_on,
   }));
 
-  const combined = [...mappedMember, ...mappedPartner].sort(
+  const sourceFilter = String(req.query.source || 'all').trim().toLowerCase();
+  const baseRows = sourceFilter === 'member'
+    ? [...mappedMember]
+    : sourceFilter === 'partner'
+      ? [...mappedPartner]
+      : [...mappedMember, ...mappedPartner];
+
+  const allUnfiltered = await (async () => {
+    if (statusFilter === 'all' && !search) return baseRows;
+    if (sourceFilter === 'member') {
+      const allMem = await db.query('affiliate', 'SELECT status, amount FROM dbo.tbl_deposit_request').catch(() => []);
+      return allMem.map((d) => ({ status: String(d.status || 'pending').toLowerCase(), amount: Number(d.amount || 0) }));
+    }
+    return baseRows;
+  })();
+
+  const summary = {
+    total: allUnfiltered.length,
+    pending: allUnfiltered.filter((r) => r.status === 'pending').length,
+    approved: allUnfiltered.filter((r) => r.status === 'approved').length,
+    rejected: allUnfiltered.filter((r) => r.status === 'rejected').length,
+    pendingAmount: allUnfiltered.filter((r) => r.status === 'pending').reduce((s, r) => s + Number(r.amount || 0), 0),
+  };
+
+  const combined = baseRows.sort(
     (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
   );
   const total = combined.length;
   const topups = combined.slice(offset, offset + limit);
-  res.json({ status: 'true', topups, pagination: buildPagination(page, limit, total) });
+  res.json({ status: 'true', topups, summary, pagination: buildPagination(page, limit, total) });
 }));
 
 router.patch('/api/admin/topups/:id/review', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const rawId = String(req.params.id || '');
-  const { action, verifiedAmount, remark = '' } = req.body || {};
+  const { action, verifiedAmount, remark: rawRemark, admin_remark } = req.body || {};
+  const remark = String(rawRemark ?? admin_remark ?? '');
   if (!['approve', 'reject'].includes(action)) {
     return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
   }
@@ -1433,44 +1459,62 @@ router.patch('/api/admin/topups/:id/review', ...guard, asyncHandler(async (req, 
     if (!Number.isFinite(tfhid) || tfhid <= 0) {
       return res.status(400).json({ status: 'false', message: 'Invalid member deposit request ID' });
     }
-    const depRow = await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_deposit_request WHERE tfhid = @tfhid', { tfhid });
+    const depRow = await db.queryOne('affiliate', 'SELECT * FROM tbl_deposit_request WHERE tfhid = @tfhid', { tfhid });
     if (!depRow) return res.status(404).json({ status: 'false', message: 'Member deposit request not found' });
-    if (String(depRow.status || '').toLowerCase() === 'approved') {
-      return res.status(409).json({ status: 'false', message: 'Deposit request is already approved' });
+    // Only a Pending request can be reviewed (no approve-after-reject, no double credit).
+    if (String(depRow.status || '').toLowerCase() !== 'pending') {
+      return res.status(409).json({ status: 'false', message: `Deposit request is already ${String(depRow.status || 'processed').toLowerCase()}` });
     }
+    const requested = Number(depRow.amount || 0);
+    const amount = verifiedAmount !== undefined && verifiedAmount !== null && verifiedAmount !== '' ? Number(verifiedAmount) : requested;
+    if (action === 'approve' && (!Number.isFinite(amount) || amount <= 0 || amount > requested)) {
+      return res.status(400).json({ status: 'false', message: 'Approved amount must be greater than 0 and not more than the requested amount' });
+    }
+    if (action === 'reject' && !String(remark || '').trim()) {
+      return res.status(400).json({ status: 'false', message: 'A remark is required when rejecting a deposit' });
+    }
+    const adminTag = `[admin ${req.user?.username || req.user?.adminId || req.user?.id || req.user?.plid || '?'} @ ${new Date().toISOString()}]`;
 
-    await db.tx('affiliate', async (t) => {
+    // Unqualified table names: the connection search_path is dbo,public, so this works whether the tables live in dbo or public.
+    const done = await db.tx('affiliate', async (t) => {
+      // Claim the row atomically: a concurrent second click finds no Pending row and credits nothing.
+      const isApprove = action === 'approve';
+      const remarkVal = `${String(remark || (isApprove ? 'Approved by Admin' : '')).trim()} ${adminTag}`.trim();
+      const claimed = await t.query(
+        isApprove
+          ? `UPDATE tbl_deposit_request
+             SET status = @st, isverifiedbyadmin = @iv, amount = @amount, remark = @remark
+             WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
+             RETURNING tfhid`
+          : `UPDATE tbl_deposit_request
+             SET status = @st, isverifiedbyadmin = @iv, remark = @remark
+             WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
+             RETURNING tfhid`,
+        isApprove
+          ? { tfhid, st: 'Approved', iv: 1, amount, remark: remarkVal }
+          : { tfhid, st: 'Rejected', iv: 2, remark: remarkVal }
+      );
+      if (!claimed.length) return false;
       if (action === 'approve') {
-        const amount = verifiedAmount !== undefined ? Number(verifiedAmount) : Number(depRow.amount);
-        await t.query(
-          `UPDATE dbo.tbl_deposit_request
-           SET status = 'Approved', isverifiedbyadmin = 1, amount = @amount, remark = @remark
-           WHERE tfhid = @tfhid`,
-          { tfhid, amount, remark: String(remark || 'Approved by Admin') }
-        );
-        const nextPidRow = await t.query('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
+        await t.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
+        const nextPidRow = await t.query('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM money_statements');
         const nextPid = Number(nextPidRow?.[0]?.pid || 1);
         const remarkText = [depRow.paymentmodename || 'Deposit Approved', depRow.bankname, depRow.referencenumber ? `Ref: ${depRow.referencenumber}` : '', remark].filter(Boolean).join(' · ');
         await t.query(
-          `INSERT INTO dbo.money_statements (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, status, transactiontype, referencenumber)
+          `INSERT INTO money_statements (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, status, transactiontype, referencenumber)
            VALUES (@pid, @regno, NOW(), 'Cr', @amt, 0, @rem, true, 1, @refno)`,
           { pid: nextPid, regno: depRow.regno, amt: amount, rem: remarkText, refno: depRow.referencenumber || depRow.transactionid || '' }
         );
-        const mpRes = await t.query('SELECT 1 FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: depRow.regno });
+        const mpRes = await t.query('SELECT 1 FROM member_performance WHERE regno = @r LIMIT 1 FOR UPDATE', { r: depRow.regno });
         if (mpRes.length > 0) {
-          await t.query('UPDATE dbo.member_performance SET available_fund = COALESCE(available_fund, 0) + @amt WHERE regno = @r', { amt: amount, r: depRow.regno });
+          await t.query('UPDATE member_performance SET available_fund = COALESCE(available_fund, 0) + @amt, credited_fund = COALESCE(credited_fund, 0) + @amt WHERE regno = @r', { amt: amount, r: depRow.regno });
         } else {
-          await t.query('INSERT INTO dbo.member_performance (regno, available_fund) VALUES (@r, @amt)', { r: depRow.regno, amt: amount });
+          await t.query('INSERT INTO member_performance (regno, available_fund, credited_fund) VALUES (@r, @amt, @amt)', { r: depRow.regno, amt: amount });
         }
-      } else {
-        await t.query(
-          `UPDATE dbo.tbl_deposit_request
-           SET status = 'Rejected', isverifiedbyadmin = 2, remark = @remark
-           WHERE tfhid = @tfhid`,
-          { tfhid, remark: String(remark || 'Payment verification failed') }
-        );
       }
+      return true;
     });
+    if (!done) return res.status(409).json({ status: 'false', message: 'Deposit request was already processed' });
 
     return res.json({ status: 'true', message: `Member deposit ${action === 'approve' ? 'approved and credited to wallet' : 'rejected'}` });
   }
@@ -1725,6 +1769,220 @@ router.patch('/api/admin/members/:pmid/kyc', ...guard, asyncHandler(async (req, 
     status: 'true',
     message: `KYC updated (${allStatus})`,
     kyc: { photo, id_proof: idProof, tax, bank, profile, all_status: allStatus },
+  });
+}));
+
+router.get('/api/admin/businesskyc/:pmid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = parseInt(req.params.pmid, 10);
+  if (!Number.isFinite(pmid) || pmid <= 0) {
+    return res.status(400).json({ status: 'false', message: 'Invalid merchant ID' });
+  }
+  const pm = await db.queryOne(DB, 'SELECT * FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+  if (!pm) return res.status(404).json({ status: 'false', message: 'Merchant not found' });
+
+  const [sd, pl] = await Promise.all([
+    db.queryOne(DB, 'SELECT * FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null),
+    db.queryOne(DB, 'SELECT * FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid }).catch(() => null),
+  ]);
+  const bk = await db.queryOne(DB, 'SELECT * FROM tbl_businesskycdetails WHERE plid = @plid ORDER BY tbkdid DESC LIMIT 1', { plid: Number(pl?.plid || pm.plid || 0) }).catch(() => null);
+
+  res.json({
+    status: 'true',
+    business: {
+      pmid: Number(pm.pmid),
+      username: pl?.referalcode || pl?.loginid || `CMZ-P${pm.pmid}`,
+      companyName: pm.companyname || '',
+      noOfEmployees: pm.noofemployee || '',
+      websiteUrl: pm.url || '',
+      establishmentYear: pm.yearofestable || '',
+      aboutBusiness: pm.companydesc || '',
+      gstNo: pm.gstno || sd?.gst_number || '',
+      cinNo: pm.cinno || '',
+      address: pm.address || '',
+      areaName: pm.areaname || '',
+      landmark: pm.lankmark || '',
+      state: pm.state || '',
+      city: pm.city || '',
+      pincode: pm.pincode || '',
+      phoneNo: pm.mobileno || pl?.phone || '',
+      emailId: pm.comemailid || pl?.emailid || '',
+    },
+    kyc: {
+      entityType: bk?.entitytype || 'Sole Proprietor',
+      panNo: bk?.panno || sd?.pan_number || pl?.panno || '',
+      doi: bk?.doi || '',
+      panImage: sd?.pan_image_url || '',
+      addressType: pl?.idtype || 'Passport / Business Address Proof',
+      addressTypeNo: pl?.idrefno || '',
+      addressImage: sd?.id_proof_url || '',
+      bankImage: sd?.bank_proof_url || '',
+      accountHolderName: sd?.bank_account_name || [pl?.fname, pl?.lname].filter(Boolean).join(' ').trim() || pm.companyname || '',
+      accountNo: sd?.bank_account_no || '',
+      ifscCode: sd?.bank_ifsc || '',
+      bankName: sd?.bank_name || '',
+      branchName: sd?.bank_branch || '',
+      bankAddress: pm.address || '',
+      bankState: pm.state || '',
+      bankCity: pm.city || '',
+      photoStatus: sd?.kyc_photo_status || 'PENDING',
+      idStatus: sd?.kyc_id_status || 'PENDING',
+      taxStatus: sd?.kyc_tax_status || 'PENDING',
+      bankStatus: sd?.kyc_bank_status || 'PENDING',
+      profileStatus: sd?.kyc_profile_status || 'PENDING',
+      allStatus: sd?.kyc_all_status || 'PENDING',
+      remark: sd?.kyc_remark || '',
+    },
+  });
+}));
+
+// ---- Affiliate Member KYC Review (Step 2 before Partner creation) ----------------------------
+router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+  const kycStatus = String(req.query.kycStatus || 'ALL').toUpperCase();
+  const search = String(req.query.search || '').trim();
+
+  const rows = await db.query(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
+            mm.address, mm.cityname, mm.statename, mm.pincode, mm.dob,
+            mm.panno, mm.kycidtype, mm.kycidnumber, mm.kycstatus, mm.doc,
+            k.allstatus, k.idfruntimgno, k.pcidno, k.bankname, k.accountno, k.ifsccode,
+            k.accountholdername, k.branchname, k.photoimage, k.fruntimg, k.backimg, k.pancardimg, k.bankimg,
+            k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
+            COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
+     FROM dbo.member_master mm
+     LEFT JOIN dbo.tbl_member_kyc_details k ON k.regno = mm.regno
+     WHERE (
+       mm.kycstatus = true
+       OR COALESCE(mm.panno, '') <> ''
+       OR COALESCE(mm.kycidnumber, '') <> ''
+       OR k.regno IS NOT NULL
+     )
+     ORDER BY mm.regno DESC`
+  ).catch(() => []);
+
+  const allMapped = rows.map((r) => {
+    const status = (r.kycstatus === true || r.allstatus === 1 || r.allstatus === true)
+      ? 'APPROVED'
+      : (r.allstatus === 2 || r.allstatus === 3 ? 'REJECTED' : 'PENDING');
+    return {
+      regno: Number(r.regno),
+      loginid: r.loginid || r.username || `CG${r.regno}`,
+      fullname: [r.fname, r.lname].filter(Boolean).join(' ').trim() || r.loginid || `CG${r.regno}`,
+      mobile: r.mobile || '',
+      emailid: r.emailid || '',
+      address: r.address || '',
+      cityname: r.cityname || '',
+      statename: r.statename || '',
+      pincode: r.pincode || '',
+      dob: r.dob || null,
+      panno: r.panno || r.pcidno || '',
+      kycidtype: r.kycidtype || '',
+      kycidnumber: r.kycidnumber || r.idfruntimgno || '',
+      bankname: r.bankname || '',
+      accountholdername: r.accountholdername || '',
+      accountno: r.accountno || '',
+      ifsccode: r.ifsccode || '',
+      branchname: r.branchname || '',
+      photoimage: r.photoimage || '',
+      fruntimg: r.fruntimg || '',
+      backimg: r.backimg || '',
+      pancardimg: r.pancardimg || '',
+      bankimg: r.bankimg || '',
+      kyc_status: status,
+      remark: r.remark || '',
+      created_at: r.doc || null,
+    };
+  });
+
+  const summary = {
+    total: allMapped.length,
+    pending: allMapped.filter((m) => m.kyc_status === 'PENDING').length,
+    approved: allMapped.filter((m) => m.kyc_status === 'APPROVED').length,
+    rejected: allMapped.filter((m) => m.kyc_status === 'REJECTED').length,
+  };
+
+  const mapped = allMapped
+    .filter((item) => {
+      if (['PENDING', 'APPROVED', 'REJECTED'].includes(kycStatus) && item.kyc_status !== kycStatus) return false;
+      if (search) {
+        const q = search.toLowerCase();
+        return [item.loginid, item.fullname, item.mobile, item.emailid, item.panno, item.kycidnumber]
+          .some((v) => String(v || '').toLowerCase().includes(q));
+      }
+      return true;
+    });
+
+  const total = mapped.length;
+  res.json({
+    status: 'true',
+    members: mapped.slice(offset, offset + limit),
+    summary,
+    pagination: buildPagination(page, limit, total),
+  });
+}));
+
+router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, res) => {
+  const regno = parseInt(req.params.regno, 10);
+  if (!Number.isFinite(regno) || regno <= 0) {
+    return res.status(400).json({ status: 'false', message: 'Invalid member regno' });
+  }
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  const remark = String(req.body?.remark || '').trim();
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
+  }
+
+  const approved = action === 'approve';
+  const allst = approved ? 1 : 3;
+  const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
+  await db.exec('affiliate', 'UPDATE dbo.member_master SET kycstatus = @st WHERE regno = @regno', { st: approved, regno });
+
+  const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+  if (existingKyc) {
+    await db.exec(
+      'affiliate',
+      `UPDATE dbo.tbl_member_kyc_details
+       SET allstatus = @allst,
+           photostatus = @allst,
+           idfruntimgstatus = @allst,
+           panstatus = @allst,
+           bankstatus = @allst,
+           allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
+           photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
+           idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
+           panremark = COALESCE(NULLIF(@remark, ''), panremark),
+           bankremark = COALESCE(NULLIF(@remark, ''), bankremark),
+           updateddate = NOW()
+       WHERE regno = @regno`,
+      { allst, remark: finalRemark, regno }
+    ).catch(() => { });
+  } else {
+    const mm = await db.queryOne('affiliate', 'SELECT panno, kycidnumber, dob FROM dbo.member_master WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+    const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
+    await db.exec(
+      'affiliate',
+      `INSERT INTO dbo.tbl_member_kyc_details
+         (mkdid, regno, idfruntimgno, pcidno, dob, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, photoremark, idfruntimgremark, panremark, bankremark, createdate, updateddate)
+       VALUES
+         (@mkdid, @regno, @idno, @pan, @dob, @allst, @allst, @allst, @allst, @allst, @remark, @remark, @remark, @remark, NOW(), NOW())`,
+      {
+        mkdid: Number(nextMkd || 1),
+        regno,
+        idno: mm?.kycidnumber || '',
+        pan: mm?.panno || '',
+        dob: mm?.dob || null,
+        allst,
+        remark: finalRemark,
+      }
+    ).catch(() => { });
+  }
+
+  res.json({
+    status: 'true',
+    kyc_status: approved ? 'APPROVED' : 'REJECTED',
+    message: approved ? 'Member KYC approved. Member can now create a Partner login.' : 'Member KYC rejected.',
   });
 }));
 

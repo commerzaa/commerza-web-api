@@ -55,13 +55,114 @@ async function getPartnerSubscriptionState(pmid) {
      WHERE mp.companyid = @pmid`,
     { pmid }
   );
-  const pm = await db.queryOne(DB, 'SELECT isverified FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
-  const isVerifiedPartner = Number(pm?.isverified || 0) === 1;
-  const maxProducts = active ? Number(active.max_products || 25) : 1000;
+
+  let memberPackage = null;
+  if (!active) {
+    const pl = await db.queryOne(
+      DB,
+      'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1',
+      { pmid }
+    );
+    if (pl) {
+      const mm = await db.queryOne(
+        'affiliate',
+        `SELECT mm.regno, mm.kid, mm.kitprice, km.pcode, km.title, km.type, km.noofkeywords
+         FROM dbo.member_master mm
+         LEFT JOIN dbo.kit_master km ON km.kid = mm.kid
+         WHERE lower(COALESCE(mm.loginid, '')) = lower(@login)
+            OR (@email <> '' AND lower(COALESCE(mm.emailid, '')) = lower(@email))
+            OR (@phone <> '' AND COALESCE(mm.mobile, '') = @phone)
+         LIMIT 1`,
+        {
+          login: String(pl.loginid || '').trim(),
+          email: String(pl.emailid || '').trim(),
+          phone: String(pl.phone || '').trim(),
+        }
+      ).catch(() => null);
+
+      const kid = Number(mm?.kid || 0);
+      if (kid > 0) {
+        const priceNum = Number(mm.kitprice || 0);
+        const maxProd = Number(mm.noofkeywords || 0) > 0
+          ? Number(mm.noofkeywords)
+          : (priceNum >= 4999 ? 9999 : priceNum >= 1999 ? 100 : priceNum >= 999 ? 25 : 10);
+        memberPackage = {
+          source: 'member_package',
+          kid,
+          package_type: mm.type || 'Seller',
+          package_code: mm.pcode || `KIT-${kid}`,
+          package_name: mm.title || `Member Package #${kid}`,
+          amount_paid: priceNum,
+          max_products: maxProd,
+          local_delivery_allowed: true,
+          shiprocket_allowed: priceNum >= 1999,
+          status: 'approved',
+        };
+      }
+    }
+  }
+
+  let kycStatus = 'NOT_SUBMITTED';
+  let kycApproved = false;
+  let kycRemark = '';
+  const plForKyc = await db.queryOne(
+    DB,
+    'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1',
+    { pmid }
+  );
+  if (plForKyc) {
+    const mmKyc = await db.queryOne(
+      'affiliate',
+      `SELECT mm.regno, mm.kycstatus, mm.panno, mm.kycidnumber
+       FROM dbo.member_master mm
+       WHERE lower(COALESCE(mm.loginid, '')) = lower(@login)
+          OR (@email <> '' AND lower(COALESCE(mm.emailid, '')) = lower(@email))
+          OR (@phone <> '' AND COALESCE(mm.mobile, '') = @phone)
+       LIMIT 1`,
+      {
+        login: String(plForKyc.loginid || '').trim(),
+        email: String(plForKyc.emailid || '').trim(),
+        phone: String(plForKyc.phone || '').trim(),
+      }
+    ).catch(() => null);
+    if (mmKyc) {
+      const kycRow = await db.queryOne(
+        'affiliate',
+        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+        { r: Number(mmKyc.regno) }
+      ).catch(() => null);
+      const allSt = Number(kycRow?.allstatus || 0);
+      kycRemark = kycRow?.idfruntimgremark || kycRow?.panremark || kycRow?.bankremark || kycRow?.photoremark || '';
+      if (mmKyc.kycstatus === true || allSt === 1) {
+        kycApproved = true;
+        kycStatus = 'APPROVED';
+      } else if (allSt === 2 || allSt === 3) {
+        kycStatus = 'REJECTED';
+      } else if (kycRow || (String(mmKyc.panno || '').trim() && String(mmKyc.kycidnumber || '').trim())) {
+        kycStatus = 'PENDING';
+      }
+    }
+  }
+  if (!kycApproved) {
+    const sdKyc = await db.queryOne(DB, 'SELECT kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null);
+    if (sdKyc?.kyc_all_status === 'APPROVED') {
+      kycApproved = true;
+      kycStatus = 'APPROVED';
+    } else if (kycStatus === 'NOT_SUBMITTED' && sdKyc?.kyc_all_status) {
+      kycStatus = String(sdKyc.kyc_all_status).toUpperCase();
+      if (!kycRemark) kycRemark = sdKyc.kyc_remark || '';
+    }
+  }
+
+  const effectivePlan = active || memberPackage;
+  const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
   return {
-    canAddProducts: Boolean(active || isVerifiedPartner),
-    activeSubscription: active || null,
-    latestSubscription: latest || null,
+    kycApproved,
+    kycStatus,
+    kycRemark,
+    canAddProducts: Boolean(effectivePlan && kycApproved),
+    activeSubscription: effectivePlan || null,
+    latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
     maxProducts,
     remainingProducts: Math.max(0, maxProducts - Number(usedProducts || 0)),
@@ -71,13 +172,24 @@ async function getPartnerSubscriptionState(pmid) {
 const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
   const pmid = Number(req.user.pmid);
   const state = await getPartnerSubscriptionState(pmid);
+  if (!state.kycApproved) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'KYC_REQUIRED',
+      kycStatus: state.kycStatus,
+      kycRemark: state.kycRemark,
+      message: state.kycStatus === 'REJECTED'
+        ? `Your KYC was rejected (${state.kycRemark || 'see remark'}). Please update your KYC details in Profile & KYC.`
+        : 'Admin KYC approval is required before adding products. Please submit your KYC in Profile & KYC and wait for Admin approval.',
+    });
+  }
   if (!state.canAddProducts) {
     return res.status(403).json({
       status: 'false',
       code: 'SUBSCRIPTION_REQUIRED',
       message: state.latestSubscription?.status === 'pending'
         ? 'Your package payment is pending admin verification. You can add products once approved.'
-        : 'Please choose and purchase a partner package first, then wait for admin approval.',
+        : 'Please purchase a Member Package or Partner Plan first.',
     });
   }
   req.subscriptionState = state;
@@ -252,7 +364,7 @@ async function findAffiliateMember(identifier) {
     'affiliate',
     `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
             mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
-            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.active, mm.status
+            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
      FROM dbo.member_master mm
      WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
         OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
@@ -298,18 +410,23 @@ async function evaluateMemberEligibility(m) {
     );
   } catch { kycRow = null; }
 
+  const kycSubmitted = Boolean(
+    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
+    (kycRow && (kycRow.idfruntimgno || kycRow.pcidno || kycRow.bankname))
+  );
   const kycComplete = Boolean(
     m.kycstatus === true ||
-    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
-    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true || ((kycRow.idfruntimgno || kycRow.pcidno) && kycRow.bankname)))
+    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true))
   );
 
   return {
     profilePercent,
     profileComplete,
     missingProfileFields,
+    kycSubmitted,
     kycComplete,
-    eligibleForPartner: profileComplete && kycComplete,
+    kycPendingReview: Boolean(kycSubmitted && !kycComplete),
+    eligibleForPartner: Boolean(m),
   };
 }
 
@@ -401,7 +518,7 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
       reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
     }
     if (!eligibility.kycComplete) {
-      reasons.push('KYC details are not completed');
+      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
     }
     return res.status(400).json({
       status: 'false',
@@ -499,7 +616,7 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
     }
     if (!eligibility.kycComplete) {
-      reasons.push('KYC details are not completed');
+      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
     }
     return res.status(400).json({
       status: 'false',
@@ -507,6 +624,24 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       ...eligibility,
       message: `Partner login cannot be created: ${reasons.join(' and ')}.`,
     });
+  }
+
+  if (Number(m.kid || 0) > 0) {
+    const purchasedKit = await db.queryOne(
+      'affiliate',
+      'SELECT type, title FROM dbo.kit_master WHERE kid = @kid LIMIT 1',
+      { kid: Number(m.kid) }
+    ).catch(() => null);
+    const kitType = String(purchasedKit?.type || '').trim();
+    if (['seller', 'professional', 'service'].includes(kitType.toLowerCase())
+      && kitType.toLowerCase() !== businessType.toLowerCase()) {
+      return res.status(400).json({
+        status: 'false',
+        code: 'PACKAGE_TYPE_MISMATCH',
+        purchasedPackageType: kitType,
+        message: `Your purchased Member Package (${purchasedKit?.title || kitType}) is a ${kitType} package. Please select '${kitType}' instead of '${businessType}'.`,
+      });
+    }
   }
 
   const otpKeyLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
@@ -1332,6 +1467,224 @@ router.put('/api/partner/profile', ...guard, asyncHandler(async (req, res) => {
   });
 
   res.json({ status: 'true', message: 'Shop profile & location saved' });
+}));
+
+// ---- Partner <-> Member Shared KYC View & Update ---------------------------------------------
+async function findLinkedMemberForPartner(pmid) {
+  const pl = await db.queryOne(DB, 'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid });
+  if (!pl) return null;
+  return db.queryOne(
+    'affiliate',
+    `SELECT * FROM dbo.member_master
+     WHERE lower(COALESCE(loginid, '')) = lower(@login)
+        OR (@email <> '' AND lower(COALESCE(emailid, '')) = lower(@email))
+        OR (@phone <> '' AND COALESCE(mobile, '') = @phone)
+     LIMIT 1`,
+    {
+      login: String(pl.loginid || '').trim(),
+      email: String(pl.emailid || '').trim(),
+      phone: String(pl.phone || '').trim(),
+    }
+  ).catch(() => null);
+}
+
+router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const [mm, sd] = await Promise.all([
+    findLinkedMemberForPartner(pmid),
+    db.queryOne(DB, 'SELECT * FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null),
+  ]);
+  const kycRow = mm
+    ? await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
+    : null;
+
+  const allSt = Number(kycRow?.allstatus || 0);
+  const kycStatus = (mm?.kycstatus === true || allSt === 1 || sd?.kyc_all_status === 'APPROVED')
+    ? 'APPROVED'
+    : (allSt === 2 || allSt === 3 || sd?.kyc_all_status === 'REJECTED')
+      ? 'REJECTED'
+      : (kycRow || (String(mm?.panno || '').trim() && String(mm?.kycidnumber || '').trim()))
+        ? 'PENDING'
+        : 'NOT_SUBMITTED';
+
+  res.json({
+    status: 'true',
+    linkedMember: mm
+      ? {
+          regno: Number(mm.regno),
+          loginid: mm.loginid || `CG${mm.regno}`,
+          fullname: [mm.fname, mm.lname].filter(Boolean).join(' ').trim(),
+          mobile: mm.mobile || '',
+          emailid: mm.emailid || '',
+          address: mm.address || '',
+          cityname: mm.cityname || '',
+          statename: mm.statename || '',
+          pincode: mm.pincode || '',
+          dob: mm.dob || null,
+        }
+      : null,
+    kyc: {
+      kyc_status: kycStatus,
+      remark: kycRow?.idfruntimgremark || kycRow?.panremark || kycRow?.bankremark || sd?.kyc_remark || '',
+      panno: mm?.panno || kycRow?.pcidno || sd?.pan_number || '',
+      kycidtype: 'Passport',
+      kycidnumber: mm?.kycidnumber || kycRow?.idfruntimgno || '',
+      dob: (kycRow?.dob || mm?.dob) ? String(kycRow?.dob || mm?.dob).slice(0, 10) : '',
+      accountholdername: kycRow?.accountholdername || sd?.bank_account_name || '',
+      accountno: kycRow?.accountno || sd?.bank_account_number || '',
+      ifsccode: kycRow?.ifsccode || sd?.bank_ifsc || '',
+      bankname: kycRow?.bankname || '',
+      branchname: kycRow?.branchname || '',
+      photoimage: kycRow?.photoimage || '',
+      fruntimg: kycRow?.fruntimg || '',
+      backimg: kycRow?.backimg || '',
+      pancardimg: kycRow?.pancardimg || '',
+      bankimg: kycRow?.bankimg || '',
+    },
+  });
+}));
+
+router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const b = req.body || {};
+  const panno = String(b.panno || '').trim().toUpperCase();
+  const passportNo = String(b.kycidnumber || '').trim().toUpperCase();
+  const dob = b.dob ? String(b.dob).slice(0, 10) : null;
+  const accountholdername = String(b.accountholdername || '').trim();
+  const accountno = String(b.accountno || '').trim();
+  const ifsccode = String(b.ifsccode || '').trim().toUpperCase();
+  const bankname = String(b.bankname || '').trim();
+  const branchname = String(b.branchname || '').trim();
+  const photoimage = String(b.photoimage || '').trim();
+  const fruntimg = String(b.fruntimg || '').trim();
+  const backimg = String(b.backimg || '').trim();
+  const pancardimg = String(b.pancardimg || '').trim();
+  const bankimg = String(b.bankimg || '').trim();
+
+  if (!panno || !passportNo) {
+    return res.status(400).json({ status: 'false', message: 'PAN Number and Passport Number are required.' });
+  }
+
+  const mm = await findLinkedMemberForPartner(pmid);
+  if (mm) {
+    const regno = Number(mm.regno);
+    await db.exec(
+      'affiliate',
+      `UPDATE dbo.member_master
+       SET panno = @panno,
+           kycidtype = 'Passport',
+           kycidnumber = @passportNo,
+           dob = COALESCE(@dob::date, dob),
+           address = COALESCE(NULLIF(@addr, ''), address),
+           cityname = COALESCE(NULLIF(@city, ''), cityname),
+           statename = COALESCE(NULLIF(@state, ''), statename),
+           pincode = COALESCE(NULLIF(@pin, ''), pincode),
+           kycstatus = false
+       WHERE regno = @regno`,
+      {
+        panno,
+        passportNo,
+        dob,
+        addr: String(b.address || '').trim(),
+        city: String(b.cityname || '').trim(),
+        state: String(b.statename || '').trim(),
+        pin: String(b.pincode || '').trim(),
+        regno,
+      }
+    );
+
+    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+    if (existingKyc) {
+      await db.exec(
+        'affiliate',
+        `UPDATE dbo.tbl_member_kyc_details
+         SET idfruntimgtype = 2,
+             idfruntimgno = @passportNo,
+             pcidtype = 1,
+             pcidno = @panno,
+             dob = COALESCE(@dob::date, dob),
+             accountholdername = @accountholdername,
+             accountno = @accountno,
+             ifsccode = @ifsccode,
+             bankname = @bankname,
+             branchname = @branchname,
+             photoimage = COALESCE(NULLIF(@photoimage, ''), photoimage),
+             fruntimg = COALESCE(NULLIF(@fruntimg, ''), fruntimg),
+             backimg = COALESCE(NULLIF(@backimg, ''), backimg),
+             pancardimg = COALESCE(NULLIF(@pancardimg, ''), pancardimg),
+             bankimg = COALESCE(NULLIF(@bankimg, ''), bankimg),
+             photostatus = 0,
+             idfruntimgstatus = 0,
+             panstatus = 0,
+             bankstatus = 0,
+             allstatus = 0,
+             idfruntimgremark = 'Updated via Partner Portal - awaiting Admin approval',
+             updateddate = NOW()
+         WHERE regno = @regno`,
+        {
+          regno,
+          passportNo,
+          panno,
+          dob,
+          accountholdername,
+          accountno,
+          ifsccode,
+          bankname,
+          branchname,
+          photoimage,
+          fruntimg,
+          backimg,
+          pancardimg,
+          bankimg,
+        }
+      );
+    } else {
+      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
+      await db.exec(
+        'affiliate',
+        `INSERT INTO dbo.tbl_member_kyc_details
+           (mkdid, regno, idfruntimgtype, idfruntimgno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, fruntimg, backimg, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
+         VALUES
+           (@mkdid, @regno, 2, @passportNo, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @fruntimg, @backimg, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,
+        {
+          mkdid: Number(nextMkd || 1),
+          regno,
+          passportNo,
+          panno,
+          dob,
+          accountholdername,
+          accountno,
+          ifsccode,
+          bankname,
+          branchname,
+          photoimage,
+          fruntimg,
+          backimg,
+          pancardimg,
+          bankimg,
+        }
+      );
+    }
+  }
+
+  await db.exec(
+    DB,
+    `INSERT INTO commerza_shop_details (pmid, pan_number, bank_account_name, bank_account_number, bank_ifsc, kyc_all_status, kyc_remark, updated_at)
+     VALUES (@pmid, @panno, @accountholdername, @accountno, @ifsccode, 'PENDING', 'Updated via Partner Portal', NOW())
+     ON CONFLICT (pmid) DO UPDATE SET
+       pan_number = EXCLUDED.pan_number,
+       bank_account_name = EXCLUDED.bank_account_name,
+       bank_account_number = EXCLUDED.bank_account_number,
+       bank_ifsc = EXCLUDED.bank_ifsc,
+       kyc_all_status = 'PENDING',
+       kyc_remark = 'Updated via Partner Portal',
+       updated_at = NOW()`,
+    { pmid, panno, accountholdername, accountno, ifsccode }
+  );
+
+  res.json({ status: 'true', kyc_status: 'PENDING', message: 'KYC details saved and sent for Admin approval.' });
 }));
 
 router.get('/api/partner/delivery-settings', ...guard, asyncHandler(async (req, res) => {
@@ -3381,7 +3734,15 @@ router.post('/api/partner/wallet/transfer', ...guard, asyncHandler(async (req, r
   });
 }));
 
-router.post('/api/partner/wallet/topup', ...guard, asyncHandler(async (req, res) => {
+router.post('/api/partner/wallet/topup', ...guard, asyncHandler(async (_req, res) => {
+  return res.status(403).json({
+    status: 'false',
+    code: 'MEMBER_PORTAL_ONLY',
+    message: 'Wallet top-up requests can only be submitted from the Member Portal.',
+  });
+}));
+
+router.post('/api/partner/wallet/topup-disabled-legacy', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const { amount, paymentMethod = 'upi', transactionRef = '', paymentProofUrl = '', notes = '' } = req.body || {};

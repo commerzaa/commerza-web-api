@@ -82,10 +82,9 @@ async function Login_Check(LoginID, Password, ip, Loginfrom = 1) {
 
 async function validate(email, username, password) {
   try {
-    const validateemail = await db.queryOne('affiliate', 'select validationactive, status from tbl_detailspagemasterforregistration where tdpmfrid = 5 limit 1');
-    if (validateemail === null) throw NRE();
-    const validateEmail = validateemail.validationactive;
-    const validateEstatus = validateemail.status;
+    const validateemail = await db.queryOne('affiliate', 'select validationactive, status from tbl_detailspagemasterforregistration where tdpmfrid = 5 limit 1').catch(() => null);
+    const validateEmail = validateemail ? validateemail.validationactive : 1;
+    const validateEstatus = validateemail ? validateemail.status : 1;
 
     if (validateEmail === 1 && validateEstatus === 1) {
       if (email.trim() === '') {
@@ -175,38 +174,57 @@ async function Registration(SponsorID, Email, password, currency, country, usern
         return 'Username Allready Exists !';
       }
 
-      const nextRegno = await db.scalar('affiliate', 'SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
-      const regnoNum = Number(nextRegno);
-      let loginId = '';
-      for (let seq = Math.max(100001, regnoNum), i = 0; i < 1000; i++, seq++) {
-        const cand = `CG${seq}`;
-        const taken = await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
-        if (!taken) { loginId = cand; break; }
-      }
-      if (!loginId) loginId = `CG${regnoNum}`;
-      const finalUsername = cleanUsername || loginId;
       const plainPw = (() => {
         try { return UtilityClass.Decryptword(password.trim()) || password.trim(); } catch { return password.trim(); }
       })();
       const tPass = UtilityClass.Encryptword('1234') || '1234';
+      const adminRefCode = String(process.env.ADMIN_REFERRAL_LOGINID || '').trim();
       const introRow = SponsorID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
-        : null;
+        : (adminRefCode
+            ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
+            : await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
+          || await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
       const introRegno = introRow ? Number(introRow.regno) : 0;
       const parentRow = ParentID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@p) OR lower(username) = lower(@p) OR regno::text = @p LIMIT 1', { p: ParentID.trim() })
         : null;
       const parentRegno = parentRow ? Number(parentRow.regno) : introRegno;
 
-      await db.tx('affiliate', async (t) => {
+      const { regnoNum, loginId } = await db.tx('affiliate', async (t) => {
+        await t.query('SELECT pg_advisory_xact_lock(100001)');
+        const nextRegno = await t.scalar('SELECT COALESCE(MAX(regno), 100000) + 1 FROM dbo.member_master');
+        const nextNum = Number(nextRegno);
+        let generatedId = '';
+        for (let seq = Math.max(100001, nextNum), i = 0; i < 1000; i++, seq++) {
+          const cand = `CG${seq}`;
+          const taken = await t.scalar('SELECT 1 FROM dbo.member_master WHERE lower(loginid) = lower(@c) OR lower(username) = lower(@c) LIMIT 1', { c: cand });
+          if (!taken) { generatedId = cand; break; }
+        }
+        if (!generatedId) generatedId = `CG${nextNum}`;
+        const finalUsername = cleanUsername || generatedId;
+
+        const targetSide = String(side || '').toLowerCase() === 'right' || String(side) === '2' ? 2 : 1;
+        let placedParent = parentRegno;
+        if (placedParent > 0) {
+          for (let depth = 0; depth < 10000; depth++) {
+            const existingChild = await t.scalar(
+              'SELECT regno FROM dbo.member_master WHERE parentregno = @p AND side = @s ORDER BY regno ASC LIMIT 1',
+              { p: placedParent, s: targetSide }
+            );
+            if (!existingChild) break;
+            placedParent = Number(existingChild);
+          }
+        }
+
         await t.query(
           `INSERT INTO dbo.member_master
              (regno, loginid, username, fname, lname, mobile, emailid, address, city_id, cityname, statename, pincode, cid, sid, introregno, parentregno, side, regdate, doc, active, status)
            VALUES
              (@regno, @loginid, @username, @fname, @lname, @mobile, @email, @address, @ctid, @cityname, @statename, @pincode, @cid, @sid, @intro, @parent, @side, NOW(), NOW(), true, true)`,
           {
-            regno: regnoNum,
-            loginid: loginId,
+            regno: nextNum,
+            loginid: generatedId,
             username: finalUsername,
             fname: FullName.trim(),
             lname: Lastname.trim(),
@@ -220,15 +238,16 @@ async function Registration(SponsorID, Email, password, currency, country, usern
             cid: Number(Country) || 96,
             sid: Number(State) || 0,
             intro: introRegno,
-            parent: parentRegno,
-            side: String(side || '').toLowerCase() === 'right' || String(side) === '2' ? 2 : 1,
+            parent: placedParent,
+            side: targetSide,
           }
         );
         await t.query(
           `INSERT INTO dbo.member_login (regno, loginid, password, tpassword, lastlogin, islogin, status, isverify)
            VALUES (@regno, @loginid, @password, @tpassword, NOW(), false, true, true)`,
-          { regno: regnoNum, loginid: loginId, password: password.trim(), tpassword: tPass }
+          { regno: nextNum, loginid: generatedId, password: password.trim(), tpassword: tPass }
         );
+        return { regnoNum: nextNum, loginId: generatedId };
       });
       return `success^${regnoNum}^${loginId}^${plainPw}`;
     }

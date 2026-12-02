@@ -40,7 +40,10 @@ const shop = (slug, title, where, actions) => page(slug, { title, group: 'Mercha
     ['doc', 'Registered', 'm.doc', 'date'], ['st', 'Status', activeCase('COALESCE(m.active,true)'), 'status']] });
 shop('approvedmerchnt', 'Active Merchant List', 'm.isverified = 1 AND COALESCE(m.active,true)',
   [{ label: 'Block', api: ['PATCH', '/api/admin/members/:id/block', { active: false }], ask: 'Reason for blocking', askKey: 'remark', danger: true }]);
-shop('businesskyc', 'Incomplete Merchant List', 'COALESCE(d.is_profile_completed,false) = false', []);
+shop('businesskyc', 'Incomplete Merchant List', 'COALESCE(d.is_profile_completed,false) = false', [
+  { label: 'Approve KYC', api: ['PATCH', '/api/admin/members/:id/kyc', { action: 'approve_all' }] },
+  { label: 'Verify Shop', api: ['PATCH', '/api/admin/shops/:id/verify', { action: 'approve' }] },
+]);
 shop('unverified-merchant', 'Unverified Merchant List', 'COALESCE(m.isverified,0) <> 1', [
   { label: 'Verify', api: ['PATCH', '/api/admin/shops/:id/verify', { action: 'approve' }] },
   { label: 'Reject', api: ['PATCH', '/api/admin/shops/:id/verify', { action: 'reject' }], danger: true }]);
@@ -49,10 +52,15 @@ shop('blocked-merchant', 'Blocked Merchant List', 'NOT COALESCE(m.active,true) A
 page('cppoint-request', { title: 'CP Point Request', group: 'Merchant Manager', readOnly: true, from: 'tbl_merchanttranfermember c', id: 'c.mtiwid', date: 'c.date',
   cols: [['m', 'Merchant ID', 'c.mid'], ['reg', 'Member Reg No', 'c.regno'], ['ord', 'Order No', 'c.orderno'], ['tot', 'Total Amount', 'c.totalamount', 'money'],
     ['per', '%', 'c.per'], ['cp', 'CP Point', 'c.cpoint'], ['amt', 'Amount', 'c.amount', 'money'], ['date', 'Date', 'c.date', 'date'], ['st', 'Status', 'c.status']] });
-page('affiliaterequest', { title: 'Affiliate Request', group: 'Merchant Manager', readOnly: true, id: 'a.abpid', date: 'a.created_on',
-  from: 'affiliate_bonus_on_product a LEFT JOIN ims_subproduct s ON s.sprid = a.sprid LEFT JOIN ims_masterproduct p ON p.mprid = s.mprid',
-  cols: [['p', 'Product', 'p.producttitle'], ['m', 'Merchant ID', 'a.merchant_id'], ['t', 'Bonus Type', 'a.bonus_type'], ['v', 'Bonus', 'a.bonus_value'],
-    ['days', 'Redeem After (days)', 'a.redeem_after_days'], ['date', 'Requested', 'a.created_on', 'date'], ['st', 'Status', 'a.status', 'status'], ['r', 'Remark', 'a.remark']] });
+page('affiliaterequest', { title: 'Affiliate Request', group: 'Merchant Manager', id: 'a.abpid', date: 'a.created_on',
+  from: 'affiliate_bonus_on_product a LEFT JOIN ims_subproduct s ON s.sprid = a.sprid LEFT JOIN ims_masterproduct p ON p.mprid = s.mprid LEFT JOIN portal_master pm ON pm.pmid = a.merchant_id',
+  status: { sql: "lower(TRIM(COALESCE(a.status, '')))", options: [['pending', 'Pending'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['p', 'Pending (P)'], ['a', 'Approved (A)'], ['r', 'Rejected (R)']] },
+  cols: [['p', 'Product', 'p.producttitle'], ['m', 'Merchant', "COALESCE(NULLIF(pm.companyname, ''), 'Merchant #' || a.merchant_id::text)"], ['t', 'Bonus Type', 'a.bonus_type'], ['v', 'Bonus', 'a.bonus_value'],
+    ['days', 'Redeem After (days)', 'a.redeem_after_days'], ['date', 'Requested', 'a.created_on', 'date'], ['st', 'Status', "CASE WHEN lower(TRIM(COALESCE(a.status,''))) IN ('a','approved') THEN 'Approved' WHEN lower(TRIM(COALESCE(a.status,''))) IN ('r','rejected') THEN 'Rejected' ELSE 'Pending' END", 'status'], ['r', 'Remark', 'a.remark']],
+  actions: {
+    approve: { label: 'Approve', sql: "UPDATE affiliate_bonus_on_product SET status = 'approved', is_active = true, remark = COALESCE(NULLIF(@remark, ''), 'Approved by Admin'), updated_on = NOW() WHERE abpid = @id" },
+    reject: { label: 'Reject', sql: "UPDATE affiliate_bonus_on_product SET status = 'rejected', is_active = false, remark = COALESCE(NULLIF(@remark, ''), 'Rejected by Admin'), updated_on = NOW() WHERE abpid = @id", danger: true },
+  } });
 page('incomedistribution', { title: 'Income Processor', group: 'Merchant Manager', readOnly: true, from: 'tbl_incomedistribution i', id: 'i.tidid', date: 'i.date',
   cols: [['reg', 'Reg No', 'i.regno'], ['pv', 'PV', 'i.pv'], ['price', 'Price', 'i.price', 'money'], ['pay', 'Payout ID', 'i.payid'], ['roi', 'ROI', 'i.roi'],
     ['date', 'Date', 'i.date', 'date'], ['r', 'Remark', 'i.commentorremark']] });

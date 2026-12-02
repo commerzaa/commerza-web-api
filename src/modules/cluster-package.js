@@ -304,7 +304,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   if (UserName === '') {
     RegNo = Number(Plid);
   } else {
-    const RowSp = await queryOne('affiliate', 'select regno from member_master where username = @u and status = true limit 1', { u: UserName });
+    const RowSp = await queryOne('affiliate', 'select regno from member_master where (lower(username) = lower(@u) OR lower(loginid) = lower(@u)) and status = true limit 1', { u: UserName });
     if (RowSp != null) {
       RegNo = toInt32(RowSp.regno);
     } else {
@@ -352,13 +352,14 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   try {
     const loginid = String(LoginID);
     const AllImageName = '';
+    const PayerRegNo = toInt32(req.user?.plid) || Plid;
     Plid = RegNo;
 
     const memusername = memberusername.split('~');
 
     for (let i = 0; i < memusername.length; i++) {
       const memuser = memusername[i];
-      const row3 = await queryOne('affiliate', 'select regno from member_master where username = @u limit 1', { u: memuser });
+      const row3 = await queryOne('affiliate', 'select regno from member_master where (lower(username) = lower(@u) OR lower(loginid) = lower(@u)) limit 1', { u: memuser });
       if (row3 != null) {
         RegNo = toInt32(row3.regno);
         Plid = RegNo;
