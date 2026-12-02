@@ -121,12 +121,13 @@ router.post('/api/SignUpNow', asyncHandler(async (req, res) => {
       Pincode, CouponCode, Btcaddress, Facebooklink, Address, pancard, MaritalStatus, fcmToken] =
       [email, password, username, MobileNo, Sponser, Cityname, FullName, side, DOB, parentid, Lastname, StateName,
         Pincode, CouponCode, Btcaddress, Facebooklink, Address, pancard, MaritalStatus, fcmToken].map(nn);
-    const Country = toInt(req.p.Country);
-    const State = toInt(req.p.State);
-    const chkreffval = toInt(req.p.chkreffval);
-    const Gender = toInt(req.p.Gender);
-    const Ctid = toInt(req.p.Ctid);
-    const Title = toInt(req.p.Title);
+    const toOptInt = (v, def = 0) => (v === undefined || v === null || String(v).trim() === '' ? def : toInt(v));
+    const Country = toOptInt(req.p.Country, 96);
+    const State = toOptInt(req.p.State, 0);
+    const chkreffval = toOptInt(req.p.chkreffval, 1);
+    const Gender = toOptInt(req.p.Gender, 0);
+    const Ctid = toOptInt(req.p.Ctid, 0);
+    const Title = toOptInt(req.p.Title, 0);
 
     let OtpShowActive = '0';
     let EmailOtpShow = '0';

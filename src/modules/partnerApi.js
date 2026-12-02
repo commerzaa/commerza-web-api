@@ -143,14 +143,20 @@ async function getPartnerSubscriptionState(pmid) {
       }
     }
   }
+  const sdRow = await db.queryOne(
+    DB,
+    'SELECT is_profile_completed, kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1',
+    { pmid }
+  ).catch(() => null);
+  const shopCompleted = Boolean(sdRow?.is_profile_completed);
+
   if (!kycApproved) {
-    const sdKyc = await db.queryOne(DB, 'SELECT kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null);
-    if (sdKyc?.kyc_all_status === 'APPROVED') {
+    if (sdRow?.kyc_all_status === 'APPROVED') {
       kycApproved = true;
       kycStatus = 'APPROVED';
-    } else if (kycStatus === 'NOT_SUBMITTED' && sdKyc?.kyc_all_status) {
-      kycStatus = String(sdKyc.kyc_all_status).toUpperCase();
-      if (!kycRemark) kycRemark = sdKyc.kyc_remark || '';
+    } else if (kycStatus === 'NOT_SUBMITTED' && sdRow?.kyc_all_status) {
+      kycStatus = String(sdRow.kyc_all_status).toUpperCase();
+      if (!kycRemark) kycRemark = sdRow.kyc_remark || '';
     }
   }
 
@@ -160,7 +166,8 @@ async function getPartnerSubscriptionState(pmid) {
     kycApproved,
     kycStatus,
     kycRemark,
-    canAddProducts: Boolean(effectivePlan && kycApproved),
+    shopCompleted,
+    canAddProducts: Boolean(effectivePlan && kycApproved && shopCompleted),
     activeSubscription: effectivePlan || null,
     latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
@@ -181,6 +188,13 @@ const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
       message: state.kycStatus === 'REJECTED'
         ? `Your KYC was rejected (${state.kycRemark || 'see remark'}). Please update your KYC details in Profile & KYC.`
         : 'Admin KYC approval is required before adding products. Please submit your KYC in Profile & KYC and wait for Admin approval.',
+    });
+  }
+  if (!state.shopCompleted) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'SHOP_REGISTRATION_REQUIRED',
+      message: 'Please complete your Shop Registration in Shop Profile before adding products.',
     });
   }
   if (!state.canAddProducts) {
