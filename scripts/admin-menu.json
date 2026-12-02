@@ -3,13 +3,6 @@
   "cat": "",
   "main": "Help Desk",
   "icon": "bx bx-tachometer",
-  "title": "Create Ticket",
-  "href": "/AdminPanel/Create-Ticket"
- },
- {
-  "cat": "",
-  "main": "Help Desk",
-  "icon": "bx bx-tachometer",
   "title": "Ticket List",
   "href": "/AdminPanel/All-Ticket"
  },

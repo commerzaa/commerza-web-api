@@ -181,7 +181,8 @@ create type cmz_downline_row as (
   regdate text, status text, emailid varchar, doc timestamp, tlbv numeric, clbv numeric, trbv numeric, crbv numeric, paidbv numeric,
   username varchar, side integer, sidename text, sponser_username varchar, spounser_username varchar, root_username varchar,
   active integer, kitprice numeric, kitname varchar, title varchar, statename varchar, parentid varchar, packageamt numeric,
-  regno bigint, totalcount bigint);
+  regno bigint, totalcount bigint,
+  totalinvesment numeric);  -- T-SQL OUT @totalInvesment = SUM(KITPRICE) of all matching rows (admin all-downline-member-list footer)
 create or replace function usp_new_member_get_member_downlinelist_side_wise(
   loginid text default '', startrowindex text default '1', maxrows text default '100', searchfield text default '', searchvalue text default '',
   fromdate text default '', todate text default '', levenumber text default '0', side text default '0', name text default '',
@@ -242,7 +243,7 @@ begin
   ),
   numbered as (
     select r.*, row_number() over (order by case when v_asc then r.lvl end asc, case when not v_asc then r.lvl end desc, r.regno) as rn,
-           count(*) over () as total
+           count(*) over () as total, sum(coalesce(r.kitprice, 0)) over () as invest
     from rows r
   )
   select n.rn, n.loginid::varchar, n.sponserid::varchar, n.rootid::varchar, n.lvl,
@@ -253,7 +254,8 @@ begin
          coalesce(mp.paidbv, 0)::numeric, n.username::varchar, n.leg, (case n.leg when 1 then 'Left' else 'Right' end)::text,
          n.sp_username::varchar, n.sp_username::varchar, n.rt_username::varchar, (case when coalesce(n.active, false) then 1 else 0 end),
          coalesce(n.kitprice, 0)::numeric, coalesce(n.kit_title, '')::varchar, coalesce(n.kit_title, '')::varchar,
-         coalesce(n.statename, '')::varchar, coalesce(n.rt_username, 'N/A')::varchar, n.pkg::numeric, n.regno::bigint, n.total
+         coalesce(n.statename, '')::varchar, coalesce(n.rt_username, 'N/A')::varchar, n.pkg::numeric, n.regno::bigint, n.total,
+         n.invest::numeric
   from numbered n
   left join member_performance mp on mp.regno = n.regno
   where n.rn between (v_page - 1) * v_size + 1 and v_page * v_size
