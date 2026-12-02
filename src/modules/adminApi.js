@@ -1433,44 +1433,59 @@ router.patch('/api/admin/topups/:id/review', ...guard, asyncHandler(async (req, 
     if (!Number.isFinite(tfhid) || tfhid <= 0) {
       return res.status(400).json({ status: 'false', message: 'Invalid member deposit request ID' });
     }
-    const depRow = await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_deposit_request WHERE tfhid = @tfhid', { tfhid });
+    const depRow = await db.queryOne('affiliate', 'SELECT * FROM tbl_deposit_request WHERE tfhid = @tfhid', { tfhid });
     if (!depRow) return res.status(404).json({ status: 'false', message: 'Member deposit request not found' });
-    if (String(depRow.status || '').toLowerCase() === 'approved') {
-      return res.status(409).json({ status: 'false', message: 'Deposit request is already approved' });
+    // Only a Pending request can be reviewed (no approve-after-reject, no double credit).
+    if (String(depRow.status || '').toLowerCase() !== 'pending') {
+      return res.status(409).json({ status: 'false', message: `Deposit request is already ${String(depRow.status || 'processed').toLowerCase()}` });
     }
+    const requested = Number(depRow.amount || 0);
+    const amount = verifiedAmount !== undefined && verifiedAmount !== null && verifiedAmount !== '' ? Number(verifiedAmount) : requested;
+    if (action === 'approve' && (!Number.isFinite(amount) || amount <= 0 || amount > requested)) {
+      return res.status(400).json({ status: 'false', message: 'Approved amount must be greater than 0 and not more than the requested amount' });
+    }
+    if (action === 'reject' && !String(remark || '').trim()) {
+      return res.status(400).json({ status: 'false', message: 'A remark is required when rejecting a deposit' });
+    }
+    const adminTag = `[admin ${req.user?.username || req.user?.adminId || req.user?.id || req.user?.plid || '?'} @ ${new Date().toISOString()}]`;
 
-    await db.tx('affiliate', async (t) => {
+    // Unqualified table names: the connection search_path is dbo,public, so this works whether the tables live in dbo or public.
+    const done = await db.tx('affiliate', async (t) => {
+      // Claim the row atomically: a concurrent second click finds no Pending row and credits nothing.
+      const claimed = await t.query(
+        `UPDATE tbl_deposit_request
+         SET status = @st, isverifiedbyadmin = @iv, amount = CASE WHEN @st = 'Approved' THEN @amount ELSE amount END, remark = @remark
+         WHERE tfhid = @tfhid AND lower(coalesce(status, '')) = 'pending'
+         RETURNING tfhid`,
+        {
+          tfhid,
+          st: action === 'approve' ? 'Approved' : 'Rejected',
+          iv: action === 'approve' ? 1 : 2,
+          amount,
+          remark: `${String(remark || (action === 'approve' ? 'Approved by Admin' : '')).trim()} ${adminTag}`.trim(),
+        }
+      );
+      if (!claimed.length) return false;
       if (action === 'approve') {
-        const amount = verifiedAmount !== undefined ? Number(verifiedAmount) : Number(depRow.amount);
-        await t.query(
-          `UPDATE dbo.tbl_deposit_request
-           SET status = 'Approved', isverifiedbyadmin = 1, amount = @amount, remark = @remark
-           WHERE tfhid = @tfhid`,
-          { tfhid, amount, remark: String(remark || 'Approved by Admin') }
-        );
-        const nextPidRow = await t.query('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
+        await t.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
+        const nextPidRow = await t.query('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM money_statements');
         const nextPid = Number(nextPidRow?.[0]?.pid || 1);
         const remarkText = [depRow.paymentmodename || 'Deposit Approved', depRow.bankname, depRow.referencenumber ? `Ref: ${depRow.referencenumber}` : '', remark].filter(Boolean).join(' · ');
         await t.query(
-          `INSERT INTO dbo.money_statements (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, status, transactiontype, referencenumber)
+          `INSERT INTO money_statements (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, status, transactiontype, referencenumber)
            VALUES (@pid, @regno, NOW(), 'Cr', @amt, 0, @rem, true, 1, @refno)`,
           { pid: nextPid, regno: depRow.regno, amt: amount, rem: remarkText, refno: depRow.referencenumber || depRow.transactionid || '' }
         );
-        const mpRes = await t.query('SELECT 1 FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: depRow.regno });
+        const mpRes = await t.query('SELECT 1 FROM member_performance WHERE regno = @r LIMIT 1 FOR UPDATE', { r: depRow.regno });
         if (mpRes.length > 0) {
-          await t.query('UPDATE dbo.member_performance SET available_fund = COALESCE(available_fund, 0) + @amt WHERE regno = @r', { amt: amount, r: depRow.regno });
+          await t.query('UPDATE member_performance SET available_fund = COALESCE(available_fund, 0) + @amt, credited_fund = COALESCE(credited_fund, 0) + @amt WHERE regno = @r', { amt: amount, r: depRow.regno });
         } else {
-          await t.query('INSERT INTO dbo.member_performance (regno, available_fund) VALUES (@r, @amt)', { r: depRow.regno, amt: amount });
+          await t.query('INSERT INTO member_performance (regno, available_fund, credited_fund) VALUES (@r, @amt, @amt)', { r: depRow.regno, amt: amount });
         }
-      } else {
-        await t.query(
-          `UPDATE dbo.tbl_deposit_request
-           SET status = 'Rejected', isverifiedbyadmin = 2, remark = @remark
-           WHERE tfhid = @tfhid`,
-          { tfhid, remark: String(remark || 'Payment verification failed') }
-        );
       }
+      return true;
     });
+    if (!done) return res.status(409).json({ status: 'false', message: 'Deposit request was already processed' });
 
     return res.json({ status: 'true', message: `Member deposit ${action === 'approve' ? 'approved and credited to wallet' : 'rejected'}` });
   }
