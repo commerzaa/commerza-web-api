@@ -46,7 +46,9 @@ declare
 begin
   -- select @PLID = REGNO, @LOGINID = LOGINID from MEMBER_MASTER where (USERNAME = @USERNAME OR MOBILE = @USERNAME)
   select mm.regno, mm.loginid into v_plid, v_loginid
-  from member_master mm where mm.username = v_user or mm.mobile = v_user
+  from member_master mm
+  where lower(mm.username) = lower(btrim(v_user)) or mm.mobile = btrim(v_user)
+     or lower(mm.loginid) = lower(btrim(v_user))  -- COMMERZA: the CG affiliate ID also signs in
   order by mm.regno desc limit 1;            -- T-SQL kept the last row assigned
   if v_plid is null then v_plid := 0; end if;
 

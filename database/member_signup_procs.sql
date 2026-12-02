@@ -35,13 +35,15 @@ declare
   v_regno    integer := usp_scalerdata.uniqueid;
 begin
   if v_mode = 3 then
-    -- active member by username (MEMBER_PERFORMANCE join kept: the member must be fully created)
+    -- active member by username or affiliate ID (CG...), case-insensitive (MEMBER_PERFORMANCE join kept: the member must be fully created)
     return query
       select null::integer, mm.emailid::varchar, mm.fname::varchar, mm.lname::varchar, coalesce(mm.kitprice, 0)::numeric, mm.regno::bigint,
              null::varchar, null::varchar, null::text, null::varchar, null::varchar, null::varchar, null::varchar, null::bigint, null::boolean
       from member_master mm
       inner join member_performance mp on mp.regno = mm.regno
-      where mm.username = v_identity and mm.status = true;
+      where (lower(mm.username) = lower(btrim(v_identity)) or lower(mm.loginid) = lower(btrim(v_identity))) and mm.status = true
+      order by mm.regno
+      limit 1;
 
   elsif v_mode = 4 then
     return query
@@ -541,30 +543,30 @@ begin
 
   if v_dobtext <> '' then v_dob := to_date(v_dobtext, 'DD-MM-YYYY'); end if;
 
-  -- unique 8-digit login id, first digit non-zero
-  loop
-    v_loginid := (10000000 + floor(random() * 90000000))::bigint::text;
-    exit when not exists (select 1 from member_master mm where mm.loginid = v_loginid);
-  end loop;
-
-  if v_username = '' then
-    select coalesce(u.maxsize, 0), coalesce(u.prefix::text, '0') into v_maxsize, v_prefix
-    from tbl_user_defined u where coalesce(u.active::int, 0) = 1 and u.typeid = 1;
-    v_maxsize := greatest(coalesce(v_maxsize, 0), 1);
-    loop
-      v_userid := (power(10, v_maxsize - 1)::bigint + floor(random() * 9 * power(10, v_maxsize - 1))::bigint)::text;
-      exit when not exists (select 1 from member_master mm where mm.username = v_userid);
-    end loop;
-    v_username := coalesce(v_prefix, '') || v_userid;
+  -- COMMERZA RULE: the affiliate ID (member_master.loginid) is always 'CG' || regno and is generated below, inside the
+  -- table lock, once regno is known. (Legacy generated a random 8-digit number.) A chosen username may not look like an
+  -- affiliate ID, and must be unique against both usernames and affiliate IDs.
+  v_username := btrim(v_username);
+  if v_username <> '' then
+    if v_username ~* '^CG[0-9]+$' then
+      return query select 'User name cannot start with CG followed by digits (reserved for affiliate IDs).'::varchar, 0; return;
+    end if;
+    if exists (select 1 from member_master mm where lower(mm.username) = lower(v_username) or lower(mm.loginid) = lower(v_username)) then
+      return query select 'Username Allready Exists !'::varchar, 0; return;
+    end if;
   end if;
 
-  -- sponsor: username -> regno / loginid (blank sponsor = the root member, regno 1)
+  -- sponsor: username or affiliate ID (case-insensitive) -> regno / loginid (blank sponsor = the root member, regno 1)
+  v_sponsor := btrim(v_sponsor);
   if v_sponsor <> '' then
-    if not exists (select 1 from member_master mm where mm.username = v_sponsor) then
+    if not exists (select 1 from member_master mm
+                   where (lower(mm.username) = lower(v_sponsor) or lower(mm.loginid) = lower(v_sponsor)) and mm.status = true) then
       return query select 'Sponsor does not exists'::varchar, 0;
       return;
     end if;
-    select mm.regno, mm.loginid into v_introregno, v_sponsor from member_master mm where mm.username = v_sponsor order by mm.regno desc limit 1;
+    select mm.regno, mm.loginid into v_introregno, v_sponsor from member_master mm
+    where (lower(mm.username) = lower(v_sponsor) or lower(mm.loginid) = lower(v_sponsor)) and mm.status = true
+    order by mm.regno limit 1;
   else
     select mm.regno, mm.loginid into v_introregno, v_sponsor from member_master mm where mm.regno = 1;
   end if;
@@ -593,6 +595,13 @@ begin
     -- serialise concurrent registrations: regno is max+1, as in T-SQL
     lock table member_master in share row exclusive mode;
     select coalesce(max(mm.regno), 0) + 1 into v_regno from member_master mm;
+    -- affiliate ID = CG || regno (skip forward only if a seeded row already holds that ID)
+    while exists (select 1 from member_master mm where lower(mm.loginid) = lower('CG' || v_regno::text)
+                                                   or lower(mm.username) = lower('CG' || v_regno::text)) loop
+      v_regno := v_regno + 1;
+    end loop;
+    v_loginid := 'CG' || v_regno::text;
+    if v_username = '' then v_username := v_loginid; end if;
     if to_regclass('payout') is not null then
       select max(p.payid) into v_payid from payout p;
     end if;
