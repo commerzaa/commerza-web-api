@@ -6,6 +6,7 @@ const { parsePagination, buildPagination } = require('../lib/pagination');
 const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
+const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -99,6 +100,7 @@ function mapProductRow(r) {
     description: String(r.fulldescription || r.shotdescription || ''),
     brand: String(r.manufacturerdetails || ''),
     storeName: String(r.companyname || ''),
+    shippingCharges: Number(r.shippingcharges || 0),
     tags: [r.productcode, r.groupname, r.catname, r.scatname, r.brand, r.color, r.size]
       .filter((t) => typeof t === 'string' && t.trim().length > 0),
   };
@@ -289,7 +291,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
               mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-              sp.manufacturerdetails
+              sp.shippingcharges, sp.manufacturerdetails
        ${fromClause}
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -316,7 +318,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.manufacturerdetails
+            sp.shippingcharges, sp.manufacturerdetails
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -337,7 +339,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.manufacturerdetails
+            sp.shippingcharges, sp.manufacturerdetails
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -437,6 +439,32 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
   });
 
   res.json({ status: 'true', stores });
+}));
+
+router.get('/api/storefront/pincode/:pincode', readLimiter, asyncHandler(async (req, res) => {
+  const info = await lookupPincode(req.params.pincode);
+  if (!info.valid) {
+    return res.status(400).json({ status: 'false', ...info });
+  }
+  res.json({ status: 'true', ...info });
+}));
+
+router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (items.length === 0) {
+    return res.status(400).json({ status: 'false', message: 'Cart items are required' });
+  }
+  const quote = await calculateStoreDeliveryQuotes({
+    items,
+    pincode: b.pincode,
+    city: b.city,
+    state: b.state,
+    latitude: b.latitude,
+    longitude: b.longitude,
+    deliveryMethod: b.deliveryMethod || 'local',
+  });
+  res.json({ status: 'true', ...quote });
 }));
 
 module.exports = router;
