@@ -7,6 +7,7 @@ const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
+const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -488,12 +489,16 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
   res.json({ status: 'true', stores });
 }));
 
+// ?prime=1 also returns the Prime Seller categories with whether each is still free in this pincode
+// (partners website signup). Customers' location lookups leave it off and get the plain postal details.
 router.get('/api/storefront/pincode/:pincode', readLimiter, asyncHandler(async (req, res) => {
   const info = await lookupPincode(req.params.pincode);
+  const withPrime = req.query.prime === '1' && /^[1-9]\d{5}$/.test(info.pincode);
+  const primeCategories = withPrime ? await primeCategoriesForPincode(info.pincode) : undefined;
   if (!info.valid) {
-    return res.status(400).json({ status: 'false', ...info });
+    return res.status(400).json({ status: 'false', ...info, primeCategories });
   }
-  res.json({ status: 'true', ...info });
+  res.json({ status: 'true', ...info, primeCategories });
 }));
 
 router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {

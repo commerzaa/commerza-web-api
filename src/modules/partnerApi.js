@@ -10,6 +10,9 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const {
+  PRIME_LEVELS, ensurePrimeMeetingSchema, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
+} = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
@@ -614,6 +617,25 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (confirmPassword && password !== confirmPassword) {
     return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
   }
+  if (!['Professional', 'Seller', 'Service', 'Prime Seller'].includes(businessType)) {
+    return res.status(400).json({ status: 'false', message: 'Select Professional, Seller, Service or Prime Seller' });
+  }
+
+  // Prime Seller: prime level, pincode and business category are mandatory. Only one partner per category in a
+  // pincode (pending or approved); the application then waits for admin approval before the Prime menu opens.
+  let prime = null;
+  if (businessType === 'Prime Seller') {
+    const primeLevel = String(req.body?.primeLevel || 'PRIME').trim().toUpperCase();
+    if (!PRIME_LEVELS[primeLevel]) {
+      return res.status(400).json({ status: 'false', message: 'Select Prime Seller or Prime Plus Seller' });
+    }
+    await ensurePrimeMeetingSchema();
+    const pin = await resolvePincode(req.body?.primePincode);
+    if (pin.error) return res.status(400).json({ status: 'false', message: pin.error });
+    const category = await getPrimeCategory(req.body?.primeCategoryId);
+    if (!category) return res.status(400).json({ status: 'false', message: 'Select your business category' });
+    prime = { primeLevel, ...pin, categoryId: Number(category.id), categoryName: category.name };
+  }
 
   const m = await findAffiliateMember(affiliateId || email || mobile);
   if (!m) {
@@ -647,14 +669,26 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       { kid: Number(m.kid) }
     ).catch(() => null);
     const kitType = String(purchasedKit?.type || '').trim();
+    // A Prime Seller is a seller: a Seller member package qualifies.
+    const chosenKind = businessType === 'Prime Seller' ? 'seller' : businessType.toLowerCase();
     if (['seller', 'professional', 'service'].includes(kitType.toLowerCase())
-      && kitType.toLowerCase() !== businessType.toLowerCase()) {
+      && kitType.toLowerCase() !== chosenKind) {
       return res.status(400).json({
         status: 'false',
         code: 'PACKAGE_TYPE_MISMATCH',
         purchasedPackageType: kitType,
         message: `Your purchased Member Package (${purchasedKit?.title || kitType}) is a ${kitType} package. Please select '${kitType}' instead of '${businessType}'.`,
       });
+    }
+  }
+
+  // Prime Seller: refuse before the OTP is used up when the pincode already has this category.
+  if (prime) {
+    const ownLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
+    const own = await db.queryOne(DB, 'SELECT pmid FROM portal_login WHERE lower(loginid) = lower(@login) LIMIT 1', { login: ownLogin });
+    const holder = await findPrimeSlotHolder(prime.pincode, prime.categoryId, Number(own?.pmid || 0));
+    if (holder) {
+      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: slotTakenMessage(holder, prime.categoryName, prime.pincode) });
     }
   }
 
@@ -675,86 +709,98 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   const mAddress = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
   const mPincode = String(m.pincode || '').trim();
 
-  const account = await db.tx(DB, async (t) => {
-    const existing = await t.queryOne(
-      `SELECT pl.plid, pl.pmid
-       FROM portal_login pl
-       WHERE lower(pl.loginid) = lower(@login)
-          OR (@email <> '' AND lower(pl.emailid) = lower(@email))
-          OR (@phone <> '' AND pl.phone = @phone)
-       LIMIT 1`,
-      { login: loginId, email: mEmail, phone: mPhone }
-    );
+  let account;
+  try {
+    account = await db.tx(DB, async (t) => {
+      const existing = await t.queryOne(
+        `SELECT pl.plid, pl.pmid
+         FROM portal_login pl
+         WHERE lower(pl.loginid) = lower(@login)
+            OR (@email <> '' AND lower(pl.emailid) = lower(@email))
+            OR (@phone <> '' AND pl.phone = @phone)
+         LIMIT 1`,
+        { login: loginId, email: mEmail, phone: mPhone }
+      );
 
-    if (existing) {
+      if (existing) {
+        await t.query(
+          `UPDATE portal_login
+           SET loginid = @login, username = @login, password = @pw, phone = @phone, emailid = @email,
+               active = true, isactive = true, ismerchantpanelaccepted = 1
+           WHERE plid = @plid`,
+          { plid: existing.plid, login: loginId, pw: encPw, phone: mPhone, email: mEmail }
+        );
+        await t.query(
+          `UPDATE portal_master
+           SET isverified = 1, active = true, companydesc = @btype,
+               mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
+               comemailid = COALESCE(NULLIF(@email, ''), comemailid)
+           WHERE pmid = @pmid`,
+          { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
+        );
+        if (prime) await upsertPartnerPrime(t, Number(existing.pmid), prime);
+        return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
+      }
+
+      const nextPmid = await t.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master');
+      const nextPlid = await t.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login');
+      const refCode = `CMZ-P${nextPmid}`;
+
       await t.query(
-        `UPDATE portal_login
-         SET loginid = @login, username = @login, password = @pw, phone = @phone, emailid = @email,
-             active = true, isactive = true, ismerchantpanelaccepted = 1
-         WHERE plid = @plid`,
-        { plid: existing.plid, login: loginId, pw: encPw, phone: mPhone, email: mEmail }
+        `INSERT INTO portal_master
+          (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
+         VALUES
+          (@pmid, @companyName, @phone, @address, @pincode, true, @areaName, @btype, @email, 1, NOW())`,
+        {
+          pmid: nextPmid,
+          companyName: mName,
+          phone: mPhone,
+          address: mAddress,
+          pincode: mPincode,
+          areaName: String(m.cityname || ''),
+          btype: businessType,
+          email: mEmail,
+        }
       );
+
       await t.query(
-        `UPDATE portal_master
-         SET isverified = 1, active = true, companydesc = @btype,
-             mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
-             comemailid = COALESCE(NULLIF(@email, ''), comemailid)
-         WHERE pmid = @pmid`,
-        { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
+        `INSERT INTO portal_login
+          (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
+           referalcode, ismerchantpanelaccepted, doc)
+         VALUES
+          (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
+           @refCode, 1, NOW())`,
+        {
+          plid: nextPlid,
+          pmid: nextPmid,
+          login: loginId,
+          pw: encPw,
+          fname: String(m.fname || loginId),
+          lname: String(m.lname || ''),
+          phone: mPhone,
+          email: mEmail,
+          refCode,
+        }
       );
-      return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
+
+      await t.query(
+        `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
+         VALUES (@pmid, @pincode)
+         ON CONFLICT (pmid) DO NOTHING`,
+        { pmid: nextPmid, pincode: mPincode }
+      );
+
+      if (prime) await upsertPartnerPrime(t, Number(nextPmid), prime);
+
+      return { plid: Number(nextPlid), pmid: Number(nextPmid) };
+    });
+  } catch (e) {
+    // The slot was checked before the OTP step; the unique index catches another signup taking it meanwhile.
+    if (e && e.code === '23505' && /uq_prime_pincode_category/.test(String(e.constraint || e.message))) {
+      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: 'Another partner just took this category for this pincode. Choose another category.' });
     }
-
-    const nextPmid = await t.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master');
-    const nextPlid = await t.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login');
-    const refCode = `CMZ-P${nextPmid}`;
-
-    await t.query(
-      `INSERT INTO portal_master
-        (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
-       VALUES
-        (@pmid, @companyName, @phone, @address, @pincode, true, @areaName, @btype, @email, 1, NOW())`,
-      {
-        pmid: nextPmid,
-        companyName: mName,
-        phone: mPhone,
-        address: mAddress,
-        pincode: mPincode,
-        areaName: String(m.cityname || ''),
-        btype: businessType,
-        email: mEmail,
-      }
-    );
-
-    await t.query(
-      `INSERT INTO portal_login
-        (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
-         referalcode, ismerchantpanelaccepted, doc)
-       VALUES
-        (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
-         @refCode, 1, NOW())`,
-      {
-        plid: nextPlid,
-        pmid: nextPmid,
-        login: loginId,
-        pw: encPw,
-        fname: String(m.fname || loginId),
-        lname: String(m.lname || ''),
-        phone: mPhone,
-        email: mEmail,
-        refCode,
-      }
-    );
-
-    await t.query(
-      `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
-       VALUES (@pmid, @pincode)
-       ON CONFLICT (pmid) DO NOTHING`,
-      { pmid: nextPmid, pincode: mPincode }
-    );
-
-    return { plid: Number(nextPlid), pmid: Number(nextPmid) };
-  });
+    throw e;
+  }
 
   const session = await createSession({
     userType: 'merchant',
@@ -793,6 +839,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       role: 'owner',
       isVerified: 1,
       canAddProducts: subState.canAddProducts,
+      businessType,
+      isPrime: Boolean(prime),
     },
     subscription: subState,
   });
