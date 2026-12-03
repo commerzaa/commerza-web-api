@@ -620,9 +620,10 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
   const products = await db.query(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode, mp.companyid AS pmid,
-            pm.companyname, pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
+            pm.companyname, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
+            pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
-            sp.qty, sp.unit, sp.color, sp.color_hex, sp.size, sp.sellmrp, sp.dap, sp.discountpercentage,
+            sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
             sp.cashondelivery, sp.shippingcharges, sp.replacementday, sp.procurementsla, sp.specification,
             sp.productimages, sp.isactive, sp.isverified,
             COALESCE(sp.weight_kg, meta.weight_kg) AS weight_kg,
@@ -634,6 +635,7 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN portal_master pm ON pm.pmid = mp.companyid
+     LEFT JOIN commerza_shop_details sd ON sd.pmid = pm.pmid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
      LEFT JOIN tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
@@ -658,8 +660,36 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
     }
   }
 
+  let statusWhere = '1=1';
+  if (statusFilter === 'pending') statusWhere += ' AND COALESCE(sp.isverified, 0) = 0';
+  else if (statusFilter === 'approved') statusWhere += ' AND COALESCE(sp.isverified, 0) = 1';
+  else if (statusFilter === 'rejected') statusWhere += ' AND COALESCE(sp.isverified, 0) = 2';
+
+  const [merchantFacets, categoryFacets] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT pm.pmid, pm.companyname, COUNT(*)::int AS count
+       FROM ims_subproduct sp
+       JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+       JOIN portal_master pm ON pm.pmid = mp.companyid
+       WHERE ${statusWhere}
+       GROUP BY pm.pmid, pm.companyname
+       ORDER BY pm.companyname ASC`
+    ).catch(() => []),
+    db.query(
+      DB,
+      `SELECT pc.catid, pc.catname, COUNT(*)::int AS count
+       FROM ims_subproduct sp
+       JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+       JOIN product_category pc ON pc.catid = mp.catid
+       WHERE ${statusWhere}
+       GROUP BY pc.catid, pc.catname
+       ORDER BY pc.catname ASC`
+    ).catch(() => []),
+  ]);
+
   const enriched = products.map((p) => {
-    const imgs = String(p.productimages || '').split('^').filter(Boolean);
+    const imgs = String(p.productimages || '').split(/[\^,|]+/).map((s) => s.trim()).filter(Boolean);
     return {
       ...p,
       thumbnail: imgs[0] || '',
@@ -671,7 +701,68 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     products: enriched,
+    facets: {
+      merchants: merchantFacets || [],
+      categories: categoryFacets || [],
+    },
     pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  });
+}));
+
+router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const sprid = parseInt(req.params.sprid, 10);
+  if (!sprid) return res.status(400).json({ status: 'false', message: 'Invalid product variant ID' });
+
+  const row = await db.queryOne(
+    DB,
+    `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode, mp.companyid AS pmid,
+            pm.companyname, pm.isverified AS merchant_verified, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
+            pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
+            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
+            sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
+            sp.cashondelivery, sp.shippingcharges, sp.replacementday, sp.procurementsla, sp.specification,
+            sp.productimages, sp.isactive, sp.isverified,
+            COALESCE(sp.weight_kg, meta.weight_kg) AS weight_kg,
+            COALESCE(sp.length_cms, meta.length_cm) AS length_cm,
+            COALESCE(sp.breadth_cms, meta.breadth_cm) AS breadth_cm,
+            COALESCE(sp.height_cms, meta.height_cm) AS height_cm,
+            COALESCE(NULLIF(sp.hsn, ''), meta.hsn_code) AS hsn_code,
+            COALESCE(NULLIF(sp.rejectremark, ''), meta.reject_remark) AS reject_remark
+     FROM ims_subproduct sp
+     JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN portal_master pm ON pm.pmid = mp.companyid
+     LEFT JOIN commerza_shop_details sd ON sd.pmid = pm.pmid
+     LEFT JOIN product_category pc ON pc.catid = mp.catid
+     LEFT JOIN tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
+     LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
+     LEFT JOIN commerza_product_meta meta ON meta.sprid = sp.sprid
+     WHERE sp.sprid = @sprid
+     LIMIT 1`,
+    { sprid }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'Product variant not found' });
+
+  const [attrs, variants] = await Promise.all([
+    db.query(
+      DB,
+      'SELECT title, value FROM ims_masterproductattribute WHERE sprid = @sprid ORDER BY position ASC, mpaid ASC',
+      { sprid }
+    ).catch(() => []),
+    db.query(
+      DB,
+      `SELECT sprid, subprcode, prskucode, color, color_hex, size, qty, stocknet, actualprice, sellmrp, isverified, isactive, productimages
+       FROM ims_subproduct
+       WHERE mprid = @mprid
+       ORDER BY sprid ASC`,
+      { mprid: row.mprid }
+    ).catch(() => []),
+  ]);
+
+  res.json({
+    status: 'true',
+    variant: { ...row, attributes: attrs || [] },
+    variants: variants || [],
   });
 }));
 
@@ -1007,6 +1098,55 @@ router.patch('/api/admin/subcategories/:scatid', ...guard, asyncHandler(async (r
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Subcategory not found' });
   res.json({ status: 'true', message: 'Subcategory updated' });
+}));
+
+router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { sprids, pmid, catid, action, remark = '' } = req.body || {};
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
+  }
+  const isverified = action === 'approve' ? 1 : 2;
+  const isactive = action === 'approve';
+  const cleanRemark = action === 'reject' ? String(remark || '') : '';
+
+  let targetIds = Array.isArray(sprids)
+    ? sprids.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+
+  if (targetIds.length === 0 && (Number(pmid) > 0 || Number(catid) > 0)) {
+    let where = 'COALESCE(sp.isverified, 0) = 0';
+    const params = {};
+    if (Number(pmid) > 0) { where += ' AND mp.companyid = @pmid'; params.pmid = Number(pmid); }
+    if (Number(catid) > 0) { where += ' AND mp.catid = @catid'; params.catid = Number(catid); }
+    const rows = await db.query(
+      DB,
+      `SELECT sp.sprid FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid WHERE ${where}`,
+      params
+    );
+    targetIds = rows.map((r) => Number(r.sprid));
+  }
+
+  if (targetIds.length === 0) {
+    return res.status(400).json({ status: 'false', message: 'No matching products selected to update' });
+  }
+
+  const updated = await db.exec(
+    DB,
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = ANY(@ids::bigint[])',
+    { isverified, isactive, ids: targetIds }
+  );
+  await db.query(
+    DB,
+    'UPDATE commerza_product_meta SET reject_remark = @remark, updated_at = NOW() WHERE sprid = ANY(@ids::bigint[])',
+    { remark: cleanRemark, ids: targetIds }
+  ).catch(() => {});
+
+  res.json({
+    status: 'true',
+    count: updated,
+    message: `${updated} product variant(s) ${action === 'approve' ? 'approved' : 'rejected'}`,
+  });
 }));
 
 router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (req, res) => {

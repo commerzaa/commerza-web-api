@@ -92,6 +92,10 @@ function mapProductRow(r) {
     color: String(r.color || ''),
     colorHex: String(r.color_hex || ''),
     size: String(r.size || ''),
+    specifications: {
+      ...(r.color ? { Color: String(r.color) } : {}),
+      ...(r.size ? { Size: String(r.size) } : {}),
+    },
     inStock,
     stockNet: Number(r.stocknet || 0),
     isFeatured: discountPercent >= 15,
@@ -225,6 +229,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     'COALESCE(sp.isactive, true) = true',
     'COALESCE(sp.isverified, 0) = 1',
     'COALESCE(pm.active, true) = true',
+    'COALESCE(pm.isverified, 0) = 1',
   ];
   const params = { limit, offset };
 
@@ -307,6 +312,44 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
   });
 }));
 
+router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(async (req, res) => {
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = [...new Set(rawIds.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n) && n > 0))];
+  const items = {};
+  if (ids.length === 0) return res.json({ status: 'true', items });
+
+  const rows = await db.query(
+    DB,
+    `SELECT sp.sprid, sp.isactive, sp.isverified, sp.isoutofstock, sp.stocknet,
+            pm.active AS store_active, pm.isverified AS store_verified
+     FROM dbo.ims_subproduct sp
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+     WHERE sp.sprid = ANY(@ids::bigint[])`,
+    { ids }
+  );
+
+  const byId = new Map(rows.map((r) => [Number(r.sprid), r]));
+  for (const id of ids) {
+    const r = byId.get(id);
+    if (!r) {
+      items[String(id)] = { available: false, reason: 'Product no longer exists' };
+    } else if (Number(r.isverified) === 2) {
+      items[String(id)] = { available: false, reason: 'Rejected' };
+    } else if (Number(r.isverified) !== 1) {
+      items[String(id)] = { available: false, reason: 'Pending verification' };
+    } else if (r.isactive === false) {
+      items[String(id)] = { available: false, reason: 'Inactive' };
+    } else if (r.store_active === false || Number(r.store_verified) !== 1) {
+      items[String(id)] = { available: false, reason: 'Store inactive' };
+    } else {
+      items[String(id)] = { available: true, reason: '' };
+    }
+  }
+
+  res.json({ status: 'true', items });
+}));
+
 router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req, res) => {
   const sprid = parseInt(req.params.id, 10) || 0;
   if (!sprid) return res.status(400).json({ status: 'false', message: 'Invalid product id' });
@@ -326,7 +369,11 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
      LEFT JOIN dbo.product_subcategory sc ON sc.scatid = mp.subcategoryid
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
      LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
-     WHERE sp.sprid = @sprid AND COALESCE(sp.isactive, true) = true
+     WHERE sp.sprid = @sprid
+       AND COALESCE(sp.isactive, true) = true
+       AND COALESCE(sp.isverified, 0) = 1
+       AND COALESCE(pm.active, true) = true
+       AND COALESCE(pm.isverified, 0) = 1
      LIMIT 1`,
     { sprid }
   );
@@ -380,7 +427,7 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
          WHERE COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
          GROUP BY mp.companyid
        ) pcnt ON pcnt.pmid = pm.pmid
-       WHERE COALESCE(pm.active, true) = true
+       WHERE COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1
        ORDER BY COALESCE(pcnt.cnt, 0) DESC, pm.pmid DESC`
     ),
     db.query(
