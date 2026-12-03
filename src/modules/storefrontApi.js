@@ -59,12 +59,18 @@ function groupIcon(name) {
 function mapProductRow(r) {
   const mrp = Number(r.sellmrp || r.actualprice || 0);
   const dap = Number(r.dap || 0);
-  const price = dap > 0 && dap <= mrp ? dap : mrp;
+  const nowMs = Date.now();
+  const offerStartMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
+  const offerEndMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
+  const offerWindowActive =
+    (!offerStartMs || Number.isNaN(offerStartMs) || nowMs >= offerStartMs) &&
+    (!offerEndMs || Number.isNaN(offerEndMs) || nowMs <= offerEndMs);
+  const price = offerWindowActive && dap > 0 && dap <= mrp ? dap : mrp;
   const originalPrice = mrp > price ? mrp : price;
   const discountPercent =
     originalPrice > price
       ? Math.round(((originalPrice - price) / originalPrice) * 100)
-      : Number(r.discountpercentage || 0);
+      : offerWindowActive ? Number(r.discountpercentage || 0) : 0;
   const galleryImages = parseGalleryUrls(r.productimages);
   const rating = Number(r.ratingstar || 4.4);
   const inStock = !r.isoutofstock && Number(r.stocknet ?? 1) > 0;
@@ -105,6 +111,8 @@ function mapProductRow(r) {
     brand: String(r.manufacturerdetails || ''),
     storeName: String(r.companyname || ''),
     shippingCharges: Number(r.shippingcharges || 0),
+    offerStartAt: r.offer_start_at || null,
+    offerEndAt: r.offer_end_at || null,
     tags: [r.productcode, r.groupname, r.catname, r.scatname, r.brand, r.color, r.size]
       .filter((t) => typeof t === 'string' && t.trim().length > 0),
   };
@@ -296,7 +304,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
               mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-              sp.shippingcharges, sp.manufacturerdetails
+              sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
        ${fromClause}
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -321,6 +329,7 @@ router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(
   const rows = await db.query(
     DB,
     `SELECT sp.sprid, sp.isactive, sp.isverified, sp.isoutofstock, sp.stocknet,
+            mp.companyid AS pmid, pm.companyname AS store_name,
             pm.active AS store_active, pm.isverified AS store_verified
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -343,7 +352,12 @@ router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(
     } else if (r.store_active === false || Number(r.store_verified) !== 1) {
       items[String(id)] = { available: false, reason: 'Store inactive' };
     } else {
-      items[String(id)] = { available: true, reason: '' };
+      items[String(id)] = {
+        available: true,
+        reason: '',
+        pmid: Number(r.pmid || 0),
+        storeName: String(r.store_name || ''),
+      };
     }
   }
 
@@ -361,7 +375,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.shippingcharges, sp.manufacturerdetails
+            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -386,7 +400,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.shippingcharges, sp.manufacturerdetails
+            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid

@@ -2,6 +2,7 @@
 
 const db = require('../db');
 const { haversineKm } = require('./deliveryDispatch');
+const shiprocket = require('./shiprocket');
 
 const DB = 'shopping';
 const PINCODE_CACHE = new Map();
@@ -266,7 +267,7 @@ async function calculateStoreDeliveryQuotes({
   for (const rawItem of items) {
     const sprid = parseInt(rawItem.sprid || rawItem.id || 0, 10) || 0;
     const dbMeta = productMetaMap.get(sprid);
-    const pmid = parseInt(rawItem.pmid || dbMeta?.pmid || 0, 10) || 1;
+    const pmid = parseInt(dbMeta?.pmid || rawItem.pmid || 0, 10) || 1;
     const qty = Math.max(1, parseInt(rawItem.quantity || rawItem.qty || 1, 10) || 1);
     const price = Number(rawItem.price ?? rawItem.product?.price ?? 0);
     const shippingPerUnit = Number(
@@ -276,7 +277,7 @@ async function calculateStoreDeliveryQuotes({
     if (!groupedByShop.has(pmid)) {
       groupedByShop.set(pmid, {
         pmid,
-        storeName: String(rawItem.storeName || rawItem.product?.storeName || dbMeta?.store_name || `Store #${pmid}`),
+        storeName: String(dbMeta?.store_name || rawItem.storeName || rawItem.product?.storeName || `Store #${pmid}`),
         items: [],
       });
     }
@@ -310,7 +311,8 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(ds.local_fee, 30) AS local_fee,
               COALESCE(ds.per_km_fee, 10) AS per_km_fee,
               COALESCE(ds.local_eta_text, '45-60 mins') AS local_eta_text,
-              COALESCE(ds.shiprocket_enabled, FALSE) AS shiprocket_enabled
+              COALESCE(ds.shiprocket_enabled, FALSE) AS shiprocket_enabled,
+              COALESCE(ds.default_weight_kg, 0.5) AS default_weight_kg
        FROM dbo.portal_master pm
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
        LEFT JOIN dbo.commerza_shop_delivery_settings ds ON ds.pmid = pm.pmid
@@ -387,21 +389,42 @@ async function calculateStoreDeliveryQuotes({
     let distanceFee = 0;
     let localDeliveryFee = 0;
     let productShippingFee = 0;
+    let shiprocketCourierFee = 0;
+    let shiprocketCourierName = '';
 
-    if (effectiveMethod === 'local') {
-      // Local delivery: per-km calculation ONLY
-      baseFee = Number(shop?.local_fee ?? 30);
-      perKmFee = Number(shop?.per_km_fee ?? 10);
-      distanceFee = distanceKm != null ? Number((distanceKm * perKmFee).toFixed(2)) : 0;
-      localDeliveryFee = Number((baseFee + distanceFee).toFixed(2));
-    } else if (effectiveMethod === 'shiprocket') {
-      // Shiprocket delivery: product-level shipping charges ONLY
+    if (effectiveMethod !== 'pickup') {
       productShippingFee = Number(
         group.items.reduce((sum, it) => sum + Number(it.lineShippingFee || 0), 0).toFixed(2)
       );
     }
 
-    const deliveryFee = Number((productShippingFee + localDeliveryFee).toFixed(2));
+    if (effectiveMethod === 'local') {
+      // Local delivery: base + per-km calculation + any product-level shipping charges
+      baseFee = Number(shop?.local_fee ?? 30);
+      perKmFee = Number(shop?.per_km_fee ?? 10);
+      distanceFee = distanceKm != null ? Number((distanceKm * perKmFee).toFixed(2)) : 0;
+      localDeliveryFee = Number((baseFee + distanceFee).toFixed(2));
+    } else if (effectiveMethod === 'shiprocket') {
+      // Shiprocket delivery: live Shiprocket rate when configured, or product shipping / distance-based courier fallback
+      const totalQty = group.items.reduce((s, it) => s + Number(it.quantity || 1), 0);
+      const totalWeight = Math.max(0.5, Number(shop?.default_weight_kg ?? 0.5) * totalQty);
+      const liveQuote = await shiprocket.checkServiceability({
+        pickupPincode: shop?.store_pincode,
+        deliveryPincode: cleanPin,
+        weightKg: totalWeight,
+        cod: 0,
+      });
+      if (liveQuote && liveQuote.rate > 0) {
+        shiprocketCourierFee = liveQuote.rate;
+        shiprocketCourierName = liveQuote.courierName;
+      } else if (productShippingFee <= 0) {
+        shiprocketCourierFee = distanceKm != null
+          ? Math.min(250, Math.max(50, Math.round(50 + distanceKm * 0.1)))
+          : 60;
+      }
+    }
+
+    const deliveryFee = Number((productShippingFee + localDeliveryFee + shiprocketCourierFee).toFixed(2));
     const total = Number((subtotal + deliveryFee).toFixed(2));
 
     // Expected delivery date/time with night-time exception for local delivery
@@ -441,6 +464,8 @@ async function calculateStoreDeliveryQuotes({
       distanceFee,
       localDeliveryFee,
       productShippingFee,
+      shiprocketCourierFee,
+      shiprocketCourierName,
       deliveryFee,
       subtotal,
       total,

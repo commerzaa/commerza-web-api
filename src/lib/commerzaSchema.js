@@ -120,6 +120,10 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS parent_plid BIGINT;
     ALTER TABLE dbo.ims_subproduct
       ADD COLUMN IF NOT EXISTS color_hex VARCHAR(20) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.ims_subproduct
+      ADD COLUMN IF NOT EXISTS offer_start_at TIMESTAMPTZ;
+    ALTER TABLE dbo.ims_subproduct
+      ADD COLUMN IF NOT EXISTS offer_end_at TIMESTAMPTZ;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS show_in_nav BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE dbo.tbl_categorygroupmaster
