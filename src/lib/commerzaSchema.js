@@ -1,5 +1,6 @@
 'use strict';
 const db = require('../db');
+const { hashStaffPassword } = require('./staffPassword');
 
 let initialized = false;
 
@@ -431,6 +432,153 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_shop_details ADD COLUMN IF NOT EXISTS kyc_all_status VARCHAR(20) NOT NULL DEFAULT 'PENDING';
     ALTER TABLE dbo.commerza_shop_details ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMP;
     ALTER TABLE dbo.commerza_shop_details ADD COLUMN IF NOT EXISTS kyc_remark TEXT NOT NULL DEFAULT '';
+
+    -- ---- Franchise Courier Hub & Territory Operations ----
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchises (
+      id SERIAL PRIMARY KEY,
+      code VARCHAR(30) UNIQUE NOT NULL,
+      name VARCHAR(150) NOT NULL,
+      tier VARCHAR(40) NOT NULL DEFAULT 'Town',
+      status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+      owner_name VARCHAR(150) NOT NULL DEFAULT '',
+      phone VARCHAR(30) NOT NULL DEFAULT '',
+      email VARCHAR(150) NOT NULL DEFAULT '',
+      counter_address TEXT NOT NULL DEFAULT '',
+      place VARCHAR(200) NOT NULL DEFAULT '',
+      pincode VARCHAR(20) NOT NULL DEFAULT '',
+      facility_name VARCHAR(180) NOT NULL DEFAULT '',
+      quick_delivery_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      commission_rate NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+      password_hash VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS parent_franchise_id INTEGER REFERENCES dbo.commerza_franchises(id) ON DELETE SET NULL;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS state_name VARCHAR(100) NOT NULL DEFAULT 'Kerala';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS zone_name VARCHAR(100) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS district_name VARCHAR(100) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS member_regno BIGINT;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS requested_pincode VARCHAR(20) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_name VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS payment_status VARCHAR(30) NOT NULL DEFAULT 'admin_issued';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) NOT NULL DEFAULT 'approved';
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP;
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_packages (
+      id SERIAL PRIMARY KEY,
+      code VARCHAR(40) UNIQUE NOT NULL,
+      name VARCHAR(120) NOT NULL,
+      price NUMERIC(12,2) NOT NULL DEFAULT 15000,
+      commission_rate NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+      quick_delivery_included BOOLEAN NOT NULL DEFAULT FALSE,
+      description TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_pincodes (
+      id SERIAL PRIMARY KEY,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      pincode VARCHAR(20) NOT NULL,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      UNIQUE (franchise_id, pincode)
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_agents (
+      id SERIAL PRIMARY KEY,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      name VARCHAR(150) NOT NULL,
+      phone VARCHAR(30) NOT NULL DEFAULT '',
+      vehicle_no VARCHAR(40) NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_shipments (
+      id SERIAL PRIMARY KEY,
+      awb VARCHAR(40) UNIQUE NOT NULL,
+      order_id INTEGER REFERENCES dbo.commerza_orders(id) ON DELETE SET NULL,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      booking_source VARCHAR(40) NOT NULL DEFAULT 'walk_in',
+      payment_mode VARCHAR(20) NOT NULL DEFAULT 'prepaid',
+      sender_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      receiver_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      origin_pincode VARCHAR(20) NOT NULL DEFAULT '',
+      dest_pincode VARCHAR(20) NOT NULL DEFAULT '',
+      pieces INTEGER NOT NULL DEFAULT 1,
+      actual_weight_kg NUMERIC(8,3) NOT NULL DEFAULT 0.5,
+      volumetric_weight_kg NUMERIC(8,3) NOT NULL DEFAULT 0,
+      chargeable_weight_kg NUMERIC(8,3) NOT NULL DEFAULT 0.5,
+      declared_value NUMERIC(12,2) NOT NULL DEFAULT 0,
+      contents VARCHAR(200) NOT NULL DEFAULT '',
+      order_ref VARCHAR(80) NOT NULL DEFAULT '',
+      is_fragile BOOLEAN NOT NULL DEFAULT FALSE,
+      freight_amount NUMERIC(10,2) NOT NULL DEFAULT 0,
+      cod_amount NUMERIC(10,2) NOT NULL DEFAULT 0,
+      paid_by VARCHAR(30) NOT NULL DEFAULT 'unpaid',
+      amount_collected NUMERIC(10,2) NOT NULL DEFAULT 0,
+      payment_ref VARCHAR(100) NOT NULL DEFAULT '',
+      cod_status VARCHAR(30) NOT NULL DEFAULT 'none',
+      agent_id INTEGER REFERENCES dbo.commerza_franchise_agents(id) ON DELETE SET NULL,
+      edd DATE,
+      status VARCHAR(30) NOT NULL DEFAULT 'booked',
+      is_quick BOOLEAN NOT NULL DEFAULT FALSE,
+      commission_amount NUMERIC(10,2) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_pickups (
+      id SERIAL PRIMARY KEY,
+      pickup_code VARCHAR(40) UNIQUE NOT NULL,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      shipment_id INTEGER REFERENCES dbo.commerza_franchise_shipments(id) ON DELETE SET NULL,
+      seller_name VARCHAR(150) NOT NULL DEFAULT '',
+      contact_phone VARCHAR(30) NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      pincode VARCHAR(20) NOT NULL DEFAULT '',
+      slot VARCHAR(60) NOT NULL DEFAULT 'Any time',
+      pickup_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      agent_id INTEGER REFERENCES dbo.commerza_franchise_agents(id) ON DELETE SET NULL,
+      expected_pieces INTEGER NOT NULL DEFAULT 1,
+      collected_pieces INTEGER NOT NULL DEFAULT 0,
+      status VARCHAR(30) NOT NULL DEFAULT 'REQUESTED',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_bags (
+      id SERIAL PRIMARY KEY,
+      bag_code VARCHAR(40) UNIQUE NOT NULL,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      direction VARCHAR(20) NOT NULL DEFAULT 'outbound',
+      from_hub VARCHAR(150) NOT NULL DEFAULT '',
+      to_hub VARCHAR(150) NOT NULL DEFAULT '',
+      vehicle_no VARCHAR(50) NOT NULL DEFAULT '',
+      seal_no VARCHAR(50) NOT NULL DEFAULT '',
+      discrepancy_note TEXT NOT NULL DEFAULT '',
+      status VARCHAR(30) NOT NULL DEFAULT 'OPEN',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_bag_items (
+      id SERIAL PRIMARY KEY,
+      bag_id INTEGER NOT NULL REFERENCES dbo.commerza_franchise_bags(id) ON DELETE CASCADE,
+      shipment_id INTEGER NOT NULL REFERENCES dbo.commerza_franchise_shipments(id) ON DELETE CASCADE,
+      UNIQUE (bag_id, shipment_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_cod_remittances (
+      id SERIAL PRIMARY KEY,
+      franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      reference_no VARCHAR(120) NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      remitted_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
   `;
   await db.query('shopping', sql);
 
@@ -687,6 +835,143 @@ async function ensureCommerzaSchema() {
       ).catch(() => { });
     }
   }
+  // Seed starter demo Franchise (FRN0011) if empty
+  const frCount = await db.scalar('shopping', 'SELECT COUNT(*)::int FROM dbo.commerza_franchises');
+  if (!frCount || frCount === 0) {
+    const pwHash = hashStaffPassword('Password@123');
+    const fr = await db.queryOne(
+      'shopping',
+      `INSERT INTO dbo.commerza_franchises
+        (code, name, tier, status, owner_name, phone, email, counter_address, place, pincode, facility_name, quick_delivery_enabled, commission_rate, password_hash)
+       VALUES
+        ('FRN0011', 'FR Like Valanchery', 'Town', 'ACTIVE', 'Husna', '8113840750', 'valanchery@commerzaa.com',
+         'Opp: Valanchery Post Office, Calicut road', 'Valanchery, Tirur, Malappuram, Kerala', '676552',
+         'FR Like Valanchery Delivery Centre', false, 10.00, @pwHash)
+       RETURNING id`,
+      { pwHash }
+    );
+    if (fr?.id) {
+      await db.query(
+        'shopping',
+        `INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@fid, '676552'), (@fid, '676519') ON CONFLICT DO NOTHING`,
+        { fid: fr.id }
+      );
+      const ag = await db.queryOne(
+        'shopping',
+        `INSERT INTO dbo.commerza_franchise_agents (franchise_id, name, phone, vehicle_no)
+         VALUES (@fid, 'Saleem', '9847011223', 'KL-55-AB-1234') RETURNING id`,
+        { fid: fr.id }
+      );
+      const sh1 = await db.queryOne(
+        'shopping',
+        `INSERT INTO dbo.commerza_franchise_shipments
+          (awb, franchise_id, booking_source, payment_mode, sender_json, receiver_json, origin_pincode, dest_pincode,
+           pieces, actual_weight_kg, chargeable_weight_kg, declared_value, contents, freight_amount, cod_amount, status, edd)
+         VALUES
+          ('CG260928944443', @fid, 'seller', 'prepaid',
+           '{"name":"Saleem Store","phone":"8589944496","address":"Opp: Valanchery Post Office, Calicut road"}'::jsonb,
+           '{"name":"Husna","phone":"8113840750","address":"233/18, Kavumpuram, Near High School"}'::jsonb,
+           '676552', '676552', 1, 0.5, 0.5, 650, 'Herbal Care Pack', 60, 0, 'picked_up', CURRENT_DATE + 2)
+         RETURNING id`,
+        { fid: fr.id }
+      );
+      const sh2 = await db.queryOne(
+        'shopping',
+        `INSERT INTO dbo.commerza_franchise_shipments
+          (awb, franchise_id, booking_source, payment_mode, sender_json, receiver_json, origin_pincode, dest_pincode,
+           pieces, actual_weight_kg, chargeable_weight_kg, declared_value, contents, freight_amount, cod_amount, status, edd, is_quick)
+         VALUES
+          ('CG260928761765', @fid, 'seller', 'cod',
+           '{"name":"Deepthi","phone":"9544230118","address":"Valanchery, Moochikkal, Malappuram"}'::jsonb,
+           '{"name":"Najiya","phone":"9895112233","address":"12345, Moochikkal, Valanchery"}'::jsonb,
+           '676552', '676552', 1, 0.8, 0.8, 1200, 'Grocery Box', 75, 1200, 'booked', CURRENT_DATE, true)
+         RETURNING id`,
+        { fid: fr.id }
+      );
+      if (sh1?.id) {
+        await db.query(
+          'shopping',
+          `INSERT INTO dbo.commerza_franchise_pickups
+            (pickup_code, franchise_id, shipment_id, seller_name, contact_phone, address, pincode, slot, agent_id, expected_pieces, collected_pieces, status)
+           VALUES
+            ('PK26092841875', @fid, @sh1, 'Saleem Store', '8589944496', 'Opp: Valanchery Post Office, Calicut road, Valanchery', '676552', 'Any time', @ag, 1, 1, 'COMPLETED')`,
+          { fid: fr.id, sh1: sh1.id, ag: ag?.id || null }
+        );
+      }
+      if (sh2?.id) {
+        await db.query(
+          'shopping',
+          `INSERT INTO dbo.commerza_franchise_pickups
+            (pickup_code, franchise_id, shipment_id, seller_name, contact_phone, address, pincode, slot, expected_pieces, collected_pieces, status)
+           VALUES
+            ('PK26092807871', @fid, @sh2, 'Deepthi', '9544230118', 'Valanchery, Moochikkal, Valanchery, Malappuram', '676552', 'Any time', 1, 0, 'REQUESTED')`,
+          { fid: fr.id, sh2: sh2.id }
+        );
+      }
+    }
+  }
+
+  // Seed starter Kerala State -> Zonal -> District hierarchy and link FRN0011
+  const stateExists = await db.scalar('shopping', "SELECT 1 FROM dbo.commerza_franchises WHERE tier = 'State' LIMIT 1");
+  if (!stateExists) {
+    const pwHash = hashStaffPassword('Password@123');
+    const st = await db.queryOne(
+      'shopping',
+      `INSERT INTO dbo.commerza_franchises
+        (code, name, tier, status, place, state_name, facility_name, commission_rate, password_hash)
+       VALUES
+        ('FR-KL', 'Kerala State Franchise', 'State', 'ACTIVE', 'Kerala', 'Kerala', 'Kerala State HQ', 2.00, @pwHash)
+       ON CONFLICT (code) DO UPDATE SET tier = 'State', state_name = 'Kerala'
+       RETURNING id`,
+      { pwHash }
+    );
+    const zn = await db.queryOne(
+      'shopping',
+      `INSERT INTO dbo.commerza_franchises
+        (code, name, tier, status, parent_franchise_id, place, state_name, zone_name, facility_name, commission_rate, password_hash)
+       VALUES
+        ('FRZ-KL-N', 'North Kerala Zonal Hub', 'Zonal', 'ACTIVE', @pid, 'Malappuram & Kozhikode Zone', 'Kerala', 'North Kerala', 'North Kerala Zonal Hub', 3.00, @pwHash)
+       ON CONFLICT (code) DO UPDATE SET parent_franchise_id = @pid, tier = 'Zonal', zone_name = 'North Kerala'
+       RETURNING id`,
+      { pid: st?.id || null, pwHash }
+    );
+    const dist = await db.queryOne(
+      'shopping',
+      `INSERT INTO dbo.commerza_franchises
+        (code, name, tier, status, parent_franchise_id, place, state_name, zone_name, district_name, facility_name, commission_rate, password_hash)
+       VALUES
+        ('FRD-MLP', 'Malappuram District Hub', 'District', 'ACTIVE', @pid, 'Malappuram, Kerala', 'Kerala', 'North Kerala', 'Malappuram', 'Malappuram District Hub', 5.00, @pwHash)
+       ON CONFLICT (code) DO UPDATE SET parent_franchise_id = @pid, tier = 'District', district_name = 'Malappuram'
+       RETURNING id`,
+      { pid: zn?.id || null, pwHash }
+    );
+    if (dist?.id) {
+      await db.exec(
+        'shopping',
+        `UPDATE dbo.commerza_franchises
+         SET parent_franchise_id = COALESCE(parent_franchise_id, @did),
+             state_name = COALESCE(NULLIF(state_name, ''), 'Kerala'),
+             zone_name = COALESCE(NULLIF(zone_name, ''), 'North Kerala'),
+             district_name = COALESCE(NULLIF(district_name, ''), 'Malappuram')
+         WHERE code = 'FRN0011'`,
+        { did: dist.id }
+      );
+    }
+  }
+
+  // Seed Town Franchise packages if empty
+  const frPkgCount = await db.scalar('shopping', 'SELECT COUNT(*)::int FROM dbo.commerza_franchise_packages');
+  if (!frPkgCount || frPkgCount === 0) {
+    await db.query(
+      'shopping',
+      `INSERT INTO dbo.commerza_franchise_packages (code, name, price, commission_rate, quick_delivery_included, description)
+       VALUES
+        ('TOWN_STD', 'Town Franchise Standard', 15000, 10.00, false, 'Manage Prime Sellers by category, Shops, Pickups & COD in your assigned Town pincode.'),
+        ('TOWN_PRO', 'Town Franchise Pro + Quick', 25000, 12.00, true, 'Includes Quick Delivery dispatch, Prime Seller trade-table meetings & priority hub support.')
+       ON CONFLICT (code) DO NOTHING`
+    );
+  }
+
   initialized = true;
 }
 

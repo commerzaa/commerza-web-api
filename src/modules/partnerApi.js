@@ -14,6 +14,7 @@ const {
   PRIME_LEVELS, ensurePrimeMeetingSchema, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
 } = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
+const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
 const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
@@ -2769,6 +2770,11 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
     );
     if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
       await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
+    }
+    if (row) {
+      await routeOrderToTerritoryFranchise(row, storeQuote).catch((e) =>
+        console.error('routeOrderToTerritoryFranchise:', e.message)
+      );
     }
     createdOrders.push({
       ...row,

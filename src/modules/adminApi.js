@@ -1140,7 +1140,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
     DB,
     'UPDATE commerza_product_meta SET reject_remark = @remark, updated_at = NOW() WHERE sprid = ANY(@ids::bigint[])',
     { remark: cleanRemark, ids: targetIds }
-  ).catch(() => {});
+  ).catch(() => { });
 
   res.json({
     status: 'true',
@@ -2575,6 +2575,788 @@ router.delete('/api/admin/category-attributes/:id', ...guard, asyncHandler(async
   const id = parseInt(req.params.id, 10);
   await db.exec(DB, 'DELETE FROM commerza_category_attributes WHERE id = @id', { id });
   res.json({ status: 'true', message: 'Attribute template deleted' });
+}));
+
+// ---- Admin Franchise Hub & Courier Operations ------------------------------------------------
+function genFrCode(prefix) {
+  const d = new Date();
+  const y = String(d.getFullYear()).slice(-2);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const rand = Math.floor(100000 + Math.random() * 900000);
+  return `${prefix}${y}${m}${day}${rand}`;
+}
+
+router.get('/api/admin/franchises', ...guard, asyncHandler(async (_req, res) => {
+  await ensureCommerzaSchema();
+  const rows = await db.query(
+    DB,
+    `SELECT f.id, f.code, f.name, f.tier, f.status, f.parent_franchise_id,
+            p.code AS parent_code, p.name AS parent_name,
+            f.state_name, f.zone_name, f.district_name,
+            f.member_regno, f.requested_pincode, f.package_name, f.package_amount,
+            f.payment_status, f.approval_status, f.approved_at,
+            f.owner_name, f.phone, f.email,
+            f.counter_address, f.place, f.pincode, f.facility_name,
+            f.quick_delivery_enabled, f.commission_rate, f.created_at,
+            COALESCE(
+              (SELECT array_agg(fp.pincode ORDER BY fp.pincode)
+               FROM dbo.commerza_franchise_pincodes fp
+               WHERE fp.franchise_id = f.id AND fp.is_active = true),
+              ARRAY[]::text[]
+            ) AS extra_pincodes,
+            (SELECT COUNT(*)::int FROM dbo.commerza_franchise_shipments s WHERE s.franchise_id = f.id) AS shipment_count,
+            (SELECT COUNT(*)::int FROM dbo.commerza_franchise_pickups pk WHERE pk.franchise_id = f.id AND pk.status = 'REQUESTED') AS pending_pickups
+     FROM dbo.commerza_franchises f
+     LEFT JOIN dbo.commerza_franchises p ON p.id = f.parent_franchise_id
+     ORDER BY CASE f.tier WHEN 'State' THEN 1 WHEN 'Zonal' THEN 2 WHEN 'District' THEN 3 WHEN 'Hub' THEN 4 ELSE 5 END, f.id ASC`
+  );
+  res.json({ status: 'true', franchises: rows });
+}));
+
+router.post('/api/admin/franchises', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const b = req.body || {};
+  const code = String(b.code || '').trim().toUpperCase();
+  const name = String(b.name || '').trim();
+  if (!code || !name) {
+    return res.status(400).json({ status: 'false', message: 'Franchise code and name are required' });
+  }
+  const pwHash = hashStaffPassword(String(b.password || 'Password@123'));
+  const fr = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchises
+      (code, name, tier, status, parent_franchise_id, state_name, zone_name, district_name,
+       owner_name, phone, email, counter_address, place, pincode,
+       facility_name, quick_delivery_enabled, commission_rate, password_hash)
+     VALUES
+      (@code, @name, @tier, 'ACTIVE', @parentId, @stateName, @zoneName, @distName,
+       @owner, @phone, @email, @addr, @place, @pin,
+       @facility, @quick, @comm, @pwHash)
+     RETURNING id, code, name, tier, status, parent_franchise_id, state_name, zone_name, district_name, owner_name, phone, email, counter_address, place, pincode, facility_name, quick_delivery_enabled, commission_rate`,
+    {
+      code,
+      name,
+      tier: String(b.tier || 'Town'),
+      parentId: b.parent_franchise_id ? parseInt(b.parent_franchise_id, 10) : null,
+      stateName: String(b.state_name || 'Kerala').trim(),
+      zoneName: String(b.zone_name || '').trim(),
+      distName: String(b.district_name || '').trim(),
+      owner: String(b.owner_name || ''),
+      phone: String(b.phone || ''),
+      email: String(b.email || ''),
+      addr: String(b.counter_address || ''),
+      place: String(b.place || ''),
+      pin: String(b.pincode || '').trim(),
+      facility: String(b.facility_name || `${name} Delivery Centre`),
+      quick: Boolean(b.quick_delivery_enabled),
+      comm: Number(b.commission_rate ?? 10),
+      pwHash,
+    }
+  );
+  const pins = String(b.extra_pincodes || b.pincode || '')
+    .split(/[\s,]+/)
+    .map((x) => x.trim())
+    .filter((x) => /^\d{6}$/.test(x));
+  for (const p of [...new Set(pins)]) {
+    await db.query(
+      DB,
+      'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@fid, @pin) ON CONFLICT DO NOTHING',
+      { fid: fr.id, pin: p }
+    );
+  }
+  res.status(201).json({ status: 'true', franchise: fr });
+}));
+
+router.put('/api/admin/franchises/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  const b = req.body || {};
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_franchises
+     SET name = COALESCE(@name, name),
+         tier = COALESCE(@tier, tier),
+         status = COALESCE(@status, status),
+         parent_franchise_id = CASE WHEN @hasParent THEN @parentId ELSE parent_franchise_id END,
+         state_name = COALESCE(@stateName, state_name),
+         zone_name = COALESCE(@zoneName, zone_name),
+         district_name = COALESCE(@distName, district_name),
+         owner_name = COALESCE(@owner, owner_name),
+         phone = COALESCE(@phone, phone),
+         email = COALESCE(@email, email),
+         counter_address = COALESCE(@addr, counter_address),
+         place = COALESCE(@place, place),
+         pincode = COALESCE(@pin, pincode),
+         facility_name = COALESCE(@facility, facility_name),
+         quick_delivery_enabled = COALESCE(@quick, quick_delivery_enabled),
+         commission_rate = COALESCE(@comm, commission_rate),
+         updated_at = NOW()
+     WHERE id = @id`,
+    {
+      id,
+      name: b.name !== undefined ? String(b.name).trim() : null,
+      tier: b.tier !== undefined ? String(b.tier).trim() : null,
+      status: b.status !== undefined ? String(b.status).toUpperCase() : null,
+      hasParent: b.parent_franchise_id !== undefined,
+      parentId: b.parent_franchise_id ? parseInt(b.parent_franchise_id, 10) : null,
+      stateName: b.state_name !== undefined ? String(b.state_name).trim() : null,
+      zoneName: b.zone_name !== undefined ? String(b.zone_name).trim() : null,
+      distName: b.district_name !== undefined ? String(b.district_name).trim() : null,
+      owner: b.owner_name !== undefined ? String(b.owner_name).trim() : null,
+      phone: b.phone !== undefined ? String(b.phone).trim() : null,
+      email: b.email !== undefined ? String(b.email).trim() : null,
+      addr: b.counter_address !== undefined ? String(b.counter_address).trim() : null,
+      place: b.place !== undefined ? String(b.place).trim() : null,
+      pin: b.pincode !== undefined ? String(b.pincode).trim() : null,
+      facility: b.facility_name !== undefined ? String(b.facility_name).trim() : null,
+      quick: typeof b.quick_delivery_enabled === 'boolean' ? b.quick_delivery_enabled : null,
+      comm: b.commission_rate !== undefined ? Number(b.commission_rate) : null,
+    }
+  );
+  if (b.extra_pincodes !== undefined) {
+    const pins = String(b.extra_pincodes || '')
+      .split(/[\s,]+/)
+      .map((x) => x.trim())
+      .filter((x) => /^\d{6}$/.test(x));
+    await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @id', { id });
+    for (const p of [...new Set(pins)]) {
+      await db.query(
+        DB,
+        'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@id, @pin) ON CONFLICT DO NOTHING',
+        { id, pin: p }
+      );
+    }
+  }
+  res.json({ status: 'true', message: 'Franchise updated' });
+}));
+
+router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  const fr = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE id = @id', { id });
+  if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+
+  const rawPins = String(req.body?.pincodes || fr.requested_pincode || fr.pincode || '')
+    .split(/[\s,]+/)
+    .map((x) => x.trim())
+    .filter((x) => /^\d{6}$/.test(x));
+  const uniquePins = [...new Set(rawPins)];
+  if (uniquePins.length === 0) {
+    return res.status(400).json({ status: 'false', message: 'Provide at least one valid 6-digit pincode to assign to this Town Franchise' });
+  }
+
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_franchises
+     SET status = 'ACTIVE',
+         approval_status = 'approved',
+         approved_at = NOW(),
+         pincode = @primaryPin,
+         updated_at = NOW()
+     WHERE id = @id`,
+    { id, primaryPin: uniquePins[0] }
+  );
+
+  await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @id', { id });
+  for (const pin of uniquePins) {
+    await db.query(
+      DB,
+      'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@id, @pin) ON CONFLICT DO NOTHING',
+      { id, pin }
+    );
+  }
+
+  res.json({
+    status: 'true',
+    message: `Town Franchise ${fr.code} approved & assigned pincode(s): ${uniquePins.join(', ')}`,
+    pincodes: uniquePins,
+  });
+}));
+
+router.post('/api/admin/franchises/:id/reject', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  await db.exec(
+    DB,
+    "UPDATE dbo.commerza_franchises SET status = 'INACTIVE', approval_status = 'rejected', updated_at = NOW() WHERE id = @id",
+    { id }
+  );
+  res.json({ status: 'true', message: 'Town Franchise application rejected' });
+}));
+
+router.get('/api/admin/franchises/:id/overview', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const fr = await db.queryOne(
+    DB,
+    `SELECT id, code, name, tier, status, owner_name, phone, email, counter_address, place, pincode,
+            facility_name, quick_delivery_enabled, commission_rate
+     FROM dbo.commerza_franchises WHERE id = @fid`,
+    { fid }
+  );
+  if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+
+  const pinRows = await db.query(
+    DB,
+    'SELECT pincode FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @fid AND is_active = true ORDER BY pincode',
+    { fid }
+  );
+  const pincodes = [...new Set([fr.pincode, ...pinRows.map((p) => p.pincode)].map((x) => String(x || '').trim()).filter(Boolean))];
+
+  const [
+    shipments,
+    pickups,
+    bags,
+    agents,
+    withAgentsCod,
+    withYouCod,
+    remittedThisMonth,
+    earningsThisMonth,
+    partners,
+  ] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT s.*, a.name AS agent_name
+       FROM dbo.commerza_franchise_shipments s
+       LEFT JOIN dbo.commerza_franchise_agents a ON a.id = s.agent_id
+       WHERE s.franchise_id = @fid
+       ORDER BY s.created_at DESC LIMIT 150`,
+      { fid }
+    ),
+    db.query(
+      DB,
+      `SELECT p.*, a.name AS agent_name, s.awb
+       FROM dbo.commerza_franchise_pickups p
+       LEFT JOIN dbo.commerza_franchise_agents a ON a.id = p.agent_id
+       LEFT JOIN dbo.commerza_franchise_shipments s ON s.id = p.shipment_id
+       WHERE p.franchise_id = @fid
+       ORDER BY p.created_at DESC LIMIT 150`,
+      { fid }
+    ),
+    db.query(
+      DB,
+      `SELECT b.*, (SELECT COUNT(*)::int FROM dbo.commerza_franchise_bag_items bi WHERE bi.bag_id = b.id) AS item_count
+       FROM dbo.commerza_franchise_bags b
+       WHERE b.franchise_id = @fid
+       ORDER BY b.created_at DESC LIMIT 100`,
+      { fid }
+    ),
+    db.query(DB, 'SELECT * FROM dbo.commerza_franchise_agents WHERE franchise_id = @fid ORDER BY name ASC', { fid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(cod_amount), 0)::numeric(12,2) FROM dbo.commerza_franchise_shipments WHERE franchise_id = @fid AND payment_mode = 'cod' AND cod_status = 'with_agent'", { fid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(cod_amount), 0)::numeric(12,2) FROM dbo.commerza_franchise_shipments WHERE franchise_id = @fid AND payment_mode = 'cod' AND cod_status = 'with_franchise'", { fid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(amount), 0)::numeric(12,2) FROM dbo.commerza_franchise_cod_remittances WHERE franchise_id = @fid AND date_trunc('month', remitted_at) = date_trunc('month', NOW())", { fid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(commission_amount), 0)::numeric(12,2) FROM dbo.commerza_franchise_shipments WHERE franchise_id = @fid AND status = 'delivered' AND date_trunc('month', updated_at) = date_trunc('month', NOW())", { fid }),
+    pincodes.length > 0
+      ? db.query(
+        DB,
+        `SELECT pm.pmid, pm.companyname,
+                  COALESCE(NULLIF(pm.seller_name, ''), '') AS contactperson,
+                  COALESCE(NULLIF(pm.mobileno, ''), pm.seller_contactno, '') AS mobileno,
+                  pm.address, pm.pincode, COALESCE(sd.city, pm.city, '') AS city,
+                  COALESCE(pm.active, true) AS active,
+                  (SELECT COUNT(*)::int FROM dbo.ims_masterproduct mp WHERE mp.companyid = pm.pmid) AS product_count,
+                  (SELECT COUNT(*)::int FROM dbo.commerza_orders o WHERE o.pmid = pm.pmid) AS order_count
+           FROM dbo.portal_master pm
+           LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+           WHERE TRIM(COALESCE(pm.pincode, '')) = ANY(@pincodes::text[])
+           ORDER BY pm.companyname ASC`,
+        { pincodes }
+      )
+      : Promise.resolve([]),
+  ]);
+
+  const kpis = {
+    pendingPickups: pickups.filter((p) => p.status === 'REQUESTED').length,
+    inHand: shipments.filter((s) => ['picked_up', 'in_hub'].includes(s.status)).length,
+    outForDelivery: shipments.filter((s) => s.status === 'out_for_delivery').length,
+    deliveredToday: shipments.filter((s) => s.status === 'delivered' && String(s.updated_at || '').slice(0, 10) === new Date().toISOString().slice(0, 10)).length,
+    ndr: shipments.filter((s) => s.status === 'ndr').length,
+    openBags: bags.filter((b) => b.status === 'OPEN').length,
+    activeAgents: agents.filter((a) => a.is_active).length,
+    bookedThisMonth: shipments.length,
+  };
+
+  res.json({
+    status: 'true',
+    franchise: fr,
+    pincodes,
+    kpis,
+    codPosition: {
+      withAgents: Number(withAgentsCod || 0),
+      withYou: Number(withYouCod || 0),
+      remittedThisMonth: Number(remittedThisMonth || 0),
+    },
+    earningsThisMonth: Number(earningsThisMonth || 0),
+    shipments,
+    pickups,
+    bags,
+    agents,
+    partners,
+  });
+}));
+
+router.post('/api/admin/franchises/:id/bookings', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const b = req.body || {};
+  const fr = await db.queryOne(DB, 'SELECT pincode, commission_rate FROM dbo.commerza_franchises WHERE id = @fid', { fid });
+  if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+
+  const actualKg = Math.max(0.1, Number(b.actualWeightKg || 0.5));
+  const len = Number(b.lengthCm || 0);
+  const br = Number(b.breadthCm || 0);
+  const ht = Number(b.heightCm || 0);
+  const volKg = len > 0 && br > 0 && ht > 0 ? Number(((len * br * ht) / 5000).toFixed(3)) : 0;
+  const chargeableKg = Math.max(actualKg, volKg);
+  const paymentMode = String(b.paymentMode || 'prepaid').toLowerCase() === 'cod' ? 'cod' : 'prepaid';
+  const codAmount = paymentMode === 'cod' ? Math.max(0, Number(b.codAmount || b.declaredValue || 0)) : 0;
+  const freightAmount = Number((Math.max(50, chargeableKg * 60) + (paymentMode === 'cod' ? 25 : 0)).toFixed(2));
+  const commissionAmount = Number(((freightAmount * Number(fr.commission_rate || 10)) / 100).toFixed(2));
+  const awb = genFrCode('CG');
+  const edd = new Date();
+  edd.setDate(edd.getDate() + 3);
+
+  const shipment = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchise_shipments
+      (awb, franchise_id, booking_source, payment_mode, sender_json, receiver_json, origin_pincode, dest_pincode,
+       pieces, actual_weight_kg, volumetric_weight_kg, chargeable_weight_kg, declared_value, contents,
+       is_fragile, freight_amount, cod_amount, status, edd, commission_amount)
+     VALUES
+      (@awb, @fid, @src, @mode, @sender::jsonb, @receiver::jsonb, @orig, @dest,
+       @pieces, @act, @vol, @chg, @decl, @contents, @fragile, @freight, @cod, 'booked', @edd, @comm)
+     RETURNING *`,
+    {
+      awb, fid, src: String(b.bookingSource || 'walk_in'), mode: paymentMode,
+      sender: JSON.stringify(b.sender || {}), receiver: JSON.stringify(b.receiver || {}),
+      orig: String(b.sender?.pincode || fr.pincode || ''), dest: String(b.receiver?.pincode || ''),
+      pieces: Math.max(1, parseInt(b.pieces || 1, 10) || 1),
+      act: actualKg, vol: volKg, chg: chargeableKg, decl: Number(b.declaredValue || 0),
+      contents: String(b.contents || ''), fragile: Boolean(b.isFragile),
+      freight: freightAmount, cod: codAmount, edd: edd.toISOString().slice(0, 10), comm: commissionAmount,
+    }
+  );
+  res.json({ status: 'true', shipment, message: `Booking created (${awb})` });
+}));
+
+router.post('/api/admin/franchises/:id/shipments/:sid/status', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const sid = parseInt(req.params.sid, 10) || 0;
+  const { status, agentId } = req.body || {};
+  const nextStatus = String(status || '').toLowerCase();
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_franchise_shipments
+     SET status = @status,
+         agent_id = COALESCE(@agentId, agent_id),
+         cod_status = CASE WHEN payment_mode = 'cod' AND @status = 'delivered' THEN 'with_agent' ELSE cod_status END,
+         updated_at = NOW()
+     WHERE id = @sid AND franchise_id = @fid RETURNING *`,
+    { sid, fid, status: nextStatus, agentId: agentId ? parseInt(agentId, 10) : null }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Shipment not found' });
+  res.json({ status: 'true', shipment: updated });
+}));
+
+router.post('/api/admin/franchises/:id/pickups', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const b = req.body || {};
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchise_pickups
+      (pickup_code, franchise_id, seller_name, contact_phone, address, pincode, slot, expected_pieces)
+     VALUES (@code, @fid, @seller, @phone, @addr, @pin, @slot, @pieces) RETURNING *`,
+    {
+      code: genFrCode('PK'), fid,
+      seller: String(b.seller_name || '').trim(), phone: String(b.contact_phone || '').trim(),
+      addr: String(b.address || '').trim(), pin: String(b.pincode || '').trim(),
+      slot: String(b.slot || 'Any time'), pieces: Math.max(1, parseInt(b.expected_pieces || 1, 10) || 1),
+    }
+  );
+  res.json({ status: 'true', pickup: row });
+}));
+
+router.post('/api/admin/franchises/:id/pickups/:pid/action', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const pid = parseInt(req.params.pid, 10) || 0;
+  const { agentId, status, collectedPieces } = req.body || {};
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_franchise_pickups
+     SET agent_id = COALESCE(@agentId, agent_id),
+         status = COALESCE(@status, status),
+         collected_pieces = COALESCE(@collected, collected_pieces),
+         updated_at = NOW()
+     WHERE id = @pid AND franchise_id = @fid RETURNING *`,
+    {
+      pid, fid,
+      agentId: agentId ? parseInt(agentId, 10) : null,
+      status: status ? String(status).toUpperCase() : null,
+      collected: collectedPieces !== undefined ? parseInt(collectedPieces, 10) : null,
+    }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Pickup not found' });
+  if (updated.status === 'COMPLETED' && updated.shipment_id) {
+    await db.exec(
+      DB,
+      `UPDATE dbo.commerza_franchise_shipments
+       SET status = CASE WHEN status = 'booked' THEN 'picked_up' ELSE status END,
+           agent_id = COALESCE(@agentId, agent_id),
+           updated_at = NOW()
+       WHERE id = @sid AND franchise_id = @fid`,
+      { sid: updated.shipment_id, fid, agentId: updated.agent_id || null }
+    );
+  }
+  res.json({ status: 'true', pickup: updated });
+}));
+
+router.post('/api/admin/franchises/:id/bags', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const b = req.body || {};
+  const bag = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchise_bags (bag_code, franchise_id, direction, from_hub, to_hub, vehicle_no, status)
+     VALUES (@code, @fid, @dir, @fromHub, @toHub, @veh, 'OPEN') RETURNING *`,
+    {
+      code: genFrCode('BAG'), fid, dir: String(b.direction || 'outbound'),
+      fromHub: String(b.from_hub || ''), toHub: String(b.to_hub || ''), veh: String(b.vehicle_no || ''),
+    }
+  );
+  res.json({ status: 'true', bag });
+}));
+
+router.post('/api/admin/franchises/:id/bags/:bid/status', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const bid = parseInt(req.params.bid, 10) || 0;
+  const { status } = req.body || {};
+  const updated = await db.queryOne(
+    DB,
+    'UPDATE dbo.commerza_franchise_bags SET status = @status, updated_at = NOW() WHERE id = @bid AND franchise_id = @fid RETURNING *',
+    { bid, fid, status: String(status || 'OPEN').toUpperCase() }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  res.json({ status: 'true', bag: updated });
+}));
+
+router.post('/api/admin/franchises/:id/agents', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const { name, phone = '', vehicle_no = '' } = req.body || {};
+  if (!String(name || '').trim()) return res.status(400).json({ status: 'false', message: 'Agent name is required' });
+  const agent = await db.queryOne(
+    DB,
+    'INSERT INTO dbo.commerza_franchise_agents (franchise_id, name, phone, vehicle_no) VALUES (@fid, @name, @phone, @veh) RETURNING *',
+    { fid, name: String(name).trim(), phone: String(phone).trim(), veh: String(vehicle_no).trim() }
+  );
+  res.json({ status: 'true', agent });
+}));
+
+router.post('/api/admin/franchises/:id/cod/remit', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = parseInt(req.params.id, 10) || 0;
+  const amount = Number(req.body?.amount || 0);
+  if (!(amount > 0)) return res.status(400).json({ status: 'false', message: 'Amount must be > 0' });
+  const row = await db.queryOne(
+    DB,
+    'INSERT INTO dbo.commerza_franchise_cod_remittances (franchise_id, amount, reference_no, notes) VALUES (@fid, @amt, @ref, @notes) RETURNING *',
+    { fid, amt: amount, ref: String(req.body?.reference_no || ''), notes: String(req.body?.notes || '') }
+  );
+  res.json({ status: 'true', remittance: row });
+}));
+
+// ---- Website Manager: All Customer Orders & Logged-In Customers ----------------------------
+router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const q = String(req.query.q || '').trim();
+  const status = String(req.query.status || 'all').trim().toLowerCase();
+  const deliveryMethod = String(req.query.deliveryMethod || 'all').trim().toLowerCase();
+  const paymentStatus = String(req.query.paymentStatus || 'all').trim().toLowerCase();
+  const from = String(req.query.from || '').trim();
+  const to = String(req.query.to || '').trim();
+  const franchiseOnly = String(req.query.franchiseOnly || 'false') === 'true';
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+  const offset = (page - 1) * limit;
+
+  const conds = ['1=1'];
+  const params = { limit, offset };
+
+  if (status && status !== 'all') {
+    conds.push('LOWER(COALESCE(o.fulfillment_status, \'\')) = @status');
+    params.status = status;
+  }
+  if (deliveryMethod && deliveryMethod !== 'all') {
+    conds.push('LOWER(COALESCE(o.delivery_method, \'\')) = @deliveryMethod');
+    params.deliveryMethod = deliveryMethod;
+  }
+  if (paymentStatus && paymentStatus !== 'all') {
+    conds.push('LOWER(COALESCE(o.payment_status, \'\')) = @paymentStatus');
+    params.paymentStatus = paymentStatus;
+  }
+  if (from) {
+    conds.push('o.created_at::date >= @from::date');
+    params.from = from;
+  }
+  if (to) {
+    conds.push('o.created_at::date <= @to::date');
+    params.to = to;
+  }
+  if (q) {
+    conds.push(`(
+      o.order_number ILIKE @q
+      OR o.customer_name ILIKE @q
+      OR o.customer_phone ILIKE @q
+      OR o.customer_email ILIKE @q
+      OR o.delivery_pincode ILIKE @q
+      OR COALESCE(pm.companyname, '') ILIKE @q
+      OR COALESCE(fs.awb, '') ILIKE @q
+    )`);
+    params.q = `%${q}%`;
+  }
+  if (franchiseOnly) {
+    conds.push('(fs.id IS NOT NULL OR tf.id IS NOT NULL)');
+  }
+
+  const fromSql = `
+    FROM dbo.commerza_orders o
+    LEFT JOIN dbo.portal_master pm ON pm.pmid = o.pmid
+    LEFT JOIN dbo.commerza_franchise_shipments fs ON fs.order_id = o.id
+    LEFT JOIN dbo.commerza_franchises f ON f.id = fs.franchise_id
+    LEFT JOIN LATERAL (
+      SELECT f2.id, f2.code, f2.name
+      FROM dbo.commerza_franchises f2
+      LEFT JOIN dbo.commerza_franchise_pincodes fp2 ON fp2.franchise_id = f2.id AND fp2.is_active = true
+      WHERE UPPER(f2.status) = 'ACTIVE'
+        AND (fp2.pincode = TRIM(COALESCE(pm.pincode, '')) OR f2.pincode = TRIM(COALESCE(pm.pincode, '')))
+      LIMIT 1
+    ) tf ON true
+    WHERE ${conds.join(' AND ')}
+  `;
+
+  const [total, orders] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int ${fromSql}`, params),
+    db.query(
+      DB,
+      `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
+              o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee,
+              o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
+              o.items_json, o.created_at,
+              COALESCE(pm.companyname, 'Commerzaa Store') AS shop_name,
+              COALESCE(pm.pincode, '') AS shop_pincode,
+              fs.awb AS franchise_awb,
+              fs.status AS franchise_shipment_status,
+              COALESCE(f.code, tf.code, '') AS franchise_code,
+              COALESCE(f.name, tf.name, '') AS franchise_name
+       ${fromSql}
+       ORDER BY o.created_at DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+  ]);
+
+  res.json({
+    status: 'true',
+    orders,
+    pagination: { page, limit, total: total || 0, totalPages: Math.max(1, Math.ceil((total || 0) / limit)) },
+  });
+}));
+
+router.get('/api/admin/website/customers', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const q = String(req.query.q || '').trim();
+  const onlineOnly = String(req.query.onlineOnly || 'false') === 'true';
+  const cityPin = String(req.query.cityPin || '').trim();
+  const hasOrders = String(req.query.hasOrders || 'all').trim().toLowerCase();
+  const from = String(req.query.from || '').trim();
+  const to = String(req.query.to || '').trim();
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
+  const offset = (page - 1) * limit;
+
+  const conds = ['1=1'];
+  const params = { limit, offset };
+  if (q) {
+    conds.push(`(
+      COALESCE(c.fname, '') ILIKE @q
+      OR COALESCE(c.lname, '') ILIKE @q
+      OR COALESCE(c.phone, '') ILIKE @q
+      OR COALESCE(c.emailid, '') ILIKE @q
+      OR COALESCE(c.username, '') ILIKE @q
+    )`);
+    params.q = `%${q}%`;
+  }
+  if (onlineOnly) {
+    conds.push('COALESCE(lh.active_sessions, 0) > 0');
+  }
+  if (cityPin) {
+    conds.push('(COALESCE(addr.default_pincode, \'\') ILIKE @cityPin OR COALESCE(addr.default_city, \'\') ILIKE @cityPin)');
+    params.cityPin = `%${cityPin}%`;
+  }
+  if (hasOrders === 'with_orders') {
+    conds.push('COALESCE(ord.order_count, 0) > 0');
+  } else if (hasOrders === 'no_orders') {
+    conds.push('COALESCE(ord.order_count, 0) = 0');
+  }
+  if (from) {
+    conds.push('c.doc::date >= @from::date');
+    params.from = from;
+  }
+  if (to) {
+    conds.push('c.doc::date <= @to::date');
+    params.to = to;
+  }
+
+  const fromSql = `
+    FROM dbo.tbl_customerlogin c
+    LEFT JOIN LATERAL (
+      SELECT MAX(h.date) AS last_login_at,
+             MAX(h.ipaddress) AS last_ip,
+             COUNT(*) FILTER (WHERE h.status = 1)::int AS active_sessions,
+             COUNT(*)::int AS total_logins
+      FROM dbo.tbl_customerloginhistory h
+      WHERE h.plid = c.clid
+    ) lh ON true
+    LEFT JOIN LATERAL (
+      SELECT a.pincode AS default_pincode, COALESCE(NULLIF(a.cityname, ''), a.districtname, '') AS default_city
+      FROM dbo.ims_customeraddress a
+      WHERE a.tousertype = 'Customer' AND a.touserid = c.clid
+      ORDER BY a.isdefault DESC, a.id ASC
+      LIMIT 1
+    ) addr ON true
+    LEFT JOIN LATERAL (
+      SELECT COUNT(*)::int AS order_count,
+             COALESCE(SUM(o.total_amount), 0)::numeric(12,2) AS total_spent
+      FROM dbo.commerza_orders o
+      WHERE (COALESCE(c.phone, '') <> '' AND RIGHT(REGEXP_REPLACE(o.customer_phone, '\\D', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(c.phone, '\\D', '', 'g'), 10))
+         OR (COALESCE(c.emailid, '') <> '' AND LOWER(o.customer_email) = LOWER(c.emailid))
+    ) ord ON true
+    WHERE ${conds.join(' AND ')}
+  `;
+
+  const [total, customers] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int ${fromSql}`, params),
+    db.query(
+      DB,
+      `SELECT c.clid, c.username, c.fname, c.lname, c.phone, c.emailid, c.referalcode,
+              c.doc AS registered_at, c.lastlogin, c.active,
+              lh.last_login_at, lh.last_ip,
+              COALESCE(lh.active_sessions, 0) AS active_sessions,
+              COALESCE(lh.total_logins, 0) AS total_logins,
+              COALESCE(addr.default_pincode, '') AS default_pincode,
+              COALESCE(addr.default_city, '') AS default_city,
+              COALESCE(ord.order_count, 0) AS order_count,
+              COALESCE(ord.total_spent, 0) AS total_spent
+       ${fromSql}
+       ORDER BY COALESCE(lh.last_login_at, c.lastlogin::timestamp, c.doc::timestamp) DESC NULLS LAST, c.clid DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+  ]);
+
+  res.json({
+    status: 'true',
+    customers,
+    pagination: { page, limit, total: total || 0, totalPages: Math.max(1, Math.ceil((total || 0) / limit)) },
+  });
+}));
+
+router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const q = String(req.query.q || '').trim();
+  const category = String(req.query.category || 'all').trim();
+  const offerStatus = String(req.query.offerStatus || 'all').trim().toLowerCase();
+
+  const conds = [
+    '((sp.dap > 0 AND sp.dap < COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0)) OR COALESCE(sp.discountpercentage, 0) > 0)',
+  ];
+  const params = {};
+  if (q) {
+    conds.push(`(mp.producttitle ILIKE @q OR COALESCE(pm.companyname, '') ILIKE @q OR COALESCE(pc.catname, '') ILIKE @q)`);
+    params.q = `%${q}%`;
+  }
+  if (category && category !== 'all') {
+    conds.push('COALESCE(pc.catname, \'\') = @category');
+    params.category = category;
+  }
+
+  const rows = await db.query(
+    DB,
+    `SELECT sp.sprid, sp.mprid, mp.producttitle, pc.catname, pm.companyname AS shop_name,
+            sp.color, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
+            sp.offer_start_at, sp.offer_end_at, sp.stocknet
+     FROM dbo.ims_subproduct sp
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
+     LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+     WHERE ${conds.join(' AND ')}
+     ORDER BY sp.sprid DESC
+     LIMIT 300`,
+    params
+  );
+
+  const nowMs = Date.now();
+  const mapped = rows
+    .map((r) => {
+      const mrp = Number(r.actualprice || r.sellmrp || 0);
+      const offerPrice = Number(r.dap || r.sellmrp || 0);
+      const discountPercent = mrp > offerPrice ? Math.round(((mrp - offerPrice) / mrp) * 100) : Number(r.discountpercentage || 0);
+      const sMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
+      const eMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
+      let computedStatus = 'active';
+      if (sMs && !Number.isNaN(sMs) && nowMs < sMs) computedStatus = 'scheduled';
+      else if (eMs && !Number.isNaN(eMs) && nowMs > eMs) computedStatus = 'expired';
+      return { ...r, mrp, offerPrice, discountPercent, offerStatus: computedStatus };
+    })
+    .filter((r) => offerStatus === 'all' || r.offerStatus === offerStatus);
+
+  const categories = [...new Set(rows.map((r) => r.catname).filter(Boolean))].sort();
+  res.json({ status: 'true', offers: mapped, categories });
+}));
+
+router.get('/api/admin/website/stores', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const q = String(req.query.q || '').trim();
+  const status = String(req.query.status || 'all').trim().toLowerCase();
+  const deliveryType = String(req.query.deliveryType || 'all').trim().toLowerCase();
+
+  const conds = ['1=1'];
+  const params = {};
+  if (q) {
+    conds.push(`(pm.companyname ILIKE @q OR COALESCE(pm.pincode, '') ILIKE @q OR COALESCE(sd.city, pm.city, '') ILIKE @q)`);
+    params.q = `%${q}%`;
+  }
+  if (status === 'active') conds.push('COALESCE(pm.active, true) = true');
+  else if (status === 'inactive') conds.push('COALESCE(pm.active, true) = false');
+  if (deliveryType === 'local') conds.push('COALESCE(ds.local_delivery_enabled, true) = true');
+  else if (deliveryType === 'shiprocket') conds.push('COALESCE(ds.shiprocket_enabled, false) = true');
+
+  const stores = await db.query(
+    DB,
+    `SELECT pm.pmid, pm.companyname, pm.pincode, pm.address,
+            COALESCE(NULLIF(pm.mobileno, ''), pm.seller_contactno, '') AS phone,
+            COALESCE(sd.city, pm.city, '') AS city,
+            COALESCE(pm.active, true) AS active,
+            COALESCE(ds.local_delivery_enabled, true) AS local_delivery_enabled,
+            COALESCE(ds.shiprocket_enabled, false) AS shiprocket_enabled,
+            COALESCE(ds.local_fee, 30) AS local_fee,
+            COALESCE(ds.local_radius_km, 10) AS local_radius_km,
+            (SELECT COUNT(*)::int FROM dbo.ims_masterproduct mp WHERE mp.companyid = pm.pmid) AS product_count,
+            (SELECT COUNT(*)::int FROM dbo.commerza_orders o WHERE o.pmid = pm.pmid) AS order_count
+     FROM dbo.portal_master pm
+     LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+     LEFT JOIN dbo.commerza_shop_delivery_settings ds ON ds.pmid = pm.pmid
+     WHERE ${conds.join(' AND ')}
+     ORDER BY order_count DESC, pm.pmid DESC
+     LIMIT 200`,
+    params
+  );
+  res.json({ status: 'true', stores });
 }));
 
 module.exports = router;
