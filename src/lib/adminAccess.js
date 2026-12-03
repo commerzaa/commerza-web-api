@@ -44,6 +44,11 @@ const ROUTE_ROLES = {
   'POST /api/admin/bo/:page/:id/action/:name': STAFF,
   'POST /api/admin/bo/:page/:id/reply': STAFF,
 
+  // Franchise meetings and Prime Seller attendance (src/modules/prime-meetings.js)
+  'GET /api/admin/meeting-types': ['moderator', 'support'],
+  'GET /api/admin/franchise-meetings': ['moderator', 'support'],
+  'GET /api/admin/meeting-attendance': ['moderator', 'support'],
+
   // Finance: record a refund that was paid out
   'PATCH /api/admin/orders/:id/refund': ['finance'],
 
