@@ -6,7 +6,8 @@
  *   GET  /api/admin/email-templates                 -> { templates: [...] }
  *   GET  /api/admin/email-templates/:code           -> { template }
  *   PUT  /api/admin/email-templates/:code           { subject, html, text?, description?, active? }  create or update
- *   POST /api/admin/email-templates/:code/preview   { data }      -> { subject, html, text }   (nothing is sent)
+ *   POST /api/admin/email-templates/:code/preview   { data, subject?, html?, text? } -> { subject, html, text }
+ *        (nothing is sent; with html the unsaved draft is rendered, else the saved template)
  *   POST /api/admin/email-templates/:code/send      { to, data }  -> sends one test mail
  *
  * Template codes used by the API: OTP_SIGNUP, OTP_LOGIN, OTP_RESET, OTP_VERIFY, OTP_TRANSACTION, PROMOTION, NOTICE.
@@ -49,7 +50,11 @@ router.put('/api/admin/email-templates/:code', ...guard, asyncHandler(async (req
 
 router.post('/api/admin/email-templates/:code/preview', ...guard, asyncHandler(async (req, res) => {
   try {
-    res.json({ status: 'true', ...(await emailTemplates.renderTemplate(codeOf(req), dataOf(req))) });
+    const b = req.body || {};
+    const out = typeof b.html === 'string'
+      ? emailTemplates.renderDraft({ subject: String(b.subject || ''), html: b.html, text: String(b.text || '') }, dataOf(req))
+      : await emailTemplates.renderTemplate(codeOf(req), dataOf(req));
+    res.json({ status: 'true', ...out });
   } catch (e) {
     fail(res, e.message);
   }

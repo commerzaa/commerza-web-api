@@ -193,16 +193,22 @@ async function saveTemplate(code, { subject, html, text = '', description = '', 
   return toTemplate(row);
 }
 
-/** Subject, html and text of `code` filled with `data`. Throws when the code is unknown or inactive. */
-async function renderTemplate(code, data = {}) {
-  const t = await getTemplate(code);
-  if (!t) throw new Error(`Email template "${code}" does not exist.`);
-  if (!t.active) throw new Error(`Email template "${code}" is switched off.`);
+/** Fills an unsaved { subject, html, text } with `data` (admin preview of edits). */
+function renderDraft(t, data = {}) {
   const values = { ...globals(), ...data };
   const subject = render(t.subject, values).replace(/\s+/g, ' ').trim();
   const all = { ...values, subject: data.subject ?? subject };
   return { subject, html: render(t.html, all), text: t.text ? render(t.text, all) : undefined };
 }
+
+/** Subject, html and text of `code` filled with `data`. Throws when the code is unknown or inactive. */
+async function renderTemplate(code, data = {}) {
+  const t = await getTemplate(code);
+  if (!t) throw new Error(`Email template "${code}" does not exist.`);
+  if (!t.active) throw new Error(`Email template "${code}" is switched off.`);
+  return renderDraft(t, data);
+}
+
 
 /** Renders `code` with `data` and sends it from the Gmail account (src/lib/mailer.js). */
 async function sendTemplate(code, { to, cc, bcc, data = {}, attachments, replyTo }) {
@@ -211,4 +217,4 @@ async function sendTemplate(code, { to, cc, bcc, data = {}, attachments, replyTo
   return mailer.sendMail({ to, cc, bcc, subject, html, text, attachments, replyTo });
 }
 
-module.exports = { CODE_RE, render, ensureTable, getTemplate, listTemplates, saveTemplate, renderTemplate, sendTemplate, DEFAULT_CODES: DEFAULTS.map((d) => d.code) };
+module.exports = { CODE_RE, render, renderDraft, ensureTable, getTemplate, listTemplates, saveTemplate, renderTemplate, sendTemplate, DEFAULT_CODES: DEFAULTS.map((d) => d.code) };
