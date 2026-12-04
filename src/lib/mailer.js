@@ -22,6 +22,7 @@
  *   verify(): Promise<true>   (checks the Gmail login)
  */
 const dns = require('dns').promises;
+const path = require('path');
 const nodemailer = require('nodemailer');
 const config = require('../config');
 
@@ -30,6 +31,12 @@ const GMAIL_USER = String(env.GMAIL_USER || '').trim();
 const GMAIL_APP_PASSWORD = String(env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
 const FROM_NAME = String(env.MAIL_FROM_NAME || config.app.CompanyName || 'Commerzaa').trim();
 const FORCE_GMAIL = String(env.MAIL_FORCE_GMAIL || 'true').toLowerCase() !== 'false';
+
+// Commerzaa logo, embedded in each mail as an inline attachment (src="cid:commerzaa-logo") so it shows without
+// being hosted anywhere. MAIL_LOGO_URL (a public https URL) is used instead when set.
+const LOGO_CID = 'commerzaa-logo';
+const LOGO_FILE = path.join(__dirname, '..', 'assets', 'email-logo.png');
+const LOGO_SRC = String(env.MAIL_LOGO_URL || '').trim() || `cid:${LOGO_CID}`;
 
 const originalCreateTransport = nodemailer.createTransport.bind(nodemailer);
 const SMTP_HOST = 'smtp.gmail.com';
@@ -81,9 +88,17 @@ function normaliseFrom(msg, fromName) {
   return out;
 }
 
+/** Attaches the logo when the HTML refers to it by cid. */
+function withLogo(msg) {
+  if (typeof msg.html !== 'string' || !msg.html.includes(`cid:${LOGO_CID}`)) return msg;
+  const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+  if (attachments.some((a) => a && a.cid === LOGO_CID)) return msg;
+  return { ...msg, attachments: [...attachments, { filename: 'commerzaa-logo.png', path: LOGO_FILE, cid: LOGO_CID }] };
+}
+
 async function sendMail({ fromName, ...msg }) {
   if (!msg.to && !msg.cc && !msg.bcc) throw new Error('sendMail: no recipient');
-  return (await transport()).sendMail(normaliseFrom(msg, fromName));
+  return (await transport()).sendMail(normaliseFrom(withLogo(msg), fromName));
 }
 
 async function verify() {
@@ -97,7 +112,7 @@ const BRAND = '#0071e3';
 
 /** Shared, email-client-safe frame (tables + inline styles). `content` is trusted HTML. */
 function layout({ title, preheader = '', content }) {
-  const logo = config.app.CompanyLogowithurl;
+  const logo = LOGO_SRC;
   const site = config.app.CompanyURL || config.app.CompanyDomain || '';
   const support = config.app.CompanySupportEmailId || GMAIL_USER;
   const year = new Date().getFullYear();
@@ -235,5 +250,6 @@ module.exports = {
   sendOtpEmail,
   sendPromotionEmail,
   verify,
+  LOGO_SRC,
   templates: { layout, otp, promotion, notice },
 };

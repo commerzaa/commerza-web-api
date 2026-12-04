@@ -46,7 +46,7 @@ function globals() {
   const site = config.app.CompanyURL || config.app.CompanyDomain || '';
   return {
     company: process.env.MAIL_FROM_NAME || config.app.CompanyName || 'Commerzaa',
-    logo_url: config.app.CompanyLogowithurl || '',
+    logo_url: require('./mailer').LOGO_SRC, // embedded Commerzaa logo (or MAIL_LOGO_URL)
     site_url: site,
     site_label: site.replace(/^https?:\/\//, '').replace(/\/$/, ''),
     support_email: process.env.SUPPORT_EMAIL || config.app.CompanySupportEmailId || process.env.GMAIL_USER || '',
