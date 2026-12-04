@@ -4,7 +4,8 @@
  *
  * An ad has a subject, heading, text, optional image (uploaded, or a public URL) and an optional button. It is sent
  * with the PROMOTION email template (src/lib/emailTemplates.js) from the Gmail account, one mail per recipient, in
- * the background. Each send is recorded with its progress.
+ * the background. Each send keeps its list of people in dbo.commerza_email_ad_recipients, so it carries on after a
+ * restart and, when it is bigger than what may go out in a day, it continues automatically the next day(s).
  *
  *   GET    /api/admin/email-ads                        -> { ads, sending, dailyLimit, sentToday }
  *   POST   /api/admin/email-ads                        { title, subject, heading, body, imageData?, imageUrl?, ctaText, ctaUrl }
@@ -21,10 +22,13 @@
  *         | inactive (not logged in in the last `days`). Typed addresses are never filtered.
  * An address in several groups gets the mail once.
  *   GET    /api/admin/email-ads/:id/sends              -> { sends }
+ *   POST   /api/admin/email-ads/sends/:sendId/stop     stops a send; people not reached yet are not mailed
  *
- * Tables (db_shopping, created on first use): dbo.commerza_email_ads, dbo.commerza_email_ad_sends.
+ * Tables (db_shopping, created on first use): dbo.commerza_email_ads, dbo.commerza_email_ad_sends,
+ * dbo.commerza_email_ad_recipients.
  * Images: <UPLOAD_DIR>/email-ads/, embedded in the mail as an inline attachment (cid:ad-image).
- * MAIL_DAILY_LIMIT (default 450) caps mails sent per day: a free Gmail account allows about 500.
+ * MAIL_DAILY_LIMIT (default 450) caps mails sent per day: a free Gmail account allows about 500, a Google Workspace
+ * account about 2000 (set MAIL_DAILY_LIMIT=1900 then).
  */
 const fs = require('fs');
 const path = require('path');
@@ -97,11 +101,24 @@ function ensureTables() {
       );
       ALTER TABLE dbo.commerza_email_ad_sends ALTER COLUMN audience TYPE VARCHAR(300);
       -- franchise logins were not recorded anywhere; franchiseApi sets this on every login
-      ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;
+      ALTER TABLE IF EXISTS dbo.commerza_franchises ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;
       CREATE INDEX IF NOT EXISTS ix_commerza_email_ad_sends_ad ON dbo.commerza_email_ad_sends (ad_id, started_at);
-      -- a send still marked 'sending' after a restart was cut short
-      UPDATE dbo.commerza_email_ad_sends SET status = 'stopped', finished_at = NOW()
-        WHERE status = 'sending' AND started_at < NOW() - INTERVAL '6 hours';`)
+      -- one row per person of a send: pending -> claimed (being mailed) -> sent | failed; skipped when the send is stopped
+      CREATE TABLE IF NOT EXISTS dbo.commerza_email_ad_recipients (
+        id BIGSERIAL PRIMARY KEY,
+        send_id BIGINT NOT NULL,
+        email VARCHAR(254) NOT NULL,
+        status VARCHAR(10) NOT NULL DEFAULT 'pending',
+        error VARCHAR(300) NOT NULL DEFAULT '',
+        claimed_at TIMESTAMP,
+        sent_at TIMESTAMP,
+        UNIQUE (send_id, email)
+      );
+      CREATE INDEX IF NOT EXISTS ix_commerza_email_ad_recipients_pending ON dbo.commerza_email_ad_recipients (send_id, id) WHERE status = 'pending';
+      CREATE INDEX IF NOT EXISTS ix_commerza_email_ad_recipients_day ON dbo.commerza_email_ad_recipients (sent_at);
+      -- people claimed by a process that died before mailing them go back in the queue
+      UPDATE dbo.commerza_email_ad_recipients SET status = 'pending', claimed_at = NULL
+        WHERE status = 'claimed' AND claimed_at < NOW() - INTERVAL '30 minutes';`)
       .catch((e) => { ready = null; throw e; });
   }
   return ready;
@@ -201,8 +218,13 @@ async function getAdRow(id) {
   return db.queryOne(DB, 'SELECT * FROM dbo.commerza_email_ads WHERE id = @id', { id: Number(id) });
 }
 
+/** Mails that went out (or were tried) today, counted per person. */
 async function sentToday() {
-  return Number(await db.scalar(DB, `SELECT COALESCE(SUM(sent + failed), 0) FROM dbo.commerza_email_ad_sends WHERE started_at >= CURRENT_DATE`)) || 0;
+  return Number(await db.scalar(DB, `SELECT
+      (SELECT COUNT(*) FROM dbo.commerza_email_ad_recipients WHERE sent_at >= CURRENT_DATE)
+    + (SELECT COALESCE(SUM(s.sent + s.failed), 0) FROM dbo.commerza_email_ad_sends s
+        WHERE s.started_at >= CURRENT_DATE
+          AND NOT EXISTS (SELECT 1 FROM dbo.commerza_email_ad_recipients r WHERE r.send_id = s.id))`)) || 0;
 }
 
 // ---------------------------------------------------------------- audiences
@@ -212,20 +234,25 @@ async function sentToday() {
  * recorded). GREATEST ignores NULLs in Postgres.
  */
 const GROUP_SQL = {
-  customers: ['shopping', `SELECT LOWER(TRIM(c.emailid)) AS e, c.doc AS joined,
-      GREATEST(c.lastlogin::timestamp,
-        (SELECT MAX(COALESCE(t.rotated_at, t.created_at)) FROM dbo.commerza_customer_refresh_tokens t WHERE t.clid = c.clid)) AS last_seen
-    FROM dbo.tbl_customerlogin c WHERE c.active = 1 AND c.emailid LIKE '%@%'`],
-  partners: ['shopping', `SELECT LOWER(TRIM(p.emailid)) AS e, p.doc AS joined,
-      GREATEST(p.lastlogin::timestamp,
-        (SELECT MAX(COALESCE(t.rotated_at, t.created_at)) FROM dbo.commerza_refresh_tokens t
-          WHERE t.user_type = 'merchant' AND t.subject_key = TRIM(p.loginid))) AS last_seen
-    FROM dbo.portal_login p WHERE p.emailid LIKE '%@%'`],
-  members: ['affiliate', `SELECT LOWER(TRIM(m.emailid)) AS e, COALESCE(m.regdate, m.doc) AS joined,
-      GREATEST(
-        (SELECT MAX(l.logindatetime) FROM memberloginlog l WHERE l.issuccess = 'Success' AND TRIM(l.regno) = m.regno::text),
-        (SELECT MAX(ml.lastlogin) FROM member_login ml WHERE ml.regno = m.regno)) AS last_seen
-    FROM member_master m WHERE m.emailid LIKE '%@%'`],
+  customers: ['shopping', `SELECT LOWER(TRIM(c.emailid)) AS e, c.doc AS joined, GREATEST(c.lastlogin::timestamp, t.last_at) AS last_seen
+    FROM dbo.tbl_customerlogin c
+    LEFT JOIN (SELECT clid, MAX(COALESCE(rotated_at, created_at)) AS last_at FROM dbo.commerza_customer_refresh_tokens GROUP BY clid) t
+      ON t.clid = c.clid
+    WHERE c.active = 1 AND c.emailid LIKE '%@%'`],
+  partners: ['shopping', `SELECT LOWER(TRIM(p.emailid)) AS e, p.doc AS joined, GREATEST(p.lastlogin::timestamp, t.last_at) AS last_seen
+    FROM dbo.portal_login p
+    LEFT JOIN (SELECT subject_key, MAX(COALESCE(rotated_at, created_at)) AS last_at FROM dbo.commerza_refresh_tokens
+               WHERE user_type = 'merchant' GROUP BY subject_key) t
+      ON t.subject_key = TRIM(p.loginid)
+    WHERE p.emailid LIKE '%@%'`],
+  members: ['affiliate', `SELECT LOWER(TRIM(m.emailid)) AS e, COALESCE(m.regdate, m.doc) AS joined, GREATEST(l.last_at, ml.last_at) AS last_seen
+    FROM member_master m
+    LEFT JOIN (SELECT TRIM(regno) AS regno, MAX(logindatetime) AS last_at FROM memberloginlog
+               WHERE issuccess = 'Success' GROUP BY TRIM(regno)) l
+      ON l.regno = m.regno::text
+    LEFT JOIN (SELECT regno, MAX(lastlogin) AS last_at FROM member_login GROUP BY regno) ml
+      ON ml.regno = m.regno
+    WHERE m.emailid LIKE '%@%'`],
   franchises: ['shopping', `SELECT LOWER(TRIM(f.email)) AS e, f.created_at AS joined, f.last_login_at AS last_seen
     FROM dbo.commerza_franchises f WHERE f.email LIKE '%@%' AND UPPER(COALESCE(f.status, '')) = 'ACTIVE'`],
 };
@@ -306,44 +333,129 @@ function describePick({ groups, filter, days, max, typed }) {
   return parts.join(' + ').slice(0, 300);
 }
 
-// ---------------------------------------------------------------- background sending
+// ---------------------------------------------------------------- background sending (queue)
 
-let activeSend = null; // { id } while a send is running (one at a time)
+const BATCH = 25;               // people claimed at a time
+const WAKE_MS = 15 * 60 * 1000; // look for queued work this often (picks up the next day's share after midnight)
+const QUOTA_RE = /limit|quota|5\.4\.5|550[ -]5\.7|421[ -]4\.7/i;
 
-async function runSend(sendId, ad, recipients) {
-  const mail = await renderAd(ad, `cid:${IMAGE_CID}`);
-  const attachments = ad.image_file
-    ? [{ filename: `ad${path.extname(ad.image_file)}`, path: path.join(IMAGE_DIR, path.basename(ad.image_file)), cid: IMAGE_CID }]
-    : undefined;
-  let sent = 0;
-  let failed = 0;
-  let lastError = '';
-  const save = (status) => db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET sent = @sent, failed = @failed, last_error = @err, status = @status
-      ${status === 'sending' ? '' : ', finished_at = NOW()'} WHERE id = @id`,
-  { id: sendId, sent, failed, err: lastError.slice(0, 500), status })
-    .catch((e) => { console.error(`[email-ads] could not record progress of send ${sendId}:`, e.message); });
+let working = false;
+let pausedUntil = 0;            // Gmail said the daily quota is used: wait until tomorrow
+
+const tomorrow = () => { const d = new Date(); d.setHours(24, 0, 5, 0); return d.getTime(); };
+
+/** Recounts a send's numbers from its people and sets its status. */
+async function refreshSend(sendId, lastError) {
+  await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends s SET
+      sent = c.sent, failed = c.failed,
+      last_error = CASE WHEN @err::text = '' THEN s.last_error ELSE LEFT(@err::text, 500) END,
+      status = CASE
+        WHEN s.status = 'stopped' THEN 'stopped'
+        WHEN c.left_ > 0 THEN s.status
+        WHEN c.sent = 0 AND c.failed > 0 THEN 'failed'
+        ELSE 'done' END,
+      finished_at = CASE WHEN c.left_ = 0 OR s.status = 'stopped' THEN COALESCE(s.finished_at, NOW()) ELSE NULL END
+    FROM (SELECT COUNT(*) FILTER (WHERE status = 'sent') AS sent,
+                 COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                 COUNT(*) FILTER (WHERE status IN ('pending', 'claimed')) AS left_
+          FROM dbo.commerza_email_ad_recipients WHERE send_id = @id) c
+    WHERE s.id = @id`, { id: sendId, err: lastError || '' });
+}
+
+/** Marks every unfinished send as waiting for tomorrow's share of the daily limit. */
+const markWaiting = () => db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'waiting' WHERE status = 'sending'`);
+
+const mailCache = new Map(); // ad id + updated_at -> rendered mail
+
+async function mailFor(adId) {
+  const ad = await getAdRow(adId);
+  if (!ad) return null;
+  const key = `${ad.id}:${new Date(ad.updated_at).getTime()}`;
+  if (!mailCache.has(key)) {
+    const mail = await renderAd(ad, `cid:${IMAGE_CID}`);
+    const attachments = ad.image_file
+      ? [{ filename: `ad${path.extname(ad.image_file)}`, path: path.join(IMAGE_DIR, path.basename(ad.image_file)), cid: IMAGE_CID }]
+      : undefined;
+    mailCache.clear();
+    mailCache.set(key, { ...mail, attachments });
+  }
+  return mailCache.get(key);
+}
+
+/**
+ * Sends queued mails, oldest send first, until the queue is empty or today's limit is reached. Rows are claimed with
+ * FOR UPDATE SKIP LOCKED, so two API processes never mail the same person.
+ */
+async function work() {
+  if (working || Date.now() < pausedUntil || !mailer.isConfigured()) return;
+  working = true;
   try {
-    for (let i = 0; i < recipients.length; i++) {
-      try {
-        await mailer.sendMail({ to: recipients[i], subject: mail.subject, html: mail.html, text: mail.text, attachments });
-        sent += 1;
-      } catch (e) {
-        failed += 1;
-        lastError = `${recipients[i]}: ${e.message}`;
-        // Gmail's daily quota is reached: the rest would fail too
-        if (/limit|quota|5\.4\.5|550 5\.7/i.test(e.message)) { await save('stopped'); return; }
+    await ensureTables();
+    for (;;) {
+      const left = DAILY_LIMIT - await sentToday();
+      if (left <= 0) { await markWaiting(); return; }
+      const send = await db.queryOne(DB, `SELECT s.id, s.ad_id FROM dbo.commerza_email_ad_sends s
+          WHERE s.status IN ('sending', 'waiting')
+            AND EXISTS (SELECT 1 FROM dbo.commerza_email_ad_recipients r WHERE r.send_id = s.id AND r.status = 'pending')
+          ORDER BY s.started_at, s.id LIMIT 1`);
+      if (!send) {
+        // sends whose people are all done (e.g. finished by another process) get their final status
+        const open = await db.query(DB, `SELECT id FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting')`);
+        for (const o of open) await refreshSend(o.id);
+        return;
       }
-      if ((i + 1) % 10 === 0) await save('sending');
-      await new Promise((r) => setTimeout(r, SEND_GAP_MS));
+      await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'sending' WHERE id = @id AND status = 'waiting'`, { id: send.id });
+      const mail = await mailFor(send.ad_id);
+      if (!mail) {
+        await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'skipped' WHERE send_id = @id AND status = 'pending'`, { id: send.id });
+        await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'failed', last_error = 'The ad was deleted.', finished_at = NOW() WHERE id = @id`, { id: send.id });
+        continue;
+      }
+      const people = await db.query(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'claimed', claimed_at = NOW()
+          WHERE id IN (SELECT id FROM dbo.commerza_email_ad_recipients WHERE send_id = @id AND status = 'pending'
+                       ORDER BY id LIMIT @n FOR UPDATE SKIP LOCKED)
+          RETURNING id, email`, { id: send.id, n: Math.min(BATCH, left) });
+      let lastError = '';
+      let quotaHit = false;
+      for (const p of people) {
+        if (quotaHit) { // give the rest back to the queue
+          await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'pending', claimed_at = NULL WHERE id = @id`, { id: p.id });
+          continue;
+        }
+        try {
+          await mailer.sendMail({ to: p.email, subject: mail.subject, html: mail.html, text: mail.text, attachments: mail.attachments });
+          await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'sent', sent_at = NOW() WHERE id = @id`, { id: p.id });
+        } catch (e) {
+          lastError = `${p.email}: ${e.message}`;
+          if (QUOTA_RE.test(e.message)) {
+            quotaHit = true;
+            await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'pending', claimed_at = NULL WHERE id = @id`, { id: p.id });
+          } else {
+            await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'failed', error = LEFT(@err::text, 300), sent_at = NOW() WHERE id = @id`,
+              { id: p.id, err: e.message });
+          }
+        }
+        await new Promise((r) => setTimeout(r, SEND_GAP_MS));
+      }
+      await refreshSend(send.id, lastError);
+      if (quotaHit) {
+        console.warn('[email-ads] Gmail daily quota reached; continuing tomorrow.');
+        pausedUntil = tomorrow();
+        await markWaiting();
+        return;
+      }
     }
-    await save(failed && !sent ? 'failed' : 'done');
   } catch (e) {
-    lastError = e.message;
-    await save('failed').catch(() => {});
+    console.error('[email-ads] sending stopped by an error (will retry):', e.message);
   } finally {
-    activeSend = null;
+    working = false;
   }
 }
+
+const kick = () => { work().catch(() => {}); };
+// pick up queued sends after a restart, and the next day's share
+setTimeout(kick, 20 * 1000).unref();
+setInterval(kick, WAKE_MS).unref();
 
 // ---------------------------------------------------------------- routes
 
@@ -356,7 +468,7 @@ router.get('/api/admin/email-ads', ...guard, asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     ads: rows.map(toAd),
-    sending: activeSend,
+    sending: Boolean(await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting') LIMIT 1`)),
     dailyLimit: DAILY_LIMIT,
     sentToday: await sentToday(),
     groups: GROUPS,
@@ -424,7 +536,9 @@ router.delete('/api/admin/email-ads/:id', ...guard, asyncHandler(async (req, res
   await ensureTables();
   const current = await getAdRow(req.params.id);
   if (!current) return fail(res, 'Ad not found.', 404);
-  if (activeSend && activeSend.adId === Number(current.id)) return fail(res, 'This ad is being sent right now. Try again when it finishes.', 409);
+  if (await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE ad_id = @id AND status IN ('sending', 'waiting') LIMIT 1`, { id: current.id })) {
+    return fail(res, 'This ad is still being sent. Stop the send first, or wait until it finishes.', 409);
+  }
   await db.exec(DB, 'DELETE FROM dbo.commerza_email_ads WHERE id = @id', { id: current.id });
   removeImage(current.image_file);
   res.json({ status: 'true', message: 'Ad deleted.' });
@@ -457,34 +571,59 @@ router.post('/api/admin/email-ads/:id/send', ...guard, asyncHandler(async (req, 
   if (error) return fail(res, error);
   if (!pick.groups.length && !pick.typed.length) return fail(res, 'Choose who to send it to.');
   if (!mailer.isConfigured()) return fail(res, 'Email is not configured (GMAIL_USER / GMAIL_APP_PASSWORD).', 503);
-  if (activeSend) return fail(res, 'Another ad is being sent right now. Wait until it finishes.', 409);
 
   const { emails: recipients } = await resolvePick(pick);
   if (!recipients.length) return fail(res, 'Nobody matches this choice. Pick other groups or a longer period.');
-  const audience = describePick(pick);
-  const left = DAILY_LIMIT - await sentToday();
-  if (recipients.length > left) {
-    return fail(res, `This would send ${recipients.length} emails, but only ${Math.max(left, 0)} more can go out today (daily limit ${DAILY_LIMIT}, Gmail allows about 500). Send tomorrow or choose fewer people.`);
-  }
 
-  const send = await db.queryOne(DB, `INSERT INTO dbo.commerza_email_ad_sends (ad_id, audience, total, sent_by)
-      VALUES (@ad, @audience, @total, @by) RETURNING *`, { ad: ad.id, audience, total: recipients.length, by: adminName(req) });
-  activeSend = { id: Number(send.id), adId: Number(ad.id) };
-  runSend(Number(send.id), ad, recipients)
-    .catch(async (e) => {
-      console.error('[email-ads] send failed:', e.message);
-      await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'failed', last_error = @err, finished_at = NOW() WHERE id = @id`,
-        { id: send.id, err: String(e.message).slice(0, 500) }).catch(() => {});
-    })
-    .finally(() => { activeSend = null; });
-  res.json({ status: 'true', message: `Sending to ${recipients.length} ${recipients.length === 1 ? 'person' : 'people'}.`, send });
+  const send = await db.tx(DB, async (t) => {
+    const row = await t.queryOne(`INSERT INTO dbo.commerza_email_ad_sends (ad_id, audience, total, sent_by, status)
+        VALUES (@ad, @audience, @total, @by, 'waiting') RETURNING *`,
+    { ad: ad.id, audience: describePick(pick), total: recipients.length, by: adminName(req) });
+    for (let i = 0; i < recipients.length; i += 5000) {
+      await t.exec(`INSERT INTO dbo.commerza_email_ad_recipients (send_id, email)
+          SELECT @id, UNNEST(@emails::text[]) ON CONFLICT (send_id, email) DO NOTHING`, { id: row.id, emails: recipients.slice(i, i + 5000) });
+    }
+    return row;
+  });
+  kick();
+
+  const left = Math.max(DAILY_LIMIT - await sentToday(), 0);
+  const n = recipients.length;
+  const days = n <= left ? 1 : 1 + Math.ceil((n - left) / DAILY_LIMIT);
+  const queued = await db.scalar(DB, `SELECT COUNT(*) FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting') AND id <> @id`, { id: send.id });
+  res.json({
+    status: 'true',
+    message: `Sending to ${n} ${n === 1 ? 'person' : 'people'}.`
+      + (Number(queued) ? ' It starts after the send already in progress.' : '')
+      + (days > 1 ? ` Up to ${DAILY_LIMIT} go out a day, so this takes about ${days} days; it continues by itself.` : ''),
+    send,
+    days,
+  });
+}));
+
+router.post('/api/admin/email-ads/sends/:sendId/stop', ...guard, asyncHandler(async (req, res) => {
+  await ensureTables();
+  if (!/^\d+$/.test(req.params.sendId)) return fail(res, 'Send not found.', 404);
+  const id = Number(req.params.sendId);
+  const row = await db.queryOne(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'stopped', finished_at = NOW()
+      WHERE id = @id AND status IN ('sending', 'waiting') RETURNING id`, { id });
+  if (!row) return fail(res, 'This send is not running.', 409);
+  await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'skipped' WHERE send_id = @id AND status = 'pending'`, { id });
+  await refreshSend(id);
+  res.json({ status: 'true', message: 'Stopped. Nobody else gets this send.' });
 }));
 
 router.get('/api/admin/email-ads/:id/sends', ...guard, asyncHandler(async (req, res) => {
   await ensureTables();
   if (!/^\d+$/.test(req.params.id)) return fail(res, 'Ad not found.', 404);
-  const sends = await db.query(DB, `SELECT id, audience, total, sent, failed, status, last_error, sent_by, started_at, finished_at
-      FROM dbo.commerza_email_ad_sends WHERE ad_id = @id ORDER BY started_at DESC LIMIT 50`, { id: Number(req.params.id) });
+  const sends = await db.query(DB, `SELECT s.id, s.audience, s.total, s.status, s.last_error, s.sent_by, s.started_at, s.finished_at,
+      COALESCE(c.sent, s.sent) AS sent, COALESCE(c.failed, s.failed) AS failed, COALESCE(c.left_, 0) AS left_
+      FROM dbo.commerza_email_ad_sends s
+      LEFT JOIN (SELECT send_id, COUNT(*) FILTER (WHERE status = 'sent') AS sent, COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                        COUNT(*) FILTER (WHERE status IN ('pending', 'claimed')) AS left_
+                 FROM dbo.commerza_email_ad_recipients WHERE send_id IN (SELECT id FROM dbo.commerza_email_ad_sends WHERE ad_id = @id)
+                 GROUP BY send_id) c ON c.send_id = s.id
+      WHERE s.ad_id = @id ORDER BY s.started_at DESC LIMIT 50`, { id: Number(req.params.id) });
   res.json({ status: 'true', sends });
 }));
 
