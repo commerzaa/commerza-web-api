@@ -261,6 +261,10 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
     return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
   }
 
+  // used by Email Ads to find recently active franchises
+  await db.exec(DB, 'UPDATE dbo.commerza_franchises SET last_login_at = NOW() WHERE id = @id', { id: fr.id })
+    .catch((e) => console.error('[franchise] could not record login time:', e.message));
+
   const token = signToken({
     userType: 'franchise',
     franchiseId: fr.id,

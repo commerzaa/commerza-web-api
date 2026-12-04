@@ -11,9 +11,14 @@
  *   PUT    /api/admin/email-ads/:id                    same fields; imageData '' removes the uploaded image
  *   DELETE /api/admin/email-ads/:id
  *   POST   /api/admin/email-ads/preview                { ...same fields } -> { subject, html }   (nothing saved or sent)
- *   GET    /api/admin/email-ads/audience?audience=customers|partners|members  -> { count }
+ *   GET    /api/admin/email-ads/audience?groups=customers,members&filter=active&days=30  -> { count, groups: { customers: n, ... } }
  *   POST   /api/admin/email-ads/:id/test               { to }
- *   POST   /api/admin/email-ads/:id/send               { audience: customers|partners|members|emails, emails? } -> { send }
+ *   POST   /api/admin/email-ads/:id/send               { groups: [...], filter, days, emails? } -> { send }
+ *
+ * Groups: customers, partners, members, franchises (any mix) plus typed addresses (emails).
+ * filter: all | joined (signed up in the last `days`) | active (logged in in the last `days`)
+ *         | inactive (not logged in in the last `days`). Typed addresses are never filtered.
+ * An address in several groups gets the mail once.
  *   GET    /api/admin/email-ads/:id/sends              -> { sends }
  *
  * Tables (db_shopping, created on first use): dbo.commerza_email_ads, dbo.commerza_email_ad_sends.
@@ -39,12 +44,19 @@ const IMAGE_CID = 'ad-image';
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const DAILY_LIMIT = parseInt(process.env.MAIL_DAILY_LIMIT, 10) || 450;
 const SEND_GAP_MS = 400; // between mails, to stay well inside Gmail's sending rate
-const AUDIENCES = {
-  customers: 'All shopping customers',
-  partners: 'All partners / sellers',
-  members: 'All members',
-  emails: 'Specific email addresses',
+const GROUPS = {
+  customers: 'Shopping customers',
+  partners: 'Partners / sellers',
+  members: 'Members',
+  franchises: 'Franchises',
 };
+const FILTERS = {
+  all: 'Everyone',
+  joined: 'Joined in the last',
+  active: 'Logged in in the last',
+  inactive: 'Not logged in in the last',
+};
+const MAX_DAYS = 3650;
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const fail = (res, message, code = 400) => res.status(code).json({ status: 'false', message });
@@ -82,6 +94,9 @@ function ensureTables() {
         started_at TIMESTAMP NOT NULL DEFAULT NOW(),
         finished_at TIMESTAMP
       );
+      ALTER TABLE dbo.commerza_email_ad_sends ALTER COLUMN audience TYPE VARCHAR(300);
+      -- franchise logins were not recorded anywhere; franchiseApi sets this on every login
+      ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;
       CREATE INDEX IF NOT EXISTS ix_commerza_email_ad_sends_ad ON dbo.commerza_email_ad_sends (ad_id, started_at);
       -- a send still marked 'sending' after a restart was cut short
       UPDATE dbo.commerza_email_ad_sends SET status = 'stopped', finished_at = NOW()
@@ -191,19 +206,85 @@ async function sentToday() {
 
 // ---------------------------------------------------------------- audiences
 
-/** Distinct, valid, lower-cased email addresses for an audience. */
-async function audienceEmails(audience, typed = '') {
-  let rows = [];
-  if (audience === 'customers') {
-    rows = await db.query(DB, "SELECT DISTINCT LOWER(TRIM(emailid)) AS e FROM dbo.tbl_customerlogin WHERE active = 1 AND emailid LIKE '%@%'");
-  } else if (audience === 'partners') {
-    rows = await db.query(DB, "SELECT DISTINCT LOWER(TRIM(emailid)) AS e FROM dbo.portal_login WHERE emailid LIKE '%@%'");
-  } else if (audience === 'members') {
-    rows = await db.query('affiliate', "SELECT DISTINCT LOWER(TRIM(emailid)) AS e FROM member_master WHERE emailid LIKE '%@%'");
-  } else if (audience === 'emails') {
-    rows = String(typed || '').split(/[\s,;]+/).map((e) => ({ e: e.trim().toLowerCase() }));
+/**
+ * SQL per group: the address, the sign-up time and "logged in since @since" (a boolean). Each filter is a WHERE on
+ * these. @since is always cast to timestamp so Postgres deduces one type for it.
+ */
+const GROUP_SQL = {
+  customers: ['shopping', `SELECT LOWER(TRIM(c.emailid)) AS e, c.doc AS joined,
+      (c.lastlogin >= @since::timestamp::date
+        OR EXISTS (SELECT 1 FROM dbo.commerza_customer_refresh_tokens t
+                   WHERE t.clid = c.clid AND COALESCE(t.rotated_at, t.created_at) >= @since::timestamp)) AS active
+    FROM dbo.tbl_customerlogin c WHERE c.active = 1 AND c.emailid LIKE '%@%'`],
+  partners: ['shopping', `SELECT LOWER(TRIM(p.emailid)) AS e, p.doc AS joined,
+      (p.lastlogin >= @since::timestamp::date
+        OR EXISTS (SELECT 1 FROM dbo.commerza_refresh_tokens t
+                   WHERE t.user_type = 'merchant' AND t.subject_key = TRIM(p.loginid)
+                     AND COALESCE(t.rotated_at, t.created_at) >= @since::timestamp)) AS active
+    FROM dbo.portal_login p WHERE p.emailid LIKE '%@%'`],
+  members: ['affiliate', `SELECT LOWER(TRIM(m.emailid)) AS e, COALESCE(m.regdate, m.doc) AS joined,
+      (EXISTS (SELECT 1 FROM memberloginlog l
+               WHERE l.issuccess = 'Success' AND TRIM(l.regno) = m.regno::text AND l.logindatetime >= @since::timestamp)
+        OR EXISTS (SELECT 1 FROM member_login ml WHERE ml.regno = m.regno AND ml.lastlogin >= @since::timestamp)) AS active
+    FROM member_master m WHERE m.emailid LIKE '%@%'`],
+  franchises: ['shopping', `SELECT LOWER(TRIM(f.email)) AS e, f.created_at AS joined,
+      (f.last_login_at >= @since::timestamp) AS active
+    FROM dbo.commerza_franchises f WHERE f.email LIKE '%@%' AND UPPER(COALESCE(f.status, '')) = 'ACTIVE'`],
+};
+
+const WHERE = {
+  all: 'TRUE',
+  joined: 'x.joined >= @since::timestamp',
+  active: 'x.active IS TRUE',
+  inactive: 'x.active IS NOT TRUE',
+};
+
+/** Reads { groups, filter, days, emails } (body or query). Returns { pick } or { error }. */
+function readPick(src = {}) {
+  let groups = src.groups;
+  if (typeof groups === 'string') groups = groups.split(',');
+  if (!Array.isArray(groups)) groups = src.audience && GROUPS[src.audience] ? [src.audience] : [];
+  groups = [...new Set(groups.map((g) => str(g)).filter((g) => GROUPS[g]))];
+  const filter = FILTERS[str(src.filter)] ? str(src.filter) : 'all';
+  const days = parseInt(src.days, 10);
+  if (filter !== 'all' && !(days >= 1 && days <= MAX_DAYS)) return { error: `Enter a number of days between 1 and ${MAX_DAYS}.` };
+  const typed = parseTyped(src.emails);
+  return { pick: { groups, filter, days: filter === 'all' ? 0 : days, typed } };
+}
+
+function parseTyped(text) {
+  return [...new Set(String(text || '').split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter((e) => EMAIL_RE.test(e)))];
+}
+
+/** Valid addresses of one group under the filter. */
+async function groupEmails(group, filter, days) {
+  const [dbName, sql] = GROUP_SQL[group];
+  const since = new Date(Date.now() - (days || 0) * 86400000).toISOString();
+  const rows = await db.query(dbName, `SELECT DISTINCT x.e FROM (${sql}) x WHERE ${WHERE[filter]}`, { since });
+  return rows.map((r) => r.e).filter((e) => e && EMAIL_RE.test(e));
+}
+
+/** { emails (distinct over everything), byGroup: { group: n } } */
+async function resolvePick({ groups, filter, days, typed }) {
+  const byGroup = {};
+  const all = new Set();
+  for (const g of groups) {
+    const list = await groupEmails(g, filter, days);
+    byGroup[g] = new Set(list).size;
+    list.forEach((e) => all.add(e));
   }
-  return [...new Set(rows.map((r) => r.e).filter((e) => e && EMAIL_RE.test(e)))];
+  typed.forEach((e) => all.add(e));
+  return { emails: [...all], byGroup };
+}
+
+/** "Members, Franchises · logged in in the last 30 days + 2 typed addresses" (stored with the send). */
+function describePick({ groups, filter, days, typed }) {
+  const parts = [];
+  if (groups.length) {
+    parts.push(groups.map((g) => GROUPS[g]).join(', ') + (filter === 'all' ? '' : ` · ${FILTERS[filter].toLowerCase()} ${days} day${days === 1 ? '' : 's'}`));
+  }
+  if (typed.length) parts.push(`${typed.length} typed address${typed.length === 1 ? '' : 'es'}`);
+  return parts.join(' + ').slice(0, 300);
 }
 
 // ---------------------------------------------------------------- background sending
@@ -259,14 +340,17 @@ router.get('/api/admin/email-ads', ...guard, asyncHandler(async (req, res) => {
     sending: activeSend,
     dailyLimit: DAILY_LIMIT,
     sentToday: await sentToday(),
-    audiences: AUDIENCES,
+    groups: GROUPS,
+    filters: FILTERS,
   });
 }));
 
 router.get('/api/admin/email-ads/audience', ...guard, asyncHandler(async (req, res) => {
-  const audience = str(req.query.audience);
-  if (!AUDIENCES[audience] || audience === 'emails') return fail(res, 'Unknown audience.');
-  res.json({ status: 'true', count: (await audienceEmails(audience)).length });
+  await ensureTables();
+  const { pick, error } = readPick(req.query);
+  if (error) return fail(res, error);
+  const { emails, byGroup } = await resolvePick(pick);
+  res.json({ status: 'true', count: emails.length, groups: byGroup });
 }));
 
 router.post('/api/admin/email-ads/preview', ...guard, asyncHandler(async (req, res) => {
@@ -350,13 +434,15 @@ router.post('/api/admin/email-ads/:id/send', ...guard, asyncHandler(async (req, 
   await ensureTables();
   const ad = await getAdRow(req.params.id);
   if (!ad) return fail(res, 'Ad not found.', 404);
-  const audience = str(req.body && req.body.audience);
-  if (!AUDIENCES[audience]) return fail(res, 'Choose who to send it to.');
+  const { pick, error } = readPick(req.body || {});
+  if (error) return fail(res, error);
+  if (!pick.groups.length && !pick.typed.length) return fail(res, 'Choose who to send it to.');
   if (!mailer.isConfigured()) return fail(res, 'Email is not configured (GMAIL_USER / GMAIL_APP_PASSWORD).', 503);
   if (activeSend) return fail(res, 'Another ad is being sent right now. Wait until it finishes.', 409);
 
-  const recipients = await audienceEmails(audience, req.body && req.body.emails);
-  if (!recipients.length) return fail(res, audience === 'emails' ? 'Enter at least one valid email address.' : 'Nobody in this group has an email address.');
+  const { emails: recipients } = await resolvePick(pick);
+  if (!recipients.length) return fail(res, 'Nobody matches this choice. Pick other groups or a longer period.');
+  const audience = describePick(pick);
   const left = DAILY_LIMIT - await sentToday();
   if (recipients.length > left) {
     return fail(res, `This would send ${recipients.length} emails, but only ${Math.max(left, 0)} more can go out today (daily limit ${DAILY_LIMIT}, Gmail allows about 500). Send tomorrow or choose fewer people.`);
