@@ -245,6 +245,11 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
     const emailError = validateEmail(signupEmail);
     if (emailError) return fail(res, emailError);
   }
+  // Checked again on CustomerSignUp; done here too so nobody types an OTP only to hear the email is taken.
+  if (mode === 'signup' && signupEmail
+    && await shop.scalar('select 1 from dbo.tbl_customerlogin where lower(emailid) = @email and did = @did limit 1', { email: signupEmail, did: DID })) {
+    return fail(res, 'This email address is already registered. Please sign in.');
+  }
 
   const recent = await shop.scalar(
     `select 1 from dbo.tbl_customers_otp where mobileno = @mobile and process = @process

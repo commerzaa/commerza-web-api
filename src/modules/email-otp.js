@@ -3,7 +3,9 @@
  * Email OTP verification for every Commerzaa website (storefront, partners portal, admin back office, panels).
  * Codes are emailed from the Gmail account in .env (GMAIL_USER, see src/lib/mailer.js).
  *
- *   POST /api/SendEmailOTP    { Email, Purpose?, Name? }   Purpose: signup | login | reset | verify | transaction (default verify)
+ *   POST /api/SendEmailOTP    { Email, Purpose?, Name?, Account? }   Purpose: signup | login | reset | verify | transaction (default verify)
+ *        Account (with Purpose signup): 'member' | 'customer' -> refuses at once, without sending a code, when that
+ *        email is already registered, so the user doesn't type a code only to be told the email is taken.
  *        -> { status: 'true', message, expiresInMinutes }
  *   POST /api/VerifyEmailOTP  { Email, Otp, Purpose? }
  *        -> { status: 'true', message, emailVerifiedToken }   a 30-minute JWT proving the email was verified
@@ -37,6 +39,22 @@ const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const fail = (res, message, code = 200) => res.status(code).json({ status: 'false', message });
 const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest('hex');
 const isEmail = (v) => v.length <= 254 && /^[^\s@]+@[^\s@]+\.[a-z]{2,24}$/i.test(v);
+
+/** Error message when `email` can't be used for a new `account`, else null. Same rules as the registration itself. */
+async function emailTakenMessage(account, email) {
+  if (account === 'member') {
+    // usp_membermaster: at most tbl_memberofuser_allowed(mouaid 2).counting members per email
+    const allowed = Number(await db.scalar('affiliate', 'select coalesce(counting, 0) from tbl_memberofuser_allowed where mouaid = 2 limit 1')) || 0;
+    const used = Number(await db.scalar('affiliate', 'select count(1) from member_master where emailid = @email', { email })) || 0;
+    return used >= allowed ? 'This email ID is already registered. Please use another email or sign in.' : null;
+  }
+  if (account === 'customer') {
+    const did = parseInt(config.app.DID, 10) || 1;
+    const used = await db.scalar(DB, 'select 1 from dbo.tbl_customerlogin where lower(emailid) = @email and did = @did limit 1', { email, did });
+    return used ? 'This email address is already registered. Please sign in.' : null;
+  }
+  return null;
+}
 
 let tableReady = null;
 function ensureTable() {
@@ -80,6 +98,11 @@ function readInput(req) {
 router.post('/api/SendEmailOTP', limiter(10), asyncHandler(async (req, res) => {
   const { email, purpose, error } = readInput(req);
   if (error) return fail(res, error);
+  const account = str(req.p.Account).toLowerCase();
+  if (purpose === 'signup' && account) {
+    const taken = await emailTakenMessage(account, email);
+    if (taken) return res.json({ status: 'false', code: 'EMAIL_TAKEN', message: taken });
+  }
   await ensureTable();
 
   const recent = await db.scalar(DB, `select 1 from dbo.commerza_email_otps where email = @email and purpose = @purpose
