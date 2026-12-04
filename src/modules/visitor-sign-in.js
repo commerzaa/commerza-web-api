@@ -145,6 +145,12 @@ router.post('/api/SignUpNow', asyncHandler(async (req, res) => {
     if (EmailOtpShow !== '0' && email !== '') {
       // OTP verification is commented out in the legacy code
     }
+    // Email must be verified with a code from POST /api/VerifyEmailOTP (Purpose signup), as on /member/visitor_signup/SignUpNow.
+    // MEMBER_SIGNUP_EMAIL_VERIFY=false turns this off (e.g. for an older mobile app that cannot send the token yet).
+    if (String(process.env.MEMBER_SIGNUP_EMAIL_VERIFY || 'true').toLowerCase() !== 'false'
+      && !require('./email-otp').checkEmailVerifiedToken(req.p.EmailVerifiedToken, email, 'signup')) {
+      return res.json({ status: 'false', message: 'Please verify the email address with the code we sent.' });
+    }
     const ip_address = await GetIP.GetLocalIP(req);
     password = await UtilityClass.Encryptword(password);
 
