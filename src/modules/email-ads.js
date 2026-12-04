@@ -22,6 +22,8 @@
  *         | inactive (not logged in in the last `days`). Typed addresses are never filtered.
  * An address in several groups gets the mail once.
  *   GET    /api/admin/email-ads/:id/sends              -> { sends }
+ * Send status: queued (waits for its turn) -> sending -> done | failed; waiting = today's limit is used, it continues
+ * tomorrow; stopped = stopped by an admin. People who already got an ad are skipped when it is sent again.
  *   POST   /api/admin/email-ads/sends/:sendId/stop     stops a send; people not reached yet are not mailed
  *
  * Tables (db_shopping, created on first use): dbo.commerza_email_ads, dbo.commerza_email_ad_sends,
@@ -363,7 +365,7 @@ async function refreshSend(sendId, lastError) {
 }
 
 /** Marks every unfinished send as waiting for tomorrow's share of the daily limit. */
-const markWaiting = () => db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'waiting' WHERE status = 'sending'`);
+const markWaiting = () => db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'waiting' WHERE status IN ('queued', 'sending')`);
 
 const mailCache = new Map(); // ad id + updated_at -> rendered mail
 
@@ -395,16 +397,16 @@ async function work() {
       const left = DAILY_LIMIT - await sentToday();
       if (left <= 0) { await markWaiting(); return; }
       const send = await db.queryOne(DB, `SELECT s.id, s.ad_id FROM dbo.commerza_email_ad_sends s
-          WHERE s.status IN ('sending', 'waiting')
+          WHERE s.status IN ('queued', 'sending', 'waiting')
             AND EXISTS (SELECT 1 FROM dbo.commerza_email_ad_recipients r WHERE r.send_id = s.id AND r.status = 'pending')
           ORDER BY s.started_at, s.id LIMIT 1`);
       if (!send) {
         // sends whose people are all done (e.g. finished by another process) get their final status
-        const open = await db.query(DB, `SELECT id FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting')`);
+        const open = await db.query(DB, `SELECT id FROM dbo.commerza_email_ad_sends WHERE status IN ('queued', 'sending', 'waiting')`);
         for (const o of open) await refreshSend(o.id);
         return;
       }
-      await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'sending' WHERE id = @id AND status = 'waiting'`, { id: send.id });
+      await db.exec(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'sending' WHERE id = @id AND status IN ('queued', 'waiting')`, { id: send.id });
       const mail = await mailFor(send.ad_id);
       if (!mail) {
         await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'skipped' WHERE send_id = @id AND status = 'pending'`, { id: send.id });
@@ -468,7 +470,7 @@ router.get('/api/admin/email-ads', ...guard, asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     ads: rows.map(toAd),
-    sending: Boolean(await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting') LIMIT 1`)),
+    sending: Boolean(await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE status IN ('queued', 'sending', 'waiting') LIMIT 1`)),
     dailyLimit: DAILY_LIMIT,
     sentToday: await sentToday(),
     groups: GROUPS,
@@ -536,7 +538,7 @@ router.delete('/api/admin/email-ads/:id', ...guard, asyncHandler(async (req, res
   await ensureTables();
   const current = await getAdRow(req.params.id);
   if (!current) return fail(res, 'Ad not found.', 404);
-  if (await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE ad_id = @id AND status IN ('sending', 'waiting') LIMIT 1`, { id: current.id })) {
+  if (await db.scalar(DB, `SELECT 1 FROM dbo.commerza_email_ad_sends WHERE ad_id = @id AND status IN ('queued', 'sending', 'waiting') LIMIT 1`, { id: current.id })) {
     return fail(res, 'This ad is still being sent. Stop the send first, or wait until it finishes.', 409);
   }
   await db.exec(DB, 'DELETE FROM dbo.commerza_email_ads WHERE id = @id', { id: current.id });
@@ -572,12 +574,21 @@ router.post('/api/admin/email-ads/:id/send', ...guard, asyncHandler(async (req, 
   if (!pick.groups.length && !pick.typed.length) return fail(res, 'Choose who to send it to.');
   if (!mailer.isConfigured()) return fail(res, 'Email is not configured (GMAIL_USER / GMAIL_APP_PASSWORD).', 503);
 
-  const { emails: recipients } = await resolvePick(pick);
-  if (!recipients.length) return fail(res, 'Nobody matches this choice. Pick other groups or a longer period.');
+  const { emails: everyone } = await resolvePick(pick);
+  if (!everyone.length) return fail(res, 'Nobody matches this choice. Pick other groups or a longer period.');
+  // nobody gets the same ad twice (sent before, or still waiting in another send of this ad)
+  const had = new Set((await db.query(DB, `SELECT DISTINCT r.email FROM dbo.commerza_email_ad_recipients r
+      JOIN dbo.commerza_email_ad_sends s ON s.id = r.send_id
+      WHERE s.ad_id = @ad AND r.status IN ('pending', 'claimed', 'sent')`, { ad: ad.id })).map((r) => r.email));
+  const recipients = everyone.filter((e) => !had.has(e));
+  const skipped = everyone.length - recipients.length;
+  if (!recipients.length) {
+    return fail(res, `All ${everyone.length} ${everyone.length === 1 ? 'person has' : 'people have'} already got this ad (or are about to). Nobody gets it twice.`, 409);
+  }
 
   const send = await db.tx(DB, async (t) => {
     const row = await t.queryOne(`INSERT INTO dbo.commerza_email_ad_sends (ad_id, audience, total, sent_by, status)
-        VALUES (@ad, @audience, @total, @by, 'waiting') RETURNING *`,
+        VALUES (@ad, @audience, @total, @by, 'queued') RETURNING *`,
     { ad: ad.id, audience: describePick(pick), total: recipients.length, by: adminName(req) });
     for (let i = 0; i < recipients.length; i += 5000) {
       await t.exec(`INSERT INTO dbo.commerza_email_ad_recipients (send_id, email)
@@ -590,14 +601,16 @@ router.post('/api/admin/email-ads/:id/send', ...guard, asyncHandler(async (req, 
   const left = Math.max(DAILY_LIMIT - await sentToday(), 0);
   const n = recipients.length;
   const days = n <= left ? 1 : 1 + Math.ceil((n - left) / DAILY_LIMIT);
-  const queued = await db.scalar(DB, `SELECT COUNT(*) FROM dbo.commerza_email_ad_sends WHERE status IN ('sending', 'waiting') AND id <> @id`, { id: send.id });
+  const queued = await db.scalar(DB, `SELECT COUNT(*) FROM dbo.commerza_email_ad_sends WHERE status IN ('queued', 'sending', 'waiting') AND id <> @id`, { id: send.id });
   res.json({
     status: 'true',
     message: `Sending to ${n} ${n === 1 ? 'person' : 'people'}.`
+      + (skipped ? ` ${skipped} ${skipped === 1 ? 'person was' : 'people were'} skipped: they already got this ad.` : '')
       + (Number(queued) ? ' It starts after the send already in progress.' : '')
       + (days > 1 ? ` Up to ${DAILY_LIMIT} go out a day, so this takes about ${days} days; it continues by itself.` : ''),
     send,
     days,
+    skipped,
   });
 }));
 
@@ -606,7 +619,7 @@ router.post('/api/admin/email-ads/sends/:sendId/stop', ...guard, asyncHandler(as
   if (!/^\d+$/.test(req.params.sendId)) return fail(res, 'Send not found.', 404);
   const id = Number(req.params.sendId);
   const row = await db.queryOne(DB, `UPDATE dbo.commerza_email_ad_sends SET status = 'stopped', finished_at = NOW()
-      WHERE id = @id AND status IN ('sending', 'waiting') RETURNING id`, { id });
+      WHERE id = @id AND status IN ('queued', 'sending', 'waiting') RETURNING id`, { id });
   if (!row) return fail(res, 'This send is not running.', 409);
   await db.exec(DB, `UPDATE dbo.commerza_email_ad_recipients SET status = 'skipped' WHERE send_id = @id AND status = 'pending'`, { id });
   await refreshSend(id);
