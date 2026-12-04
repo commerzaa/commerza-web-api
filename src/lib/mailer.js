@@ -14,9 +14,11 @@
  * Exports:
  *   isConfigured(): boolean
  *   sendMail({ to, cc, bcc, subject, html, text, attachments, replyTo, fromName }): Promise<info>
- *   sendOtpEmail({ to, otp, name, purpose, validMinutes }): Promise<info>
- *   sendPromotionEmail({ to, subject, heading, body, imageUrl, ctaText, ctaUrl }): Promise<info>
- *   templates: { layout, otp, promotion, notice }
+ *   sendTemplate(code, { to, data }): Promise<info>   database template by code (src/lib/emailTemplates.js)
+ *   sendOtpEmail({ to, otp, name, purpose, validMinutes }): Promise<info>        template OTP_<PURPOSE>
+ *   sendPromotionEmail({ to, subject, heading, body, imageUrl, ctaText, ctaUrl })  template PROMOTION
+ *   templates: { layout, otp, promotion, notice }   built-in designs, used when a database template is
+ *                                                   missing, switched off or can't be read
  *   verify(): Promise<true>   (checks the Gmail login)
  */
 const dns = require('dns').promises;
@@ -173,14 +175,34 @@ ${heading ? `<h1 style="margin:0 0 16px;font-size:22px">${esc(heading)}</h1>` : 
   };
 }
 
-function sendOtpEmail({ to, ...args }) {
-  return sendMail({ to, ...otp(args) });
+function sendTemplate(code, opts) {
+  return require('./emailTemplates').sendTemplate(code, opts);
+}
+
+/** Subject/html/text from database template `code`, or `fallback()` (built-in design) when that fails. */
+async function fromTemplate(code, data, fallback) {
+  try {
+    return await require('./emailTemplates').renderTemplate(code, data);
+  } catch (e) {
+    console.warn(`[mailer] template ${code} not used (${e.message}); sending the built-in design.`);
+    return fallback();
+  }
+}
+
+async function sendOtpEmail({ to, ...args }) {
+  const purpose = PURPOSE_TEXT[args.purpose] ? args.purpose : 'verify';
+  const data = { name: args.name || '', otp: args.otp, valid_minutes: args.validMinutes || 10 };
+  const mail = await fromTemplate(`OTP_${purpose.toUpperCase()}`, data, () => otp({ ...args, purpose }));
+  return sendMail({ to, ...mail });
 }
 
 /** Sends one mail per recipient (BCC lists from Gmail get flagged as spam); resolves to { sent, failed: [{to, error}] }. */
 async function sendPromotionEmail({ to, ...args }) {
   const list = (Array.isArray(to) ? to : String(to || '').split(/[,;\s]+/)).map((s) => String(s).trim()).filter(Boolean);
-  const tpl = promotion(args);
+  const body = /<[a-z][\s\S]*>/i.test(args.body || '') ? args.body
+    : String(args.body || '').split(/\n{2,}/).map((p) => `<p style="margin:0 0 16px">${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+  const data = { subject: args.subject, heading: args.heading || '', body, image_url: args.imageUrl || '', cta_text: args.ctaText || '', cta_url: args.ctaUrl || '' };
+  const tpl = await fromTemplate('PROMOTION', data, () => promotion(args));
   const result = { sent: 0, failed: [] };
   for (const addr of list) {
     try { await sendMail({ to: addr, ...tpl }); result.sent += 1; } catch (e) { result.failed.push({ to: addr, error: e.message }); }
@@ -209,6 +231,7 @@ module.exports = {
   isConfigured,
   forceGmail: () => isConfigured() && FORCE_GMAIL,
   sendMail,
+  sendTemplate,
   sendOtpEmail,
   sendPromotionEmail,
   verify,
