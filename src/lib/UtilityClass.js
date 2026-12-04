@@ -653,6 +653,11 @@ const UtilityClass = {
 
   // PORT-NOTE: SendGrid APIKEY was hardcoded in C#; now read from SENDGRID_API_KEY / config.app.SendGridApiKey.
   async CallBackAddress(ToEmailId, Subject, EmailContent) {
+    const mailer = require('./mailer');
+    if (mailer.forceGmail()) {
+      try { await mailer.sendMail({ to: ToEmailId, subject: Subject, html: EmailContent }); } catch (e) { return e.message; }
+      return 'success';
+    }
     const CompanyName = config.app.CompanyName;
     const OBjGETDepositeAddress = new UtilityClass.EmailParam({
       ToEmailId,

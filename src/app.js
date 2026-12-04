@@ -7,6 +7,8 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const compression = require('compression');
 const config = require('./config');
+// Gmail SMTP for every outgoing mail (must load before any module sends mail): see src/lib/mailer.js
+require('./lib/mailer');
 
 // MVC route namespaces reference shared libraries that do not all have
 // namespace-local copies. Resolve missing namespace imports against src/lib.

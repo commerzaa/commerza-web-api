@@ -21,6 +21,11 @@ function serialize(o) {
 }
 
 async function CallBackAddress(ToEmailId, Subject, EmailContent) {
+  const mailer = require('../mailer');
+  if (mailer.forceGmail()) {
+    try { await mailer.sendMail({ to: ToEmailId, subject: Subject, html: EmailContent }); } catch (e) { return e.message; }
+    return 'success';
+  }
   const CompanyName = config.app.CompanyName === undefined ? null : config.app.CompanyName;
   const OBjGETDepositeAddress = {
     ToEmailId,

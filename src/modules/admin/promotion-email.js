@@ -96,4 +96,23 @@ router.all(`/admin/${C}/SendMsgOnEmailid{/:id}`, adminAuth, asyncHandler(async (
   return jsonDenyGet(req, res); // return Json(JsonRequestBehavior.AllowGet)
 }));
 
+// ---------------------------------------------------------------- Promotional / ad mail with the branded template (src/lib/mailer.js)
+// POST { ToEmailId: "a@x.com,b@y.com", Subject, Heading?, Body (HTML or text), ImageUrl?, CtaText?, CtaUrl? }
+// Sends one mail per recipient from the Gmail account. Gmail caps a free account at about 500 recipients a day.
+const PROMO_MAX_RECIPIENTS = 500;
+router.post(`/admin/${C}/SendTemplated`, adminAuth, asyncHandler(async (req, res) => {
+  const mailer = require('../../lib/mailer');
+  const to = String(req.p.ToEmailId || '').split(/[,;\s]+/).map((s) => s.trim()).filter((s) => /^[^\s@]+@[^\s@]+\.[a-z]{2,24}$/i.test(s));
+  const Subject = String(req.p.Subject || '').trim();
+  if (!mailer.isConfigured()) return res.json({ status: 'false', message: 'Email is not configured (GMAIL_USER / GMAIL_APP_PASSWORD).' });
+  if (!to.length) return res.json({ status: 'false', message: 'Add at least one valid recipient email.' });
+  if (to.length > PROMO_MAX_RECIPIENTS) return res.json({ status: 'false', message: `At most ${PROMO_MAX_RECIPIENTS} recipients per send.` });
+  if (!Subject) return res.json({ status: 'false', message: 'Subject is required.' });
+  const result = await mailer.sendPromotionEmail({
+    to, subject: Subject, heading: req.p.Heading, body: String(req.p.Body || ''),
+    imageUrl: req.p.ImageUrl, ctaText: req.p.CtaText, ctaUrl: req.p.CtaUrl,
+  });
+  return res.json({ status: result.sent ? 'true' : 'false', message: `Sent ${result.sent} of ${to.length}.`, ...result });
+}));
+
 module.exports = router;

@@ -47,6 +47,7 @@ const config = require('../config');
 const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const GetIP = require('../lib/GetIP');
+const mailer = require('../lib/mailer');
 
 const router = express.Router();
 // same call shape as the db.tx() helpers, bound to db_shopping
@@ -62,6 +63,19 @@ const PROCESS = { signup: 'CUSTOMER_SIGNUP', login: 'CUSTOMER_LOGIN' };
 const DID = parseInt(config.app.DID, 10) || 1;
 const DEFAULT_CID = 96; // India: legacy default country id for customer registration
 const SHOW_OTP_IN_RESPONSE = config.env !== 'production';
+// Until an SMS gateway is configured, the sign-up OTP is emailed, so sign-up needs a (verified) email address.
+const EMAIL_REQUIRED_FOR_SIGNUP = String(process.env.CUSTOMER_SIGNUP_EMAIL_REQUIRED || 'true').toLowerCase() !== 'false';
+// mobile -> email the sign-up OTP was sent to (OTP lifetime). Single-instance memory, like the partner activation OTPs.
+const signupEmails = new Map();
+function rememberSignupEmail(mobile, email) {
+  const now = Date.now();
+  for (const [k, v] of signupEmails) if (v.expires < now) signupEmails.delete(k);
+  signupEmails.set(mobile, { email, expires: now + OTP_VALID_MINUTES * 60 * 1000 });
+}
+function signupEmailFor(mobile) {
+  const v = signupEmails.get(mobile);
+  return v && v.expires > Date.now() ? v.email : null;
+}
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const fail = (res, message, code = 200) => res.status(code).json({ status: 'false', message });
@@ -224,6 +238,13 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
   if (mode === 'signup' && existing) return fail(res, 'This mobile number is already registered. Please sign in.');
   if (mode === 'login' && !existing) return fail(res, 'No account found for this mobile number. Please sign up first.');
   if (mode === 'login' && existing.active !== 1) return fail(res, 'This account is inactive. Please contact support.');
+  // No SMS gateway yet: a new customer gets the code by email, so the email is required to sign up.
+  const signupEmail = mode === 'signup' ? str(req.p.EmailId).toLowerCase() : '';
+  if (mode === 'signup' && EMAIL_REQUIRED_FOR_SIGNUP) {
+    if (!signupEmail) return fail(res, 'Please enter your email address. We will send your OTP there.');
+    const emailError = validateEmail(signupEmail);
+    if (emailError) return fail(res, emailError);
+  }
 
   const recent = await shop.scalar(
     `select 1 from dbo.tbl_customers_otp where mobileno = @mobile and process = @process
@@ -240,7 +261,23 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
   });
 
   // TODO: send the OTP by SMS once a gateway is configured (SMS_API / COMPANY_SMS_API are empty).
-  const body = { status: 'true', message: `OTP sent to +91 ${mobile}. It is valid for ${OTP_VALID_MINUTES} minutes.` };
+  // Meanwhile it is emailed (Gmail, src/lib/mailer.js): login -> the email on file, signup -> EmailId when given.
+  const email = mode === 'login' ? str(existing.emailid).toLowerCase() : signupEmail;
+  let emailed = false;
+  if (email && !validateEmail(email) && mailer.isConfigured()) {
+    try {
+      await mailer.sendOtpEmail({ to: email, otp, name: mode === 'login' ? str(existing.fname) : '', purpose: mode, validMinutes: OTP_VALID_MINUTES });
+      emailed = true;
+    } catch (e) {
+      console.error('[customer-auth] OTP email failed:', e.message);
+      if (mode === 'signup' && EMAIL_REQUIRED_FOR_SIGNUP && !SHOW_OTP_IN_RESPONSE) {
+        return fail(res, 'We could not send the email right now. Please check the address and try again.', 502);
+      }
+    }
+  }
+  if (mode === 'signup') rememberSignupEmail(mobile, signupEmail);
+  const sentTo = emailed ? `+91 ${mobile} and ${email}` : `+91 ${mobile}`;
+  const body = { status: 'true', message: `OTP sent to ${sentTo}. It is valid for ${OTP_VALID_MINUTES} minutes.`, emailed };
   if (SHOW_OTP_IN_RESPONSE) body.Otp = otp;
   return res.json(body);
 }));
@@ -258,6 +295,9 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
   const emailError = validateEmail(email);
   if (emailError) return fail(res, emailError);
   if (!/^\d{6}$/.test(otp)) return fail(res, 'Please enter the 6-digit OTP.');
+  if (EMAIL_REQUIRED_FOR_SIGNUP && (!email || email !== signupEmailFor(mobile))) {
+    return fail(res, 'The email address changed after the OTP was sent. Please request a new OTP.');
+  }
 
   const ip = await GetIP.GetLocalIP(req);
   await ensureRefreshTable();
