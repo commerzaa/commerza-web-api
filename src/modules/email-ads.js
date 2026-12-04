@@ -16,6 +16,7 @@
  *   POST   /api/admin/email-ads/:id/send               { groups: [...], filter, days, emails? } -> { send }
  *
  * Groups: customers, partners, members, franchises (any mix) plus typed addresses (emails).
+ * max: optional; keeps only that many group people, most recently logged in first (newest sign-ups for joined).
  * filter: all | joined (signed up in the last `days`) | active (logged in in the last `days`)
  *         | inactive (not logged in in the last `days`). Typed addresses are never filtered.
  * An address in several groups gets the mail once.
@@ -207,39 +208,37 @@ async function sentToday() {
 // ---------------------------------------------------------------- audiences
 
 /**
- * SQL per group: the address, the sign-up time and "logged in since @since" (a boolean). Each filter is a WHERE on
- * these. @since is always cast to timestamp so Postgres deduces one type for it.
+ * SQL per group: the address, when they signed up (joined) and when they last logged in (last_seen, NULL = never
+ * recorded). GREATEST ignores NULLs in Postgres.
  */
 const GROUP_SQL = {
   customers: ['shopping', `SELECT LOWER(TRIM(c.emailid)) AS e, c.doc AS joined,
-      (c.lastlogin >= @since::timestamp::date
-        OR EXISTS (SELECT 1 FROM dbo.commerza_customer_refresh_tokens t
-                   WHERE t.clid = c.clid AND COALESCE(t.rotated_at, t.created_at) >= @since::timestamp)) AS active
+      GREATEST(c.lastlogin::timestamp,
+        (SELECT MAX(COALESCE(t.rotated_at, t.created_at)) FROM dbo.commerza_customer_refresh_tokens t WHERE t.clid = c.clid)) AS last_seen
     FROM dbo.tbl_customerlogin c WHERE c.active = 1 AND c.emailid LIKE '%@%'`],
   partners: ['shopping', `SELECT LOWER(TRIM(p.emailid)) AS e, p.doc AS joined,
-      (p.lastlogin >= @since::timestamp::date
-        OR EXISTS (SELECT 1 FROM dbo.commerza_refresh_tokens t
-                   WHERE t.user_type = 'merchant' AND t.subject_key = TRIM(p.loginid)
-                     AND COALESCE(t.rotated_at, t.created_at) >= @since::timestamp)) AS active
+      GREATEST(p.lastlogin::timestamp,
+        (SELECT MAX(COALESCE(t.rotated_at, t.created_at)) FROM dbo.commerza_refresh_tokens t
+          WHERE t.user_type = 'merchant' AND t.subject_key = TRIM(p.loginid))) AS last_seen
     FROM dbo.portal_login p WHERE p.emailid LIKE '%@%'`],
   members: ['affiliate', `SELECT LOWER(TRIM(m.emailid)) AS e, COALESCE(m.regdate, m.doc) AS joined,
-      (EXISTS (SELECT 1 FROM memberloginlog l
-               WHERE l.issuccess = 'Success' AND TRIM(l.regno) = m.regno::text AND l.logindatetime >= @since::timestamp)
-        OR EXISTS (SELECT 1 FROM member_login ml WHERE ml.regno = m.regno AND ml.lastlogin >= @since::timestamp)) AS active
+      GREATEST(
+        (SELECT MAX(l.logindatetime) FROM memberloginlog l WHERE l.issuccess = 'Success' AND TRIM(l.regno) = m.regno::text),
+        (SELECT MAX(ml.lastlogin) FROM member_login ml WHERE ml.regno = m.regno)) AS last_seen
     FROM member_master m WHERE m.emailid LIKE '%@%'`],
-  franchises: ['shopping', `SELECT LOWER(TRIM(f.email)) AS e, f.created_at AS joined,
-      (f.last_login_at >= @since::timestamp) AS active
+  franchises: ['shopping', `SELECT LOWER(TRIM(f.email)) AS e, f.created_at AS joined, f.last_login_at AS last_seen
     FROM dbo.commerza_franchises f WHERE f.email LIKE '%@%' AND UPPER(COALESCE(f.status, '')) = 'ACTIVE'`],
 };
 
 const WHERE = {
   all: 'TRUE',
   joined: 'x.joined >= @since::timestamp',
-  active: 'x.active IS TRUE',
-  inactive: 'x.active IS NOT TRUE',
+  active: 'x.last_seen >= @since::timestamp',
+  inactive: '(x.last_seen IS NULL OR x.last_seen < @since::timestamp)',
 };
+const MAX_PEOPLE = 100000;
 
-/** Reads { groups, filter, days, emails } (body or query). Returns { pick } or { error }. */
+/** Reads { groups, filter, days, max, emails } (body or query). Returns { pick } or { error }. */
 function readPick(src = {}) {
   let groups = src.groups;
   if (typeof groups === 'string') groups = groups.split(',');
@@ -248,40 +247,60 @@ function readPick(src = {}) {
   const filter = FILTERS[str(src.filter)] ? str(src.filter) : 'all';
   const days = parseInt(src.days, 10);
   if (filter !== 'all' && !(days >= 1 && days <= MAX_DAYS)) return { error: `Enter a number of days between 1 and ${MAX_DAYS}.` };
+  const max = str(src.max) === '' || str(src.max) === '0' ? 0 : parseInt(src.max, 10);
+  if (!(max >= 0 && max <= MAX_PEOPLE)) return { error: 'Enter a valid maximum number of people (or leave it empty for no limit).' };
   const typed = parseTyped(src.emails);
-  return { pick: { groups, filter, days: filter === 'all' ? 0 : days, typed } };
+  return { pick: { groups, filter, days: filter === 'all' ? 0 : days, max, typed } };
 }
 
 function parseTyped(text) {
   return [...new Set(String(text || '').split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter((e) => EMAIL_RE.test(e)))];
 }
 
-/** Valid addresses of one group under the filter. */
-async function groupEmails(group, filter, days) {
+/** Rows { e, joined, last_seen } of one group under the filter. */
+async function groupRows(group, filter, days) {
   const [dbName, sql] = GROUP_SQL[group];
   const since = new Date(Date.now() - (days || 0) * 86400000).toISOString();
-  const rows = await db.query(dbName, `SELECT DISTINCT x.e FROM (${sql}) x WHERE ${WHERE[filter]}`, { since });
-  return rows.map((r) => r.e).filter((e) => e && EMAIL_RE.test(e));
+  const rows = await db.query(dbName, `SELECT x.e, MAX(x.joined) AS joined, MAX(x.last_seen) AS last_seen
+      FROM (${sql}) x WHERE ${WHERE[filter]} GROUP BY x.e`, { since });
+  return rows.filter((r) => r.e && EMAIL_RE.test(r.e));
 }
 
-/** { emails (distinct over everything), byGroup: { group: n } } */
-async function resolvePick({ groups, filter, days, typed }) {
+const time = (d) => (d ? new Date(d).getTime() : 0);
+
+/**
+ * { emails, byGroup: { group: n }, matched } - emails is distinct over everything. With a maximum, the people who
+ * logged in most recently are kept (for "joined" the newest sign-ups); typed addresses always come on top.
+ */
+async function resolvePick({ groups, filter, days, max, typed }) {
   const byGroup = {};
-  const all = new Set();
+  const people = new Map(); // email -> { joined, last_seen } (latest over the groups)
   for (const g of groups) {
-    const list = await groupEmails(g, filter, days);
-    byGroup[g] = new Set(list).size;
-    list.forEach((e) => all.add(e));
+    const rows = await groupRows(g, filter, days);
+    byGroup[g] = rows.length;
+    for (const r of rows) {
+      const cur = people.get(r.e) || { joined: 0, last_seen: 0 };
+      people.set(r.e, { joined: Math.max(cur.joined, time(r.joined)), last_seen: Math.max(cur.last_seen, time(r.last_seen)) });
+    }
   }
+  const key = filter === 'joined' ? ['joined', 'last_seen'] : ['last_seen', 'joined'];
+  let list = [...people.entries()]
+    .sort((a, b) => (b[1][key[0]] - a[1][key[0]]) || (b[1][key[1]] - a[1][key[1]]))
+    .map(([e]) => e);
+  const matched = list.length;
+  if (max) list = list.slice(0, max);
+  const all = new Set(list);
   typed.forEach((e) => all.add(e));
-  return { emails: [...all], byGroup };
+  return { emails: [...all], byGroup, matched };
 }
 
-/** "Members, Franchises · logged in in the last 30 days + 2 typed addresses" (stored with the send). */
-function describePick({ groups, filter, days, typed }) {
+/** "Members, Franchises · logged in in the last 30 days · top 100 + 2 typed addresses" (stored with the send). */
+function describePick({ groups, filter, days, max, typed }) {
   const parts = [];
   if (groups.length) {
-    parts.push(groups.map((g) => GROUPS[g]).join(', ') + (filter === 'all' ? '' : ` · ${FILTERS[filter].toLowerCase()} ${days} day${days === 1 ? '' : 's'}`));
+    parts.push(groups.map((g) => GROUPS[g]).join(', ')
+      + (filter === 'all' ? '' : ` · ${FILTERS[filter].toLowerCase()} ${days} day${days === 1 ? '' : 's'}`)
+      + (max ? ` · at most ${max}` : ''));
   }
   if (typed.length) parts.push(`${typed.length} typed address${typed.length === 1 ? '' : 'es'}`);
   return parts.join(' + ').slice(0, 300);
@@ -349,8 +368,8 @@ router.get('/api/admin/email-ads/audience', ...guard, asyncHandler(async (req, r
   await ensureTables();
   const { pick, error } = readPick(req.query);
   if (error) return fail(res, error);
-  const { emails, byGroup } = await resolvePick(pick);
-  res.json({ status: 'true', count: emails.length, groups: byGroup });
+  const { emails, byGroup, matched } = await resolvePick(pick);
+  res.json({ status: 'true', count: emails.length, matched, groups: byGroup });
 }));
 
 router.post('/api/admin/email-ads/preview', ...guard, asyncHandler(async (req, res) => {
