@@ -21,7 +21,6 @@ const config = require('../config');
 const DB = 'shopping';
 const TABLE = 'dbo.commerza_email_templates';
 const CACHE_MS = 60 * 1000;
-const CODE_RE = /^[A-Z0-9_]{2,50}$/;
 
 // ---------------------------------------------------------------- rendering
 
@@ -172,28 +171,7 @@ async function getTemplate(code) {
   return row;
 }
 
-async function listTemplates() {
-  await ensureTable();
-  return (await db.query(DB, `SELECT * FROM ${TABLE} ORDER BY et_code`)).map(toTemplate);
-}
-
-/** Creates or updates a template; returns it. */
-async function saveTemplate(code, { subject, html, text = '', description = '', active = true }) {
-  if (!CODE_RE.test(code)) throw new Error('Code must be 2-50 capital letters, digits or _ (e.g. ORDER_SHIPPED).');
-  if (!String(subject || '').trim()) throw new Error('Subject is required.');
-  if (!String(html || '').trim()) throw new Error('HTML is required.');
-  await ensureTable();
-  const row = await db.queryOne(DB, `INSERT INTO ${TABLE} (et_code, et_description, et_subject, et_html, et_text, et_active)
-      VALUES (@code, @description, @subject, @html, @text, @active)
-      ON CONFLICT (et_code) DO UPDATE SET et_description = EXCLUDED.et_description, et_subject = EXCLUDED.et_subject,
-        et_html = EXCLUDED.et_html, et_text = EXCLUDED.et_text, et_active = EXCLUDED.et_active, et_updated_at = NOW()
-      RETURNING *`,
-  { code, description: String(description).slice(0, 500), subject: String(subject).slice(0, 300), html, text: String(text || ''), active: active !== false });
-  cache.delete(code);
-  return toTemplate(row);
-}
-
-/** Fills an unsaved { subject, html, text } with `data` (admin preview of edits). */
+/** Fills { subject, html, text } with `data` plus the global values. */
 function renderDraft(t, data = {}) {
   const values = { ...globals(), ...data };
   const subject = render(t.subject, values).replace(/\s+/g, ' ').trim();
@@ -217,4 +195,4 @@ async function sendTemplate(code, { to, cc, bcc, data = {}, attachments, replyTo
   return mailer.sendMail({ to, cc, bcc, subject, html, text, attachments, replyTo });
 }
 
-module.exports = { CODE_RE, render, renderDraft, ensureTable, getTemplate, listTemplates, saveTemplate, renderTemplate, sendTemplate, DEFAULT_CODES: DEFAULTS.map((d) => d.code) };
+module.exports = { render, ensureTable, getTemplate, renderTemplate, sendTemplate, DEFAULT_CODES: DEFAULTS.map((d) => d.code) };
