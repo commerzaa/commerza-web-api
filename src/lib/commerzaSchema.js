@@ -478,6 +478,22 @@ async function ensureCommerzaSchema() {
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
 
+    CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_purchases (
+      id SERIAL PRIMARY KEY,
+      member_regno BIGINT NOT NULL,
+      package_id INTEGER NOT NULL REFERENCES dbo.commerza_franchise_packages(id),
+      package_code VARCHAR(40) NOT NULL,
+      package_name VARCHAR(120) NOT NULL,
+      amount NUMERIC(12,2) NOT NULL,
+      commission_rate NUMERIC(5,2) NOT NULL DEFAULT 10.00,
+      quick_delivery_included BOOLEAN NOT NULL DEFAULT FALSE,
+      payment_status VARCHAR(30) NOT NULL DEFAULT 'paid_wallet',
+      status VARCHAR(30) NOT NULL DEFAULT 'purchased',
+      franchise_id INTEGER REFERENCES dbo.commerza_franchises(id) ON DELETE SET NULL,
+      purchased_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      applied_at TIMESTAMP
+    );
+
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_pincodes (
       id SERIAL PRIMARY KEY,
       franchise_id INTEGER NOT NULL REFERENCES dbo.commerza_franchises(id) ON DELETE CASCADE,
@@ -959,18 +975,17 @@ async function ensureCommerzaSchema() {
     }
   }
 
-  // Seed Town Franchise packages if empty
-  const frPkgCount = await db.scalar('shopping', 'SELECT COUNT(*)::int FROM dbo.commerza_franchise_packages');
-  if (!frPkgCount || frPkgCount === 0) {
-    await db.query(
-      'shopping',
-      `INSERT INTO dbo.commerza_franchise_packages (code, name, price, commission_rate, quick_delivery_included, description)
-       VALUES
-        ('TOWN_STD', 'Town Franchise Standard', 15000, 10.00, false, 'Manage Prime Sellers by category, Shops, Pickups & COD in your assigned Town pincode.'),
-        ('TOWN_PRO', 'Town Franchise Pro + Quick', 25000, 12.00, true, 'Includes Quick Delivery dispatch, Prime Seller trade-table meetings & priority hub support.')
-       ON CONFLICT (code) DO NOTHING`
-    );
-  }
+  // Seed Town Franchise packages idempotently
+  await db.query(
+    'shopping',
+    `INSERT INTO dbo.commerza_franchise_packages (code, name, price, commission_rate, quick_delivery_included, description)
+     VALUES
+      ('TOWN_STARTER', 'Town Franchise Starter', 9999, 8.00, false, 'Entry-level Town Franchise for 1 assigned pincode. Manage Prime Sellers by category & local Shops.'),
+      ('TOWN_STD', 'Town Franchise Standard', 15000, 10.00, false, 'Manage Prime Sellers by category, Shops, Pickups & COD in your assigned Town pincode.'),
+      ('TOWN_PRO', 'Town Franchise Pro + Quick', 25000, 12.00, true, 'Includes Quick Delivery dispatch, Prime Seller trade-table meetings & priority hub support.'),
+      ('TOWN_ELITE', 'Town Franchise Elite Multi-Pin', 45000, 15.00, true, 'Multi-pincode Town Hub with Quick Delivery fleet, Trade-Table Meetings & priority district hub support.')
+     ON CONFLICT (code) DO NOTHING`
+  );
 
   initialized = true;
 }

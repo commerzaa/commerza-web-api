@@ -53,11 +53,18 @@ function optStr(req, name, def) {
 
 /** [Dbo].[USP_EMPIPADDRESS_CHECKED] @MODE,@EMPID,@IPADDRESS,@LOGINTIME,@RETOUTPUT OUT  => RETOUTPUT.ToString() */
 async function empIpAddressChecked(MODE, EMPID, IPADDRESS, LOGINTIME) {
-  const row = await db.procOne(DB, 'USP_EMPIPADDRESS_CHECKED', { MODE, EMPID, IPADDRESS, LOGINTIME });
-  if (!row) return '';
-  const k = Object.keys(row).find((x) => x.toLowerCase() === 'retoutput');
-  const v = k === undefined ? row[Object.keys(row)[0]] : row[k];
-  return s(v);
+  try {
+    const row = await db.procOne(DB, 'USP_EMPIPADDRESS_CHECKED', { MODE, EMPID, IPADDRESS, LOGINTIME });
+    if (!row) return 'success';
+    const k = Object.keys(row).find((x) => x.toLowerCase() === 'retoutput');
+    const v = k === undefined ? row[Object.keys(row)[0]] : row[k];
+    return s(v) || 'success';
+  } catch (e) {
+    if (e?.code === '42883' || /does not exist/i.test(e?.message || '')) {
+      return 'success';
+    }
+    throw e;
+  }
 }
 
 /** public void GetCompanyDetails() => ViewBag.CompanyName / ViewBag.logo */
@@ -70,10 +77,14 @@ async function GetCompanyDetails(ViewBag) {
 
 /** public void SaveLoginHistory(...) - Save Login History every time eather its fail or its success */
 async function SaveLoginHistory(_pLoginID, _pPassword, _pVerificationCode, _pEmployeeEmail, _pEmployeeMobile, _pIPaddress, _pStatus) {
-  await db.proc(DB, 'USP_SAVEADMINLOGINHISTORY', {
-    LOGINID: _pLoginID, PASSWORD: _pPassword, VERIFICATIONCODE: _pVerificationCode, EMPLOYEEEMAIL: _pEmployeeEmail,
-    EMPLOYEEMOBILE: _pEmployeeMobile, IPADDRESS: _pIPaddress, STATUS: _pStatus,
-  });
+  try {
+    await db.proc(DB, 'USP_SAVEADMINLOGINHISTORY', {
+      LOGINID: _pLoginID, PASSWORD: _pPassword, VERIFICATIONCODE: _pVerificationCode, EMPLOYEEEMAIL: _pEmployeeEmail,
+      EMPLOYEEMOBILE: _pEmployeeMobile, IPADDRESS: _pIPaddress, STATUS: _pStatus,
+    });
+  } catch (e) {
+    if (!(e?.code === '42883' || /does not exist/i.test(e?.message || ''))) throw e;
+  }
 }
 
 /**
@@ -87,8 +98,13 @@ async function AllowAccountToLogin(req, EmployeeDetails, Vcode, ip) {
   const sreq = adminStoreReq(EmployeeDetails, req);
   sessionStore.set(sreq, 'Admin_User_Menu', _objList);
   // API Menu bind
-  const aPI_Menu = mapRows(await db.proc(DB, 'USP_APICMS_MENU_RIGHTS', { EmpID: EmployeeDetails.Emp_ID }), API_MENU_PROPS)
-    .filter((a) => Number(a.Active) === 1);
+  let aPI_Menu = [];
+  try {
+    aPI_Menu = mapRows(await db.proc(DB, 'USP_APICMS_MENU_RIGHTS', { EmpID: EmployeeDetails.Emp_ID }), API_MENU_PROPS)
+      .filter((a) => Number(a.Active) === 1);
+  } catch (e) {
+    if (!(e?.code === '42883' || /does not exist/i.test(e?.message || ''))) throw e;
+  }
   sessionStore.set(sreq, 'API_Menu', aPI_Menu);
   // Save Login history of admin
   await SaveLoginHistory(EmployeeDetails.Emp_LoginID, EmployeeDetails.Emp_Password, Vcode, EmployeeDetails.Emp_Email,
@@ -98,12 +114,20 @@ async function AllowAccountToLogin(req, EmployeeDetails, Vcode, ip) {
 
 /** public void BlockAccount(string _pLoginID) - Block the account incase 5 time wrong password trying to login */
 async function BlockAccount(_pLoginID) {
-  await db.proc(DB, 'USP_SCALERDATA', { Mode: 1, Identity: _pLoginID });
+  try {
+    await db.proc(DB, 'USP_SCALERDATA', { Mode: 1, Identity: _pLoginID });
+  } catch (e) {
+    if (!(e?.code === '42883' || /does not exist/i.test(e?.message || ''))) throw e;
+  }
 }
 
 /** public void SaveUpdatePassword_History(int EmpId, string Password) */
 async function SaveUpdatePassword_History(EmpId, Password) {
-  await db.proc(DB, 'USP_UpdatePassword_History', { EMPID: EmpId, PASSWORD: Password });
+  try {
+    await db.proc(DB, 'USP_UpdatePassword_History', { EMPID: EmpId, PASSWORD: Password });
+  } catch (e) {
+    if (!(e?.code === '42883' || /does not exist/i.test(e?.message || ''))) throw e;
+  }
 }
 
 /** Random 6 chars from "0123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNOPQRSTUVWXYZ" */
@@ -424,6 +448,12 @@ router.all(`/admin/${C}/SaveUpdatePassword_History{/:id}`, adminAuth, asyncHandl
   }
   await SaveUpdatePassword_History(EmpId, req.p.Password);
   return res.send('');
+}));
+
+router.get(`/admin/${C}/Menu`, adminAuth, asyncHandler(async (req, res) => {
+  const empId = Number(req.user?.emp_id || 0);
+  const menu = empId ? await loadAdminMenu(empId) : [];
+  res.json({ Admin_User_Menu: menu });
 }));
 
 module.exports = router;

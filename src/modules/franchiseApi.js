@@ -30,15 +30,16 @@ function sanitizeFranchise(row) {
 }
 
 // ---- Member -> Town Franchise Package Purchase & Application ----
-router.get('/api/member/town-franchise/status', auth, asyncHandler(async (req, res) => {
+const handleMemberTownFranchiseStatus = asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const regno = Number(req.user?.plid || 0);
   if (!regno) return res.status(401).json({ status: 'false', message: 'Member login required' });
 
-  const [perf, packages, application] = await Promise.all([
+  const [perf, packages, application, purchasedPackage] = await Promise.all([
     db.queryOne('affiliate', 'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @regno LIMIT 1', { regno }),
     db.query(DB, 'SELECT * FROM dbo.commerza_franchise_packages WHERE is_active = true ORDER BY price ASC'),
     db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE member_regno = @regno ORDER BY id DESC LIMIT 1', { regno }),
+    db.queryOne(DB, "SELECT * FROM dbo.commerza_franchise_purchases WHERE member_regno = @regno AND status = 'purchased' AND payment_status = 'paid_wallet' ORDER BY id DESC LIMIT 1", { regno }),
   ]);
 
   let assignedPincodes = [];
@@ -55,42 +56,40 @@ router.get('/api/member/town-franchise/status', auth, asyncHandler(async (req, r
     status: 'true',
     walletBalance: Number(perf?.available_fund || 0),
     packages,
+    purchasedPackage: purchasedPackage || null,
     application: application ? { ...sanitizeFranchise(application), assignedPincodes } : null,
   });
-}));
+});
 
-router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, res) => {
+router.get('/api/member/town-franchise/status', auth, handleMemberTownFranchiseStatus);
+router.post('/api/member/town-franchise/status', auth, handleMemberTownFranchiseStatus);
+
+router.post('/api/member/town-franchise/purchase', auth, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const regno = Number(req.user?.plid || 0);
   if (!regno) return res.status(401).json({ status: 'false', message: 'Member login required' });
 
-  const b = req.body || {};
-  const packageId = parseInt(b.packageId, 10) || 0;
-  const requestedPincode = String(b.requestedPincode || '').trim();
-  const branchName = String(b.branchName || '').trim();
-  const ownerName = String(b.ownerName || '').trim();
-  const phone = String(b.phone || '').trim();
-  const email = String(b.email || '').trim();
-  const place = String(b.place || '').trim();
-  const counterAddress = String(b.counterAddress || '').trim();
-  const password = String(b.password || '');
-
-  if (!/^[1-9]\d{5}$/.test(requestedPincode)) {
-    return res.status(400).json({ status: 'false', message: 'Enter a valid 6-digit pincode you want for your Town Franchise' });
+  const packageId = parseInt(req.body?.packageId, 10) || 0;
+  if (!packageId) {
+    return res.status(400).json({ status: 'false', message: 'Select a Town Franchise package to purchase' });
   }
-  if (!branchName || !phone) {
-    return res.status(400).json({ status: 'false', message: 'Branch name and phone are required' });
-  }
-  const pwErr = checkStrongPassword(password, { required: true });
-  if (pwErr) return res.status(400).json({ status: 'false', message: pwErr });
 
-  const existing = await db.queryOne(
+  const existingApp = await db.queryOne(
     DB,
     "SELECT id, approval_status FROM dbo.commerza_franchises WHERE member_regno = @regno AND approval_status IN ('pending', 'approved') LIMIT 1",
     { regno }
   );
-  if (existing) {
-    return res.status(400).json({ status: 'false', message: `You already have a ${existing.approval_status} Town Franchise application.` });
+  if (existingApp) {
+    return res.status(400).json({ status: 'false', message: `You already have a ${existingApp.approval_status} Town Franchise application.` });
+  }
+
+  const existingPurchase = await db.queryOne(
+    DB,
+    "SELECT id, package_name FROM dbo.commerza_franchise_purchases WHERE member_regno = @regno AND status = 'purchased' AND payment_status = 'paid_wallet' LIMIT 1",
+    { regno }
+  );
+  if (existingPurchase) {
+    return res.status(400).json({ status: 'false', message: `You have already purchased ${existingPurchase.package_name}. Please send your Town Franchise registration request to Admin.` });
   }
 
   const pkg = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_packages WHERE id = @pid AND is_active = true', { pid: packageId });
@@ -109,6 +108,77 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
   if (!debited) {
     return res.status(400).json({ status: 'false', message: `Insufficient Member E-Wallet balance. Required: ₹${price.toLocaleString()}` });
   }
+
+  const purchase = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchise_purchases
+      (member_regno, package_id, package_code, package_name, amount, commission_rate, quick_delivery_included, payment_status, status)
+     VALUES
+      (@regno, @pid, @pcode, @pname, @amt, @comm, @quick, 'paid_wallet', 'purchased')
+     RETURNING *`,
+    {
+      regno,
+      pid: pkg.id,
+      pcode: pkg.code,
+      pname: pkg.name,
+      amt: price,
+      comm: Number(pkg.commission_rate || 10),
+      quick: Boolean(pkg.quick_delivery_included),
+    }
+  );
+
+  res.status(201).json({
+    status: 'true',
+    message: `${pkg.name} purchased via E-Wallet! You can now send your Town Franchise registration request to Admin.`,
+    walletBalance: Number(debited.available_fund || 0),
+    purchase,
+  });
+}));
+
+router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const regno = Number(req.user?.plid || 0);
+  if (!regno) return res.status(401).json({ status: 'false', message: 'Member login required' });
+
+  const existing = await db.queryOne(
+    DB,
+    "SELECT id, approval_status FROM dbo.commerza_franchises WHERE member_regno = @regno AND approval_status IN ('pending', 'approved') LIMIT 1",
+    { regno }
+  );
+  if (existing) {
+    return res.status(400).json({ status: 'false', message: `You already have a ${existing.approval_status} Town Franchise application.` });
+  }
+
+  const purchased = await db.queryOne(
+    DB,
+    "SELECT * FROM dbo.commerza_franchise_purchases WHERE member_regno = @regno AND status = 'purchased' AND payment_status = 'paid_wallet' ORDER BY id DESC LIMIT 1",
+    { regno }
+  );
+  if (!purchased) {
+    return res.status(403).json({
+      status: 'false',
+      message: 'Only members who have purchased a Town Franchise package can send a registration request to Admins.',
+    });
+  }
+
+  const b = req.body || {};
+  const requestedPincode = String(b.requestedPincode || '').trim();
+  const branchName = String(b.branchName || '').trim();
+  const ownerName = String(b.ownerName || '').trim();
+  const phone = String(b.phone || '').trim();
+  const email = String(b.email || '').trim();
+  const place = String(b.place || '').trim();
+  const counterAddress = String(b.counterAddress || '').trim();
+  const password = String(b.password || '');
+
+  if (!/^[1-9]\d{5}$/.test(requestedPincode)) {
+    return res.status(400).json({ status: 'false', message: 'Enter a valid 6-digit pincode you want for your Town Franchise' });
+  }
+  if (!branchName || !phone) {
+    return res.status(400).json({ status: 'false', message: 'Branch name and phone are required' });
+  }
+  const pwErr = checkStrongPassword(password, { required: true });
+  if (pwErr) return res.status(400).json({ status: 'false', message: pwErr });
 
   const code = `FRN${String(regno).slice(-3)}${Math.floor(100 + Math.random() * 900)}`;
   const pwHash = hashStaffPassword(password);
@@ -133,20 +203,25 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
       addr: counterAddress,
       place,
       facility: `${branchName} Town Centre`,
-      quick: Boolean(pkg.quick_delivery_included),
-      comm: Number(pkg.commission_rate || 10),
+      quick: Boolean(purchased.quick_delivery_included),
+      comm: Number(purchased.commission_rate || 10),
       pwHash,
       regno,
       reqPin: requestedPincode,
-      pkgName: pkg.name,
-      pkgAmt: price,
+      pkgName: purchased.package_name,
+      pkgAmt: Number(purchased.amount || 0),
     }
+  );
+
+  await db.exec(
+    DB,
+    "UPDATE dbo.commerza_franchise_purchases SET status = 'applied', franchise_id = @fid, applied_at = NOW() WHERE id = @pid",
+    { fid: fr.id, pid: purchased.id }
   );
 
   res.status(201).json({
     status: 'true',
-    message: 'Town Franchise package purchased via E-Wallet! Pending Admin approval and pincode verification.',
-    walletBalance: Number(debited.available_fund || 0),
+    message: 'Town Franchise registration request sent to Admin for pincode verification.',
     application: sanitizeFranchise(fr),
   });
 }));

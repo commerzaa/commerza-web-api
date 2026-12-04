@@ -2736,6 +2736,9 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   const id = parseInt(req.params.id, 10) || 0;
   const fr = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE id = @id', { id });
   if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+  if (fr.member_regno && fr.payment_status !== 'paid_wallet') {
+    return res.status(400).json({ status: 'false', message: 'Cannot approve: Member has not purchased a Town Franchise package.' });
+  }
 
   const rawPins = String(req.body?.pincodes || fr.requested_pincode || fr.pincode || '')
     .split(/[\s,]+/)

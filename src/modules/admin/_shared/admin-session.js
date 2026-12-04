@@ -81,8 +81,15 @@ function legacyUrl(req) {
 
 /** Usp_PickAdminUserRights @EmpID  .Where(aum => aum.Active == 1).Distinct()  (Distinct on class refs = no-op). */
 async function loadAdminMenu(empId) {
-  const rows = mapRows(await db.proc(DB, 'Usp_PickAdminUserRights', { EmpID: empId }), ADMIN_MENU_PROPS);
-  return rows.filter((a) => Number(a.Active) === 1);
+  try {
+    const rows = mapRows(await db.proc(DB, 'Usp_PickAdminUserRights', { EmpID: empId }), ADMIN_MENU_PROPS);
+    return rows.filter((a) => Number(a.Active) === 1);
+  } catch (e) {
+    if (e?.code === '42883' || /does not exist/i.test(e?.message || '')) {
+      return [];
+    }
+    throw e;
+  }
 }
 
 /** Session["Admin_User_Menu"] (sessionStore, reloaded from the DB if the in-memory store lost it). */
