@@ -433,7 +433,7 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
 // public: country + state list for the address form
 //   POST /api/CustomerAddressMeta  {}  ->  { country: { id, name, isdCode }, states: [{ id, name, code }] }
 
-const ADDRESS_LABELS = ['Home', 'Work', 'Other'];
+const ADDRESS_LABELS = ['Home', 'Office', 'Work', 'Other'];
 
 /** The delivery country (dbo.country, cid = DEFAULT_CID) and its active states (dbo.state). */
 async function loadCountry(q) {
@@ -483,7 +483,7 @@ function validateAddress(p) {
   let phone = str(p.MobileNo).replace(/[\s()-]/g, '');
   phone = phone.replace(/^(\+?91|0)(?=\d{10}$)/, '');
   const a = {
-    label: ADDRESS_LABELS.includes(str(p.Label)) ? str(p.Label) : 'Home',
+    label: ADDRESS_LABELS.find((l) => l.toLowerCase() === str(p.Label).toLowerCase()) || 'Home',
     name: clean(p.Name),
     phone,
     house: clean(p.House),
