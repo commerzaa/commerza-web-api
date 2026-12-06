@@ -1250,6 +1250,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
     );
     return [200, 'Order status updated'];
   });
+  if (result[0] === 200 && status === 'delivered') require('../lib/orderSms').notifyDelivered(id); // customer SMS
   res.status(result[0]).json({ status: result[0] === 200 ? 'true' : 'false', message: result[1] });
 }));
 

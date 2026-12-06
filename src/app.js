@@ -37,6 +37,9 @@ Module._resolveFilename = function resolveFilename(request, parent, isMain, opti
   }
 };
 
+// DLT-registered OTP SMS for the legacy senders (after the resolver above, before any route): see src/lib/smsLegacyBridge.js
+require('./lib/smsLegacyBridge').install();
+
 const params = require('./middleware/params');
 const { notFound, errorHandler } = require('./middleware/error');
 const db = require('./db');

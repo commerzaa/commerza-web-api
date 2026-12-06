@@ -3005,6 +3005,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
     { id, pmid, status }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (status === 'delivered') require('../lib/orderSms').notifyDelivered(id); // customer SMS
   if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
   }
