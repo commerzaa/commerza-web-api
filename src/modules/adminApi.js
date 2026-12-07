@@ -3,7 +3,9 @@ const express = require('express');
 const db = require('../db');
 const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
-const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
+const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
+const fv = require('../lib/validators');
+const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
@@ -2596,7 +2598,7 @@ router.get('/api/admin/franchises', ...guard, asyncHandler(async (_req, res) => 
             p.code AS parent_code, p.name AS parent_name,
             f.state_name, f.zone_name, f.district_name,
             f.member_regno, f.requested_pincode, f.package_name, f.package_amount,
-            f.payment_status, f.approval_status, f.approved_at,
+            f.payment_status, f.approval_status, f.approved_at, f.reject_reason,
             f.owner_name, f.phone, f.email,
             f.counter_address, f.place, f.pincode, f.facility_name,
             f.quick_delivery_enabled, f.commission_rate, f.created_at,
@@ -2615,15 +2617,95 @@ router.get('/api/admin/franchises', ...guard, asyncHandler(async (_req, res) => 
   res.json({ status: 'true', franchises: rows });
 }));
 
+const FR_TIERS = ['State', 'Zonal', 'District', 'Hub', 'Town'];
+const PIN_TIERS = ['Hub', 'Town'];
+const frBad = (res, message) => res.status(400).json({ status: 'false', message });
+
+/**
+ * Validates an Admin create (isCreate) or edit body. On edit only the fields sent are checked.
+ * Returns { error } or { v } with cleaned values (undefined = not sent).
+ */
+async function readFranchiseBody(b, { isCreate, id = 0, current = null }) {
+  const has = (k) => isCreate || b[k] !== undefined;
+  const v = {
+    code: has('code') ? fv.str(b.code).toUpperCase() : undefined,
+    name: has('name') ? fv.str(b.name) : undefined,
+    tier: has('tier') ? (fv.str(b.tier) || 'Town') : undefined,
+    status: b.status !== undefined ? fv.str(b.status).toUpperCase() : undefined,
+    parentId: b.parent_franchise_id !== undefined ? (b.parent_franchise_id ? Number(b.parent_franchise_id) : null) : undefined,
+    stateName: has('state_name') ? (fv.str(b.state_name) || (isCreate ? 'Kerala' : '')) : undefined,
+    zoneName: has('zone_name') ? fv.str(b.zone_name) : undefined,
+    distName: has('district_name') ? fv.str(b.district_name) : undefined,
+    owner: has('owner_name') ? fv.str(b.owner_name) : undefined,
+    phone: has('phone') ? fval.cleanMobile(b.phone) : undefined,
+    email: has('email') ? fv.str(b.email).toLowerCase() : undefined,
+    addr: has('counter_address') ? fv.str(b.counter_address) : undefined,
+    place: has('place') ? fv.str(b.place) : undefined,
+    pin: has('pincode') ? fv.str(b.pincode) : undefined,
+    facility: has('facility_name') ? fv.str(b.facility_name) : undefined,
+    quick: typeof b.quick_delivery_enabled === 'boolean' ? b.quick_delivery_enabled : (isCreate ? false : undefined),
+    comm: has('commission_rate') ? (b.commission_rate === '' || b.commission_rate === undefined ? 10 : Number(b.commission_rate)) : undefined,
+  };
+  const tier = v.tier ?? current?.tier ?? 'Town';
+  const needsPin = PIN_TIERS.includes(tier);
+  const extra = b.extra_pincodes !== undefined ? fval.parsePincodes(b.extra_pincodes) : null;
+
+  const err = fv.firstError([
+    v.code !== undefined && !/^[A-Z0-9-]{3,30}$/.test(v.code) ? 'Franchise code must be 3-30 letters, digits or hyphens' : null,
+    v.name !== undefined ? fv.checkText(v.name, 'Franchise name', { required: true, min: 3, max: 150 }) : null,
+    v.tier !== undefined && !FR_TIERS.includes(v.tier) ? `Tier must be one of: ${FR_TIERS.join(', ')}` : null,
+    v.status !== undefined && !['ACTIVE', 'INACTIVE'].includes(v.status) ? 'Status must be ACTIVE or INACTIVE' : null,
+    v.parentId !== undefined && v.parentId !== null && !(Number.isInteger(v.parentId) && v.parentId > 0) ? 'Parent franchise is invalid' : null,
+    v.parentId !== undefined && v.parentId !== null && v.parentId === id ? 'A franchise cannot be its own parent' : null,
+    v.stateName !== undefined ? fv.checkText(v.stateName, 'State', { required: false, max: 100 }) : null,
+    v.zoneName !== undefined ? fv.checkText(v.zoneName, 'Zone', { required: false, max: 100 }) : null,
+    v.distName !== undefined ? fv.checkText(v.distName, 'District', { required: false, max: 100 }) : null,
+    v.owner !== undefined ? fval.checkPersonName(v.owner, 'Owner name', { required: isCreate }) : null,
+    v.phone !== undefined ? fval.checkMobile(v.phone, 'Phone', { required: isCreate }) : null,
+    v.email !== undefined ? fv.checkEmail(v.email, { required: false, max: 150 }) : null,
+    v.addr !== undefined ? fv.checkText(v.addr, 'Counter address', { required: false, max: 300 }) : null,
+    v.place !== undefined ? fv.checkText(v.place, 'Place', { required: false, max: 100 }) : null,
+    v.pin !== undefined ? fval.checkPin(v.pin, 'Primary pincode', { required: needsPin && isCreate }) : null,
+    v.facility !== undefined ? fv.checkText(v.facility, 'Facility name', { required: false, max: 180 }) : null,
+    v.comm !== undefined ? fv.checkNumber(v.comm, 'Commission rate', { required: true, min: 0, max: 50 }) : null,
+    extra && extra.bad.length ? `Invalid pincode(s): ${extra.bad.slice(0, 5).join(', ')}` : null,
+    isCreate ? checkStrongPassword(String(b.password || ''), { required: true }) : null,
+  ]);
+  if (err) return { error: err };
+
+  if (v.code !== undefined) {
+    const dup = await db.queryOne(DB, 'SELECT id FROM dbo.commerza_franchises WHERE UPPER(code) = @code AND id <> @id', { code: v.code, id });
+    if (dup) return { error: `Franchise code ${v.code} is already in use` };
+  }
+  if (v.parentId) {
+    const parent = await db.queryOne(DB, 'SELECT id, tier FROM dbo.commerza_franchises WHERE id = @pid', { pid: v.parentId });
+    if (!parent) return { error: 'Parent franchise not found' };
+    if (FR_TIERS.indexOf(parent.tier) >= FR_TIERS.indexOf(tier)) return { error: `A ${parent.tier} franchise cannot be the parent of a ${tier} franchise` };
+  }
+  const taken = await fval.identifierTaken({ phone: v.phone, email: v.email, exceptId: id });
+  if (taken) return { error: taken };
+  const pins = [...new Set([...(v.pin ? [v.pin] : []), ...(extra ? extra.pins : [])])];
+  if (needsPin && pins.length) {
+    const clash = await fval.pincodeClash(pins, id);
+    if (clash) return { error: clash };
+  }
+  return { v, extraPins: extra ? extra.pins : null };
+}
+
+async function savePincodes(id, primary, extraPins) {
+  const pins = [...new Set([...(primary ? [primary] : []), ...extraPins])];
+  await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @id', { id });
+  for (const p of pins) {
+    await db.query(DB, 'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@id, @pin) ON CONFLICT DO NOTHING', { id, pin: p });
+  }
+}
+
 router.post('/api/admin/franchises', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const b = req.body || {};
-  const code = String(b.code || '').trim().toUpperCase();
-  const name = String(b.name || '').trim();
-  if (!code || !name) {
-    return res.status(400).json({ status: 'false', message: 'Franchise code and name are required' });
-  }
-  const pwHash = hashStaffPassword(String(b.password || 'Password@123'));
+  const r = await readFranchiseBody(b, { isCreate: true });
+  if (r.error) return frBad(res, r.error);
+  const v = r.v;
   const fr = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchises
@@ -2636,43 +2718,30 @@ router.post('/api/admin/franchises', ...guard, asyncHandler(async (req, res) => 
        @facility, @quick, @comm, @pwHash)
      RETURNING id, code, name, tier, status, parent_franchise_id, state_name, zone_name, district_name, owner_name, phone, email, counter_address, place, pincode, facility_name, quick_delivery_enabled, commission_rate`,
     {
-      code,
-      name,
-      tier: String(b.tier || 'Town'),
-      parentId: b.parent_franchise_id ? parseInt(b.parent_franchise_id, 10) : null,
-      stateName: String(b.state_name || 'Kerala').trim(),
-      zoneName: String(b.zone_name || '').trim(),
-      distName: String(b.district_name || '').trim(),
-      owner: String(b.owner_name || ''),
-      phone: String(b.phone || ''),
-      email: String(b.email || ''),
-      addr: String(b.counter_address || ''),
-      place: String(b.place || ''),
-      pin: String(b.pincode || '').trim(),
-      facility: String(b.facility_name || `${name} Delivery Centre`),
-      quick: Boolean(b.quick_delivery_enabled),
-      comm: Number(b.commission_rate ?? 10),
-      pwHash,
+      ...v,
+      parentId: v.parentId ?? null,
+      facility: v.facility || `${v.name} Delivery Centre`,
+      pwHash: hashStaffPassword(String(b.password)),
     }
   );
-  const pins = String(b.extra_pincodes || b.pincode || '')
-    .split(/[\s,]+/)
-    .map((x) => x.trim())
-    .filter((x) => /^\d{6}$/.test(x));
-  for (const p of [...new Set(pins)]) {
-    await db.query(
-      DB,
-      'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@fid, @pin) ON CONFLICT DO NOTHING',
-      { fid: fr.id, pin: p }
-    );
-  }
-  res.status(201).json({ status: 'true', franchise: fr });
+  if (PIN_TIERS.includes(v.tier)) await savePincodes(fr.id, v.pin, r.extraPins || []);
+  res.status(201).json({ status: 'true', message: `Franchise ${fr.code} created`, franchise: fr });
 }));
 
 router.put('/api/admin/franchises/:id', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10) || 0;
+  const current = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE id = @id', { id });
+  if (!current) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
   const b = req.body || {};
+  if (b.password !== undefined) return frBad(res, 'Use "Reset password" to change a franchise password');
+  const r = await readFranchiseBody(b, { isCreate: false, id, current });
+  if (r.error) return frBad(res, r.error);
+  const v = r.v;
+  if (v.status === 'ACTIVE' && current.approval_status !== 'approved') {
+    return frBad(res, `This application is ${current.approval_status}. Approve it instead of activating it.`);
+  }
+  const nn = (x) => (x === undefined ? null : x);
   await db.exec(
     DB,
     `UPDATE dbo.commerza_franchises
@@ -2696,39 +2765,14 @@ router.put('/api/admin/franchises/:id', ...guard, asyncHandler(async (req, res) 
      WHERE id = @id`,
     {
       id,
-      name: b.name !== undefined ? String(b.name).trim() : null,
-      tier: b.tier !== undefined ? String(b.tier).trim() : null,
-      status: b.status !== undefined ? String(b.status).toUpperCase() : null,
-      hasParent: b.parent_franchise_id !== undefined,
-      parentId: b.parent_franchise_id ? parseInt(b.parent_franchise_id, 10) : null,
-      stateName: b.state_name !== undefined ? String(b.state_name).trim() : null,
-      zoneName: b.zone_name !== undefined ? String(b.zone_name).trim() : null,
-      distName: b.district_name !== undefined ? String(b.district_name).trim() : null,
-      owner: b.owner_name !== undefined ? String(b.owner_name).trim() : null,
-      phone: b.phone !== undefined ? String(b.phone).trim() : null,
-      email: b.email !== undefined ? String(b.email).trim() : null,
-      addr: b.counter_address !== undefined ? String(b.counter_address).trim() : null,
-      place: b.place !== undefined ? String(b.place).trim() : null,
-      pin: b.pincode !== undefined ? String(b.pincode).trim() : null,
-      facility: b.facility_name !== undefined ? String(b.facility_name).trim() : null,
-      quick: typeof b.quick_delivery_enabled === 'boolean' ? b.quick_delivery_enabled : null,
-      comm: b.commission_rate !== undefined ? Number(b.commission_rate) : null,
+      name: nn(v.name), tier: nn(v.tier), status: nn(v.status),
+      hasParent: v.parentId !== undefined, parentId: v.parentId ?? null,
+      stateName: nn(v.stateName), zoneName: nn(v.zoneName), distName: nn(v.distName),
+      owner: nn(v.owner), phone: nn(v.phone), email: nn(v.email), addr: nn(v.addr), place: nn(v.place),
+      pin: nn(v.pin), facility: nn(v.facility), quick: nn(v.quick), comm: nn(v.comm),
     }
   );
-  if (b.extra_pincodes !== undefined) {
-    const pins = String(b.extra_pincodes || '')
-      .split(/[\s,]+/)
-      .map((x) => x.trim())
-      .filter((x) => /^\d{6}$/.test(x));
-    await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @id', { id });
-    for (const p of [...new Set(pins)]) {
-      await db.query(
-        DB,
-        'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@id, @pin) ON CONFLICT DO NOTHING',
-        { id, pin: p }
-      );
-    }
-  }
+  if (r.extraPins) await savePincodes(id, v.pin ?? current.pincode, r.extraPins);
   res.json({ status: 'true', message: 'Franchise updated' });
 }));
 
@@ -2737,39 +2781,27 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   const id = parseInt(req.params.id, 10) || 0;
   const fr = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE id = @id', { id });
   if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+  if (fr.approval_status === 'rejected') return frBad(res, 'This application was rejected (and refunded). The member can apply again.');
   if (fr.member_regno && fr.payment_status !== 'paid_wallet') {
-    return res.status(400).json({ status: 'false', message: 'Cannot approve: Member has not purchased a Town Franchise package.' });
+    return frBad(res, 'Cannot approve: Member has not purchased a Town Franchise package.');
   }
 
-  const rawPins = String(req.body?.pincodes || fr.requested_pincode || fr.pincode || '')
-    .split(/[\s,]+/)
-    .map((x) => x.trim())
-    .filter((x) => /^\d{6}$/.test(x));
-  const uniquePins = [...new Set(rawPins)];
-  if (uniquePins.length === 0) {
-    return res.status(400).json({ status: 'false', message: 'Provide at least one valid 6-digit pincode to assign to this Town Franchise' });
-  }
+  const parsed = fval.parsePincodes(req.body?.pincodes || fr.requested_pincode || fr.pincode || '');
+  if (parsed.bad.length) return frBad(res, `Invalid pincode(s): ${parsed.bad.slice(0, 5).join(', ')}`);
+  const uniquePins = parsed.pins;
+  if (uniquePins.length === 0) return frBad(res, 'Provide at least one valid 6-digit pincode to assign to this Town Franchise');
+  if (uniquePins.length > 50) return frBad(res, 'At most 50 pincodes can be assigned to one franchise');
+  const clash = await fval.pincodeClash(uniquePins, id);
+  if (clash) return frBad(res, clash);
 
   await db.exec(
     DB,
     `UPDATE dbo.commerza_franchises
-     SET status = 'ACTIVE',
-         approval_status = 'approved',
-         approved_at = NOW(),
-         pincode = @primaryPin,
-         updated_at = NOW()
+     SET status = 'ACTIVE', approval_status = 'approved', approved_at = COALESCE(approved_at, NOW()), pincode = @primaryPin, updated_at = NOW()
      WHERE id = @id`,
     { id, primaryPin: uniquePins[0] }
   );
-
-  await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @id', { id });
-  for (const pin of uniquePins) {
-    await db.query(
-      DB,
-      'INSERT INTO dbo.commerza_franchise_pincodes (franchise_id, pincode) VALUES (@id, @pin) ON CONFLICT DO NOTHING',
-      { id, pin }
-    );
-  }
+  await savePincodes(id, uniquePins[0], uniquePins);
 
   res.json({
     status: 'true',
@@ -2778,15 +2810,73 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   });
 }));
 
+/**
+ * Rejects a pending application. If the member paid from the E-Wallet, the package amount goes back to the wallet
+ * (with a statement row) and the purchase is marked refunded, so the member can buy and apply again.
+ */
 router.post('/api/admin/franchises/:id/reject', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10) || 0;
-  await db.exec(
+  const reason = fv.str(req.body?.reason);
+  const rErr = fv.checkText(reason, 'Reason', { required: true, min: 5, max: 300 });
+  if (rErr) return frBad(res, rErr);
+
+  // Claim the row first: only a pending application can be rejected, and only once (no double refund).
+  const fr = await db.queryOne(
     DB,
-    "UPDATE dbo.commerza_franchises SET status = 'INACTIVE', approval_status = 'rejected', updated_at = NOW() WHERE id = @id",
-    { id }
+    `UPDATE dbo.commerza_franchises
+     SET status = 'INACTIVE', approval_status = 'rejected', reject_reason = @reason, updated_at = NOW()
+     WHERE id = @id AND approval_status = 'pending'
+     RETURNING *`,
+    { id, reason }
   );
-  res.json({ status: 'true', message: 'Town Franchise application rejected' });
+  if (!fr) {
+    const cur = await db.queryOne(DB, 'SELECT approval_status FROM dbo.commerza_franchises WHERE id = @id', { id });
+    if (!cur) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+    return frBad(res, `Only a pending application can be rejected (this one is ${cur.approval_status}). Use Edit → Inactive to stop an active franchise.`);
+  }
+
+  const amount = Number(fr.package_amount || 0);
+  if (!fr.member_regno || fr.payment_status !== 'paid_wallet' || !(amount > 0)) {
+    return res.json({ status: 'true', message: 'Town Franchise application rejected' });
+  }
+  const regno = Number(fr.member_regno);
+  try {
+    const balance = await db.tx('affiliate', async (t) => {
+      const row = await t.queryOne(
+        `UPDATE member_performance SET available_fund = COALESCE(available_fund, 0) + @amt, used_fund = GREATEST(COALESCE(used_fund, 0) - @amt, 0)
+         WHERE regno = @regno RETURNING available_fund`,
+        { regno, amt: amount }
+      );
+      if (!row) throw new Error(`Member ${regno} wallet not found`);
+      await t.exec(
+        `INSERT INTO tbl_fund_history (regno, type, amount, byuser, date, remark, status, active, generatedby, isverifiedbyadmin, currentbalance, p_type)
+         VALUES (@regno, 'Cr', @amt, 0, NOW(), @remark, 1, 1, 1, 1, @bal, 'TOWN FRANCHISE REFUND')`,
+        { regno, amt: amount, bal: Number(row.available_fund), remark: `Refund: Town Franchise application ${fr.code} rejected (${reason.slice(0, 150)})` }
+      );
+      return Number(row.available_fund);
+    });
+    await db.exec(DB, "UPDATE dbo.commerza_franchises SET payment_status = 'refunded' WHERE id = @id", { id });
+    await db.exec(DB, "UPDATE dbo.commerza_franchise_purchases SET status = 'refunded' WHERE franchise_id = @id", { id });
+    res.json({ status: 'true', message: `Application ${fr.code} rejected. ₹${amount.toLocaleString('en-IN')} refunded to the member's E-Wallet (balance ₹${balance.toLocaleString('en-IN')}).` });
+  } catch (e) {
+    // Refund failed: put the application back to pending so Admin can retry, instead of rejecting without a refund.
+    await db.exec(DB, "UPDATE dbo.commerza_franchises SET approval_status = 'pending', reject_reason = '', updated_at = NOW() WHERE id = @id", { id });
+    console.error('[admin] franchise refund failed', e.message);
+    return res.status(500).json({ status: 'false', message: `Refund to the member's wallet failed, so the application is still pending: ${e.message}` });
+  }
+}));
+
+/** Admin sets a new password (e.g. the franchise forgot it and has no email on file). */
+router.post('/api/admin/franchises/:id/password', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  const newPassword = String(req.body?.newPassword || '');
+  const err = checkStrongPassword(newPassword, { required: true });
+  if (err) return frBad(res, err);
+  const fr = await db.queryOne(DB, 'UPDATE dbo.commerza_franchises SET password_hash = @h, updated_at = NOW() WHERE id = @id RETURNING code', { id, h: hashStaffPassword(newPassword) });
+  if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
+  res.json({ status: 'true', message: `Password reset for ${fr.code}. Share it with the franchise and ask them to change it from Profile.` });
 }));
 
 router.get('/api/admin/franchises/:id/overview', ...guard, asyncHandler(async (req, res) => {
@@ -2953,9 +3043,9 @@ router.post('/api/admin/franchises/:id/shipments/:sid/status', ...guard, asyncHa
   const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_franchise_shipments
-     SET status = @status,
+     SET status = @status::text,
          agent_id = COALESCE(@agentId, agent_id),
-         cod_status = CASE WHEN payment_mode = 'cod' AND @status = 'delivered' THEN 'with_agent' ELSE cod_status END,
+         cod_status = CASE WHEN payment_mode = 'cod' AND @status::text = 'delivered' THEN 'with_agent' ELSE cod_status END,
          updated_at = NOW()
      WHERE id = @sid AND franchise_id = @fid RETURNING *`,
     { sid, fid, status: nextStatus, agentId: agentId ? parseInt(agentId, 10) : null }

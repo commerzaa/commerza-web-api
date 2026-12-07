@@ -596,8 +596,22 @@ async function ensureCommerzaSchema() {
       notes TEXT NOT NULL DEFAULT '',
       remitted_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE dbo.commerza_franchise_shipments ADD COLUMN IF NOT EXISTS status_note VARCHAR(200) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchise_pickups ADD COLUMN IF NOT EXISTS status_note VARCHAR(200) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_franchise_cod_remittances ADD COLUMN IF NOT EXISTS shipment_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_franchise_shipments ADD COLUMN IF NOT EXISTS cod_remittance_id INTEGER;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS reject_reason VARCHAR(300) NOT NULL DEFAULT '';
   `;
   await db.query('shopping', sql);
+
+  // One open Town Franchise purchase per member (blocks paying twice on a double click). Separate statement so old
+  // duplicate rows, if any, only skip the index instead of stopping the schema setup.
+  await db.query(
+    'shopping',
+    `CREATE UNIQUE INDEX IF NOT EXISTS ux_franchise_purchase_open
+       ON dbo.commerza_franchise_purchases (member_regno) WHERE status IN ('paying', 'purchased')`
+  ).catch((e) => console.error('[commerzaSchema] ux_franchise_purchase_open not created:', e.message));
 
   // Backfill Unique Partner ID (referalcode) and Binary Tree parent_plid / communityside
   await db.query(

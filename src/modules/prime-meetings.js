@@ -235,6 +235,12 @@ async function readMeetingBody(body) {
 }
 
 async function franchiseContact(req) {
+  // Town Franchise portal tokens carry franchiseId: name/email live in commerza_franchises. Looking that id up in
+  // portal_login (below, for the legacy franchise login) would pick up an unrelated partner's email.
+  if (req.user.franchiseId) {
+    const fr = await db.queryOne(DB, 'SELECT name, email FROM dbo.commerza_franchises WHERE id = @id', { id: Number(req.user.franchiseId) });
+    return { name: String(fr?.name || req.user.name || `Franchise #${franchiseId(req)}`).trim(), email: String(fr?.email || '').trim() };
+  }
   let name = String(req.user.name || req.user.username || req.user.loginid || '').trim();
   let email = String(req.user.emailid || '').trim();
   if (!name || !email) {

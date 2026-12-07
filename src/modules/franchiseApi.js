@@ -8,11 +8,47 @@ const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { authLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 
+const { str, checkText, checkEmail, checkNumber, firstError } = require('../lib/validators');
+const { cleanMobile, checkMobile, checkPin, checkVehicle, identifierTaken, pincodeClash } = require('../lib/franchiseValidation');
+const { checkEmailVerifiedToken } = require('./email-otp');
+
 const router = express.Router();
 const DB = 'shopping';
-const guard = [auth, requireType('franchise')];
+
+/**
+ * A token stays valid for days, so check on every request that the franchise is still
+ * approved and ACTIVE: an Admin deactivating or rejecting it locks it out at once.
+ */
+const activeFranchise = asyncHandler(async (req, res, next) => {
+  await ensureCommerzaSchema();
+  const fr = await db.queryOne(DB, 'SELECT status, approval_status FROM dbo.commerza_franchises WHERE id = @fid', { fid: Number(req.user?.franchiseId || 0) });
+  if (!fr || String(fr.status).toUpperCase() !== 'ACTIVE' || String(fr.approval_status || 'approved').toLowerCase() !== 'approved') {
+    return res.status(401).json({ status: 'false', message: 'Your franchise account is inactive. Contact head office.', code: 'FRANCHISE_INACTIVE' });
+  }
+  next();
+});
+const guard = [auth, requireType('franchise'), activeFranchise];
 
 router.use('/api/franchise', portalMethodLimiter);
+
+// ---- Validation helpers ----
+const bad = (res, message) => res.status(400).json({ status: 'false', message });
+
+const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
+const posId = (v) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : null; };
+
+async function territoryPincodes(fid) {
+  const fr = await db.queryOne(DB, 'SELECT pincode FROM dbo.commerza_franchises WHERE id = @fid', { fid });
+  const rows = await db.query(DB, 'SELECT pincode FROM dbo.commerza_franchise_pincodes WHERE franchise_id = @fid AND is_active = true', { fid });
+  return [...new Set([fr?.pincode, ...rows.map((r) => r.pincode)].map((x) => str(x)).filter(Boolean))];
+}
+
+/** The agent must be one of this franchise's own active agents. */
+async function ownActiveAgent(fid, agentId) {
+  const id = posId(agentId);
+  if (!id) return null;
+  return db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_agents WHERE id = @id AND franchise_id = @fid AND is_active = true', { id, fid });
+}
 
 function genCode(prefix) {
   const d = new Date();
@@ -96,41 +132,65 @@ router.post('/api/member/town-franchise/purchase', auth, asyncHandler(async (req
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Selected Town Franchise package not found' });
 
   const price = Number(pkg.price || 0);
-  const debited = await db.queryOne(
-    'affiliate',
-    `UPDATE member_performance
-     SET available_fund = COALESCE(available_fund, 0) - @amt,
-         debited_fund = COALESCE(debited_fund, 0) + @amt
-     WHERE regno = @regno AND COALESCE(available_fund, 0) >= @amt
-     RETURNING available_fund`,
-    { regno, amt: price }
-  );
-  if (!debited) {
-    return res.status(400).json({ status: 'false', message: `Insufficient Member E-Wallet balance. Required: ₹${price.toLocaleString()}` });
+  if (!(price > 0)) return bad(res, 'This package has no valid price. Contact Admin.');
+
+  // 1. Reserve: a unique index allows one open ('paying' / 'purchased') purchase per member, so a double click or
+  //    two tabs cannot pay twice. The wallet is in another database, so this row is what serialises the purchase.
+  let reserved;
+  try {
+    reserved = await db.queryOne(
+      DB,
+      `INSERT INTO dbo.commerza_franchise_purchases
+        (member_regno, package_id, package_code, package_name, amount, commission_rate, quick_delivery_included, payment_status, status)
+       VALUES (@regno, @pid, @pcode, @pname, @amt, @comm, @quick, 'pending', 'paying')
+       RETURNING id`,
+      { regno, pid: pkg.id, pcode: pkg.code, pname: pkg.name, amt: price, comm: Number(pkg.commission_rate || 10), quick: Boolean(pkg.quick_delivery_included) }
+    );
+  } catch (e) {
+    if (e.code === '23505') return bad(res, 'A Town Franchise purchase is already in progress or completed for your account. Refresh the page.');
+    throw e;
   }
 
+  // 2. Debit the E-Wallet (same columns and statement row as the other E-Wallet payments), in one transaction.
+  let balanceAfter;
+  try {
+    balanceAfter = await db.tx('affiliate', async (t) => {
+      const row = await t.queryOne(
+        `UPDATE member_performance
+         SET available_fund = COALESCE(available_fund, 0) - @amt,
+             used_fund = COALESCE(used_fund, 0) + @amt
+         WHERE regno = @regno AND COALESCE(available_fund, 0) >= @amt
+         RETURNING available_fund`,
+        { regno, amt: price }
+      );
+      if (!row) return null;
+      await t.exec(
+        `INSERT INTO tbl_fund_history (regno, type, amount, byuser, date, remark, status, active, generatedby, isverifiedbyadmin, currentbalance, p_type)
+         VALUES (@regno, 'Dr', @amt, @regno, NOW(), @remark, 1, 1, 1, 1, @bal, 'TOWN FRANCHISE PACKAGE')`,
+        { regno, amt: price, remark: `Town Franchise package: ${pkg.name} (purchase #${reserved.id})`, bal: Number(row.available_fund) }
+      );
+      return Number(row.available_fund);
+    });
+  } catch (e) {
+    await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_purchases WHERE id = @id', { id: reserved.id }).catch(() => {});
+    throw e;
+  }
+  if (balanceAfter === null) {
+    await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_purchases WHERE id = @id', { id: reserved.id });
+    return bad(res, `Insufficient Member E-Wallet balance. Required: ₹${price.toLocaleString('en-IN')}`);
+  }
+
+  // 3. Paid: confirm the purchase.
   const purchase = await db.queryOne(
     DB,
-    `INSERT INTO dbo.commerza_franchise_purchases
-      (member_regno, package_id, package_code, package_name, amount, commission_rate, quick_delivery_included, payment_status, status)
-     VALUES
-      (@regno, @pid, @pcode, @pname, @amt, @comm, @quick, 'paid_wallet', 'purchased')
-     RETURNING *`,
-    {
-      regno,
-      pid: pkg.id,
-      pcode: pkg.code,
-      pname: pkg.name,
-      amt: price,
-      comm: Number(pkg.commission_rate || 10),
-      quick: Boolean(pkg.quick_delivery_included),
-    }
+    "UPDATE dbo.commerza_franchise_purchases SET status = 'purchased', payment_status = 'paid_wallet', purchased_at = NOW() WHERE id = @id RETURNING *",
+    { id: reserved.id }
   );
 
   res.status(201).json({
     status: 'true',
     message: `${pkg.name} purchased via E-Wallet! You can now send your Town Franchise registration request to Admin.`,
-    walletBalance: Number(debited.available_fund || 0),
+    walletBalance: balanceAfter,
     purchase,
   });
 }));
@@ -162,23 +222,30 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
   }
 
   const b = req.body || {};
-  const requestedPincode = String(b.requestedPincode || '').trim();
-  const branchName = String(b.branchName || '').trim();
-  const ownerName = String(b.ownerName || '').trim();
-  const phone = String(b.phone || '').trim();
-  const email = String(b.email || '').trim();
-  const place = String(b.place || '').trim();
-  const counterAddress = String(b.counterAddress || '').trim();
+  const requestedPincode = str(b.requestedPincode);
+  const branchName = str(b.branchName);
+  const ownerName = str(b.ownerName);
+  const phone = cleanMobile(b.phone);
+  const email = str(b.email).toLowerCase();
+  const place = str(b.place);
+  const counterAddress = str(b.counterAddress);
   const password = String(b.password || '');
 
-  if (!/^[1-9]\d{5}$/.test(requestedPincode)) {
-    return res.status(400).json({ status: 'false', message: 'Enter a valid 6-digit pincode you want for your Town Franchise' });
-  }
-  if (!branchName || !phone) {
-    return res.status(400).json({ status: 'false', message: 'Branch name and phone are required' });
-  }
-  const pwErr = checkStrongPassword(password, { required: true });
-  if (pwErr) return res.status(400).json({ status: 'false', message: pwErr });
+  const err = firstError([
+    checkPin(requestedPincode, 'Requested pincode'),
+    checkText(branchName, 'Branch name', { required: true, min: 3, max: 150 }),
+    checkText(ownerName, 'Owner name', { required: true, min: 2, max: 150 }),
+    checkMobile(phone),
+    checkEmail(email, { required: false, max: 150 }),
+    checkText(place, 'Place', { required: false, max: 100 }),
+    checkText(counterAddress, 'Counter address', { required: false, max: 300 }),
+    checkStrongPassword(password, { required: true }),
+  ]);
+  if (err) return bad(res, err);
+  const taken = await identifierTaken({ phone, email });
+  if (taken) return bad(res, taken);
+  const clash = await pincodeClash([requestedPincode]);
+  if (clash) return bad(res, `${clash}. Choose another pincode for your Town Franchise.`);
 
   const code = `FRN${String(regno).slice(-3)}${Math.floor(100 + Math.random() * 900)}`;
   const pwHash = hashStaffPassword(password);
@@ -235,13 +302,16 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
   if (!rawCode || !password) {
     return res.status(400).json({ status: 'false', message: 'Franchise code / phone / email and password are required' });
   }
+  if (rawCode.length > 150 || password.length > 128) {
+    return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
+  }
 
   const fr = await db.queryOne(
     DB,
     `SELECT * FROM dbo.commerza_franchises
-     WHERE UPPER(code) = @codeUpper OR LOWER(email) = LOWER(@raw) OR phone = @raw
+     WHERE UPPER(code) = @codeUpper OR (@raw <> '' AND LOWER(email) = LOWER(@raw)) OR (@mobile <> '' AND phone IN (@raw, @mobile))
      ORDER BY id DESC LIMIT 1`,
-    { codeUpper, raw: rawCode }
+    { codeUpper, raw: rawCode, mobile: cleanMobile(rawCode) }
   );
   if (!fr) {
     return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
@@ -281,6 +351,29 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
   });
 }));
 
+// ---- Forgot password (email OTP) ----
+/**
+ * 1. POST /api/SendEmailOTP   { Email, Purpose: 'reset' }        emails a code
+ * 2. POST /api/VerifyEmailOTP { Email, Otp, Purpose: 'reset' }   returns emailVerifiedToken
+ * 3. POST /api/franchise/forgot-password { email, emailVerifiedToken, newPassword }
+ * The token proves the caller controls the email, which must be the franchise's registered email.
+ */
+router.post('/api/franchise/forgot-password', authLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const email = str(req.body?.email).toLowerCase();
+  const newPassword = String(req.body?.newPassword || '');
+  const err = firstError([checkEmail(email, { required: true, max: 150 }), checkStrongPassword(newPassword, { required: true })]);
+  if (err) return bad(res, err);
+  if (!checkEmailVerifiedToken(req.body?.emailVerifiedToken, email, 'reset')) {
+    return bad(res, 'Your email verification has expired. Request a new code and try again.');
+  }
+  const fr = await db.queryOne(DB, 'SELECT id, code, approval_status FROM dbo.commerza_franchises WHERE LOWER(email) = @email ORDER BY id DESC LIMIT 1', { email });
+  if (!fr) return bad(res, 'No Town Franchise account uses this email. Ask Admin to reset your password.');
+  if (String(fr.approval_status || 'approved').toLowerCase() === 'rejected') return bad(res, 'This Town Franchise application was rejected. Contact Admin.');
+  await db.exec(DB, 'UPDATE dbo.commerza_franchises SET password_hash = @h, updated_at = NOW() WHERE id = @id', { id: fr.id, h: hashStaffPassword(newPassword) });
+  res.json({ status: 'true', message: `Password changed for ${fr.code}. You can sign in now.`, code: fr.code });
+}));
+
 // ---- Profile & Password ----
 router.get('/api/franchise/profile', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
@@ -302,7 +395,25 @@ router.get('/api/franchise/profile', ...guard, asyncHandler(async (req, res) => 
 router.put('/api/franchise/profile', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const { owner_name, phone, email, counter_address, quick_delivery_enabled } = req.body || {};
+  const b = req.body || {};
+  const { quick_delivery_enabled } = b;
+  const owner_name = b.owner_name !== undefined ? str(b.owner_name) : undefined;
+  const phone = b.phone !== undefined ? cleanMobile(b.phone) : undefined;
+  const email = b.email !== undefined ? str(b.email).toLowerCase() : undefined;
+  const counter_address = b.counter_address !== undefined ? str(b.counter_address) : undefined;
+
+  const err = firstError([
+    owner_name !== undefined ? checkText(owner_name, 'Owner / Manager name', { required: true, min: 2, max: 150 }) : null,
+    owner_name && !/^[A-Za-z][A-Za-z .'-]*$/.test(owner_name) ? 'Owner / Manager name can contain only letters, spaces, dots and hyphens' : null,
+    phone !== undefined ? checkMobile(phone) : null,
+    email !== undefined ? checkEmail(email, { required: false, max: 150 }) : null,
+    counter_address !== undefined ? checkText(counter_address, 'Counter address', { required: true, min: 5, max: 300 }) : null,
+    quick_delivery_enabled !== undefined && typeof quick_delivery_enabled !== 'boolean' ? 'Quick delivery must be true or false' : null,
+  ]);
+  if (err) return bad(res, err);
+  const taken = await identifierTaken({ phone, email, exceptId: fid });
+  if (taken) return bad(res, taken);
+
   await db.exec(
     DB,
     `UPDATE dbo.commerza_franchises
@@ -315,10 +426,10 @@ router.put('/api/franchise/profile', ...guard, asyncHandler(async (req, res) => 
      WHERE id = @fid`,
     {
       fid,
-      owner_name: owner_name !== undefined ? String(owner_name).trim() : null,
-      phone: phone !== undefined ? String(phone).trim() : null,
-      email: email !== undefined ? String(email).trim() : null,
-      counter_address: counter_address !== undefined ? String(counter_address).trim() : null,
+      owner_name: owner_name ?? null,
+      phone: phone ?? null,
+      email: email ?? null,
+      counter_address: counter_address ?? null,
       quick: typeof quick_delivery_enabled === 'boolean' ? quick_delivery_enabled : null,
     }
   );
@@ -329,7 +440,9 @@ router.put('/api/franchise/profile', ...guard, asyncHandler(async (req, res) => 
 router.put('/api/franchise/password', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const { currentPassword, newPassword } = req.body || {};
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (!currentPassword) return bad(res, 'Current password is required');
   const fr = await db.queryOne(DB, 'SELECT id, password_hash FROM dbo.commerza_franchises WHERE id = @fid', { fid });
   if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
 
@@ -339,6 +452,7 @@ router.put('/api/franchise/password', ...guard, asyncHandler(async (req, res) =>
   }
   const err = checkStrongPassword(newPassword, { required: true });
   if (err) return res.status(400).json({ status: 'false', message: err });
+  if (newPassword === currentPassword) return bad(res, 'New password must be different from the current password');
 
   const nextHash = hashStaffPassword(newPassword);
   await db.exec(
@@ -364,17 +478,72 @@ router.get('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
 router.post('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const { name, phone = '', vehicle_no = '' } = req.body || {};
-  if (!String(name || '').trim()) {
-    return res.status(400).json({ status: 'false', message: 'Agent name is required' });
-  }
+  const v = await readAgentBody(req.body, fid, 0);
+  if (v.error) return bad(res, v.error);
   const agent = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchise_agents (franchise_id, name, phone, vehicle_no)
      VALUES (@fid, @name, @phone, @vehicle_no) RETURNING *`,
-    { fid, name: String(name).trim(), phone: String(phone).trim(), vehicle_no: String(vehicle_no).trim() }
+    { fid, ...v.values }
   );
-  res.json({ status: 'true', agent });
+  res.status(201).json({ status: 'true', message: 'Delivery agent added', agent });
+}));
+
+async function readAgentBody(body, fid, exceptId) {
+  const b = body || {};
+  const name = str(b.name);
+  const phone = cleanMobile(b.phone);
+  const vehicle_no = str(b.vehicle_no).toUpperCase();
+  const err = firstError([
+    checkText(name, 'Agent name', { required: true, min: 2, max: 150 }),
+    name && !/^[A-Za-z][A-Za-z .'-]*$/.test(name) ? 'Agent name can contain only letters, spaces, dots and hyphens' : null,
+    checkMobile(phone, 'Agent phone'),
+    checkVehicle(vehicle_no),
+  ]);
+  if (err) return { error: err };
+  const dup = await db.queryOne(DB, 'SELECT id FROM dbo.commerza_franchise_agents WHERE franchise_id = @fid AND phone = @phone AND id <> @id LIMIT 1', { fid, phone, id: exceptId });
+  if (dup) return { error: 'You already have an agent with this phone number' };
+  return { values: { name, phone, vehicle_no } };
+}
+
+router.put('/api/franchise/agents/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const id = posId(req.params.id);
+  const existing = id && await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_agents WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Agent not found' });
+  const v = await readAgentBody(req.body, fid, id);
+  if (v.error) return bad(res, v.error);
+  const agent = await db.queryOne(
+    DB,
+    'UPDATE dbo.commerza_franchise_agents SET name = @name, phone = @phone, vehicle_no = @vehicle_no WHERE id = @id RETURNING *',
+    { id, ...v.values }
+  );
+  res.json({ status: 'true', message: 'Agent updated', agent });
+}));
+
+/** Agents are never deleted (shipments and pickups keep pointing at them): they are deactivated. */
+router.post('/api/franchise/agents/:id/active', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const id = posId(req.params.id);
+  if (typeof req.body?.isActive !== 'boolean') return bad(res, 'isActive must be true or false');
+  const isActive = req.body.isActive;
+  if (!isActive) {
+    const busy = await db.scalar(
+      DB,
+      "SELECT COUNT(*)::int FROM dbo.commerza_franchise_shipments WHERE agent_id = @id AND franchise_id = @fid AND status = 'out_for_delivery'",
+      { id, fid }
+    );
+    if (busy > 0) return bad(res, `This agent has ${busy} shipment(s) out for delivery. Close them before deactivating.`);
+  }
+  const agent = await db.queryOne(
+    DB,
+    'UPDATE dbo.commerza_franchise_agents SET is_active = @isActive WHERE id = @id AND franchise_id = @fid RETURNING *',
+    { id: id || 0, fid, isActive }
+  );
+  if (!agent) return res.status(404).json({ status: 'false', message: 'Agent not found' });
+  res.json({ status: 'true', message: isActive ? 'Agent activated' : 'Agent deactivated', agent });
 }));
 
 // ---- Dashboard ----
@@ -450,6 +619,17 @@ router.get('/api/franchise/dashboard', ...guard, asyncHandler(async (req, res) =
 }));
 
 // ---- Shipments & New Booking ----
+/** Allowed next steps for a shipment. ndr = delivery attempt failed; rts = returned to sender. */
+const SHIPMENT_FLOW = {
+  booked: ['picked_up', 'cancelled'],
+  picked_up: ['in_hub'],
+  in_hub: ['out_for_delivery', 'rts'],
+  out_for_delivery: ['delivered', 'ndr'],
+  ndr: ['out_for_delivery', 'rts'],
+  delivered: [],
+  rts: [],
+  cancelled: [],
+};
 router.get('/api/franchise/shipments', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
@@ -491,6 +671,43 @@ router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) =
   const b = req.body || {};
 
   const fr = await db.queryOne(DB, 'SELECT pincode, commission_rate FROM dbo.commerza_franchises WHERE id = @fid', { fid });
+
+  const party = (p, who) => {
+    const o = p || {};
+    const name = str(o.name);
+    return {
+      values: { name, phone: cleanMobile(o.phone), pincode: str(o.pincode), address: str(o.address), city: str(o.city) },
+      error: firstError([
+        checkText(name, `${who} name`, { required: true, min: 2, max: 150 }),
+        checkMobile(o.phone, `${who} phone`),
+        checkPin(o.pincode, `${who} pincode`),
+        checkText(o.address, `${who} address`, { required: true, min: 5, max: 300 }),
+        checkText(o.city, `${who} city`, { required: false, max: 100 }),
+      ]),
+    };
+  };
+  const sender = party(b.sender, 'Sender');
+  const receiver = party(b.receiver, 'Receiver');
+  const isCod = String(b.paymentMode || 'prepaid').toLowerCase() === 'cod';
+  const vErr = firstError([
+    ['prepaid', 'cod'].includes(String(b.paymentMode || 'prepaid').toLowerCase()) ? null : 'Payment mode must be prepaid or cod',
+    sender.error,
+    receiver.error,
+    checkNumber(b.actualWeightKg, 'Actual weight (kg)', { required: true, min: 0.1, max: 100 }),
+    checkNumber(b.lengthCm, 'Length (cm)', { required: false, min: 0, max: 300 }),
+    checkNumber(b.breadthCm, 'Breadth (cm)', { required: false, min: 0, max: 300 }),
+    checkNumber(b.heightCm, 'Height (cm)', { required: false, min: 0, max: 300 }),
+    b.pieces !== undefined && b.pieces !== '' && !(Number.isInteger(Number(b.pieces)) && Number(b.pieces) >= 1 && Number(b.pieces) <= 50) ? 'Pieces must be a whole number from 1 to 50' : null,
+    checkNumber(b.declaredValue, 'Declared value', { required: false, min: 0, max: 1000000 }),
+    isCod ? checkNumber(b.codAmount, 'COD amount', { required: true, min: 1, max: 100000 }) : null,
+    checkText(b.contents, 'Contents', { required: true, min: 2, max: 200 }),
+    checkText(b.orderRef, 'Order reference', { required: false, max: 80 }),
+    checkText(b.paymentRef, 'Payment reference', { required: false, max: 80 }),
+  ]);
+  if (vErr) return bad(res, vErr);
+  b.sender = sender.values;
+  b.receiver = receiver.values;
+
   const actualKg = Math.max(0.1, Number(b.actualWeightKg || 0.5));
   const len = Number(b.lengthCm || 0);
   const br = Number(b.breadthCm || 0);
@@ -551,26 +768,61 @@ router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) =
 router.post('/api/franchise/shipments/:id/status', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const id = parseInt(req.params.id, 10) || 0;
-  const { status, agentId } = req.body || {};
-  const allowed = ['booked', 'picked_up', 'in_hub', 'out_for_delivery', 'delivered', 'ndr', 'rts'];
-  if (!allowed.includes(String(status || '').toLowerCase())) {
-    return res.status(400).json({ status: 'false', message: 'Invalid status' });
+  const id = posId(req.params.id) || 0;
+  const { agentId } = req.body || {};
+  const nextStatus = str(req.body?.status).toLowerCase();
+
+  const current = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_shipments WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!current) return res.status(404).json({ status: 'false', message: 'Shipment not found' });
+  const allowedNext = SHIPMENT_FLOW[current.status] || [];
+  if (!allowedNext.includes(nextStatus)) {
+    return bad(res, allowedNext.length
+      ? `A ${current.status.replace(/_/g, ' ')} shipment can only move to: ${allowedNext.map((s) => s.replace(/_/g, ' ')).join(', ')}`
+      : `A ${current.status.replace(/_/g, ' ')} shipment cannot be changed any more`);
   }
-  const nextStatus = String(status).toLowerCase();
+  let agent = null;
+  if (agentId !== undefined && agentId !== null && agentId !== '') {
+    agent = await ownActiveAgent(fid, agentId);
+    if (!agent) return bad(res, 'Select one of your active delivery agents');
+  }
+  if (nextStatus === 'out_for_delivery' && !agent && !current.agent_id) {
+    return bad(res, 'Assign a delivery agent before sending the shipment out for delivery');
+  }
+  const reason = str(req.body?.reason);
+  if (['ndr', 'cancelled', 'rts'].includes(nextStatus)) {
+    const rErr = checkText(reason, 'Reason', { required: true, min: 3, max: 200 });
+    if (rErr) return bad(res, rErr);
+  }
+
   const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_franchise_shipments
-     SET status = @status,
+     SET status = @status::text,
          agent_id = COALESCE(@agentId, agent_id),
-         cod_status = CASE WHEN payment_mode = 'cod' AND @status = 'delivered' THEN 'with_agent' ELSE cod_status END,
+         cod_status = CASE WHEN payment_mode = 'cod' AND @status::text = 'delivered' THEN 'with_agent' ELSE cod_status END,
+         status_note = CASE WHEN @reason::text <> '' THEN @reason::text ELSE status_note END,
          updated_at = NOW()
-     WHERE id = @id AND franchise_id = @fid
+     WHERE id = @id AND franchise_id = @fid AND status = @from
      RETURNING *`,
-    { id, fid, status: nextStatus, agentId: agentId ? parseInt(agentId, 10) : null }
+    { id, fid, status: nextStatus, from: current.status, agentId: agent ? agent.id : null, reason }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Shipment not found' });
-  res.json({ status: 'true', shipment: updated });
+  if (!updated) return res.status(409).json({ status: 'false', message: 'The shipment changed meanwhile. Refresh and try again.' });
+  res.json({ status: 'true', message: `Shipment ${updated.awb} is now ${nextStatus.replace(/_/g, ' ')}`, shipment: updated });
+}));
+
+/** The agent hands the COD cash they collected over to the franchise counter. */
+router.post('/api/franchise/shipments/:id/cod-collected', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_franchise_shipments SET cod_status = 'with_franchise', updated_at = NOW()
+     WHERE id = @id AND franchise_id = @fid AND payment_mode = 'cod' AND status = 'delivered' AND cod_status = 'with_agent'
+     RETURNING *`,
+    { id: posId(req.params.id) || 0, fid }
+  );
+  if (!updated) return bad(res, 'Only a delivered COD shipment whose cash is still with the agent can be marked as received');
+  res.json({ status: 'true', message: `₹${updated.cod_amount} received from the agent for ${updated.awb}`, shipment: updated });
 }));
 
 // ---- Pickups ----
@@ -610,11 +862,42 @@ router.get('/api/franchise/pickups', ...guard, asyncHandler(async (req, res) => 
   res.json({ status: 'true', pickups });
 }));
 
+const PICKUP_SLOTS = ['Any time', '09:00-12:00', '12:00-15:00', '15:00-18:00', '18:00-21:00'];
+/** Allowed next steps for a pickup request. */
+const PICKUP_FLOW = {
+  REQUESTED: ['ASSIGNED', 'CANCELLED'],
+  ASSIGNED: ['ASSIGNED', 'COMPLETED', 'FAILED', 'CANCELLED'],
+  FAILED: ['ASSIGNED', 'CANCELLED'],
+  COMPLETED: [],
+  CANCELLED: [],
+};
+
 router.post('/api/franchise/pickups', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
   const b = req.body || {};
-  const pickupCode = genCode('PK');
+  const pincode = str(b.pincode);
+  const pickupDate = str(b.pickup_date);
+  const slot = str(b.slot) || 'Any time';
+  const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  const maxDate = new Date(Date.now() + (5.5 * 3600 + 30 * 86400) * 1000).toISOString().slice(0, 10);
+
+  const err = firstError([
+    checkText(b.seller_name, 'Seller name', { required: true, min: 2, max: 150 }),
+    checkMobile(b.contact_phone, 'Contact phone'),
+    checkText(b.address, 'Pickup address', { required: true, min: 5, max: 300 }),
+    checkPin(pincode),
+    PICKUP_SLOTS.includes(slot) ? null : 'Select a valid pickup slot',
+    pickupDate && !isDate(pickupDate) ? 'Pickup date is invalid' : null,
+    pickupDate && pickupDate < today ? 'Pickup date cannot be in the past' : null,
+    pickupDate && pickupDate > maxDate ? 'Pickup date can be at most 30 days ahead' : null,
+    !(Number.isInteger(Number(b.expected_pieces ?? 1)) && Number(b.expected_pieces ?? 1) >= 1 && Number(b.expected_pieces ?? 1) <= 100)
+      ? 'Expected pieces must be a whole number from 1 to 100' : null,
+  ]);
+  if (err) return bad(res, err);
+  const pins = await territoryPincodes(fid);
+  if (!pins.includes(pincode)) return bad(res, `Pickup pincode must be in your territory (${pins.join(', ') || 'none assigned'})`);
+
   const row = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchise_pickups
@@ -623,47 +906,75 @@ router.post('/api/franchise/pickups', ...guard, asyncHandler(async (req, res) =>
       (@code, @fid, @seller, @phone, @address, @pin, @slot, COALESCE(@pdate::date, CURRENT_DATE), @pieces)
      RETURNING *`,
     {
-      code: pickupCode,
+      code: genCode('PK'),
       fid,
-      seller: String(b.seller_name || '').trim(),
-      phone: String(b.contact_phone || '').trim(),
-      address: String(b.address || '').trim(),
-      pin: String(b.pincode || '').trim(),
-      slot: String(b.slot || 'Any time'),
-      pdate: b.pickup_date || null,
-      pieces: Math.max(1, parseInt(b.expected_pieces || 1, 10) || 1),
+      seller: str(b.seller_name),
+      phone: cleanMobile(b.contact_phone),
+      address: str(b.address),
+      pin: pincode,
+      slot,
+      pdate: pickupDate || null,
+      pieces: Number(b.expected_pieces ?? 1),
     }
   );
-  res.json({ status: 'true', pickup: row });
+  res.status(201).json({ status: 'true', message: `Pickup ${row.pickup_code} created`, pickup: row });
 }));
 
 router.post('/api/franchise/pickups/:id/action', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const id = parseInt(req.params.id, 10) || 0;
-  const { agentId, status, collectedPieces } = req.body || {};
+  const id = posId(req.params.id) || 0;
+  const { agentId, collectedPieces } = req.body || {};
+  const current = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_pickups WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!current) return res.status(404).json({ status: 'false', message: 'Pickup not found' });
+
+  // Assigning an agent without a status means ASSIGNED.
+  const nextStatus = str(req.body?.status).toUpperCase() || (agentId ? 'ASSIGNED' : '');
+  const allowedNext = PICKUP_FLOW[current.status] || [];
+  if (!allowedNext.includes(nextStatus)) {
+    return bad(res, allowedNext.length
+      ? `A ${current.status} pickup can only move to: ${[...new Set(allowedNext)].join(', ')}`
+      : `A ${current.status} pickup cannot be changed any more`);
+  }
+
+  let agent = null;
+  if (nextStatus === 'ASSIGNED') {
+    agent = await ownActiveAgent(fid, agentId);
+    if (!agent) return bad(res, 'Select one of your active delivery agents');
+  }
+  let collected = null;
+  if (nextStatus === 'COMPLETED') {
+    collected = Number(collectedPieces ?? current.expected_pieces);
+    if (!Number.isInteger(collected) || collected < 1 || collected > 100) {
+      return bad(res, 'Collected pieces must be a whole number from 1 to 100');
+    }
+  }
+  const reason = str(req.body?.reason);
+  if (['FAILED', 'CANCELLED'].includes(nextStatus)) {
+    const rErr = checkText(reason, 'Reason', { required: true, min: 3, max: 200 });
+    if (rErr) return bad(res, rErr);
+  }
+
   const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_franchise_pickups
      SET agent_id = COALESCE(@agentId, agent_id),
-         status = COALESCE(@status, status),
+         status = @status,
          collected_pieces = COALESCE(@collected, collected_pieces),
+         status_note = CASE WHEN @reason::text <> '' THEN @reason::text ELSE status_note END,
          updated_at = NOW()
-     WHERE id = @id AND franchise_id = @fid
+     WHERE id = @id AND franchise_id = @fid AND status = @from
      RETURNING *`,
-    {
-      id,
-      fid,
-      agentId: agentId ? parseInt(agentId, 10) : null,
-      status: status ? String(status).toUpperCase() : null,
-      collected: collectedPieces !== undefined ? parseInt(collectedPieces, 10) : null,
-    }
+    { id, fid, from: current.status, status: nextStatus, agentId: agent ? agent.id : null, collected, reason }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Pickup not found' });
-  res.json({ status: 'true', pickup: updated });
+  if (!updated) return res.status(409).json({ status: 'false', message: 'The pickup changed meanwhile. Refresh and try again.' });
+  res.json({ status: 'true', message: `Pickup ${updated.pickup_code} is now ${nextStatus}`, pickup: updated });
 }));
 
 // ---- Bags & Manifests ----
+/** OPEN (add/remove parcels) -> SEALED (seal no.) -> DISPATCHED (vehicle) -> RECEIVED. */
+const BAG_FLOW = { OPEN: ['SEALED'], SEALED: ['OPEN', 'DISPATCHED'], DISPATCHED: ['RECEIVED'], RECEIVED: [] };
+
 router.get('/api/franchise/bags', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
@@ -692,11 +1003,35 @@ router.get('/api/franchise/bags', ...guard, asyncHandler(async (req, res) => {
   res.json({ status: 'true', bags });
 }));
 
+router.get('/api/franchise/bags/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const bag = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_bags WHERE id = @id AND franchise_id = @fid', { id: posId(req.params.id) || 0, fid });
+  if (!bag) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  const items = await db.query(
+    DB,
+    `SELECT s.id, s.awb, s.status, s.dest_pincode, s.pieces, s.chargeable_weight_kg, s.receiver_json
+     FROM dbo.commerza_franchise_bag_items bi JOIN dbo.commerza_franchise_shipments s ON s.id = bi.shipment_id
+     WHERE bi.bag_id = @id ORDER BY bi.id`,
+    { id: bag.id }
+  );
+  res.json({ status: 'true', bag, items });
+}));
+
 router.post('/api/franchise/bags', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
   const b = req.body || {};
-  const bagCode = genCode('BAG');
+  const direction = str(b.direction || 'outbound').toLowerCase();
+  const err = firstError([
+    ['outbound', 'inbound'].includes(direction) ? null : 'Direction must be outbound or inbound',
+    checkText(b.from_hub, 'From hub', { required: true, min: 2, max: 150 }),
+    checkText(b.to_hub, 'To hub', { required: true, min: 2, max: 150 }),
+    str(b.from_hub) && str(b.from_hub).toLowerCase() === str(b.to_hub).toLowerCase() ? 'From hub and To hub must be different' : null,
+    checkVehicle(b.vehicle_no),
+    checkText(b.seal_no, 'Seal number', { required: false, max: 50 }),
+  ]);
+  if (err) return bad(res, err);
   const bag = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchise_bags
@@ -705,35 +1040,89 @@ router.post('/api/franchise/bags', ...guard, asyncHandler(async (req, res) => {
       (@code, @fid, @dir, @fromHub, @toHub, @vehicle, @seal, 'OPEN')
      RETURNING *`,
     {
-      code: bagCode,
+      code: genCode('BAG'),
       fid,
-      dir: String(b.direction || 'outbound'),
-      fromHub: String(b.from_hub || ''),
-      toHub: String(b.to_hub || ''),
-      vehicle: String(b.vehicle_no || ''),
-      seal: String(b.seal_no || ''),
+      dir: direction,
+      fromHub: str(b.from_hub),
+      toHub: str(b.to_hub),
+      vehicle: str(b.vehicle_no).toUpperCase(),
+      seal: str(b.seal_no).toUpperCase(),
     }
   );
-  res.json({ status: 'true', bag });
+  res.status(201).json({ status: 'true', message: `Bag ${bag.bag_code} opened`, bag });
+}));
+
+/** Add a parcel (by AWB) to an OPEN bag: it must be this franchise's, in the hub, and not in another unreceived bag. */
+router.post('/api/franchise/bags/:id/items', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const awb = str(req.body?.awb).toUpperCase();
+  if (!/^[A-Z0-9-]{6,40}$/.test(awb)) return bad(res, 'Enter a valid AWB number');
+  const bag = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_bags WHERE id = @id AND franchise_id = @fid', { id: posId(req.params.id) || 0, fid });
+  if (!bag) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  if (bag.status !== 'OPEN') return bad(res, 'Parcels can only be added to an OPEN bag');
+  const s = await db.queryOne(DB, 'SELECT id, awb, status FROM dbo.commerza_franchise_shipments WHERE UPPER(awb) = @awb AND franchise_id = @fid', { awb, fid });
+  if (!s) return bad(res, `AWB ${awb} is not one of your shipments`);
+  if (s.status !== 'in_hub') return bad(res, `AWB ${awb} is ${s.status.replace(/_/g, ' ')}; only parcels in the hub can be bagged`);
+  const inBag = await db.queryOne(
+    DB,
+    `SELECT b.bag_code FROM dbo.commerza_franchise_bag_items bi JOIN dbo.commerza_franchise_bags b ON b.id = bi.bag_id
+     WHERE bi.shipment_id = @sid AND b.status <> 'RECEIVED' LIMIT 1`,
+    { sid: s.id }
+  );
+  if (inBag) return bad(res, `AWB ${awb} is already in bag ${inBag.bag_code}`);
+  await db.exec(DB, 'INSERT INTO dbo.commerza_franchise_bag_items (bag_id, shipment_id) VALUES (@bid, @sid) ON CONFLICT DO NOTHING', { bid: bag.id, sid: s.id });
+  await db.exec(DB, 'UPDATE dbo.commerza_franchise_bags SET updated_at = NOW() WHERE id = @id', { id: bag.id });
+  res.status(201).json({ status: 'true', message: `${awb} added to ${bag.bag_code}` });
+}));
+
+router.delete('/api/franchise/bags/:id/items/:shipmentId', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const bag = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_bags WHERE id = @id AND franchise_id = @fid', { id: posId(req.params.id) || 0, fid });
+  if (!bag) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  if (bag.status !== 'OPEN') return bad(res, 'Parcels can only be removed from an OPEN bag');
+  const n = await db.exec(DB, 'DELETE FROM dbo.commerza_franchise_bag_items WHERE bag_id = @bid AND shipment_id = @sid', { bid: bag.id, sid: posId(req.params.shipmentId) || 0 });
+  if (!n) return res.status(404).json({ status: 'false', message: 'That parcel is not in this bag' });
+  res.json({ status: 'true', message: 'Parcel removed from the bag' });
 }));
 
 router.post('/api/franchise/bags/:id/status', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const id = parseInt(req.params.id, 10) || 0;
-  const { status, seal_no } = req.body || {};
+  const id = posId(req.params.id) || 0;
+  const bag = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_bags WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!bag) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  const next = str(req.body?.status).toUpperCase();
+  const allowedNext = BAG_FLOW[bag.status] || [];
+  if (!allowedNext.includes(next)) {
+    return bad(res, allowedNext.length ? `A ${bag.status} bag can only move to: ${allowedNext.join(', ')}` : `A ${bag.status} bag cannot be changed any more`);
+  }
+  const seal = str(req.body?.seal_no || bag.seal_no).toUpperCase();
+  const vehicle = str(req.body?.vehicle_no || bag.vehicle_no).toUpperCase();
+  if (next === 'SEALED') {
+    const items = await db.scalar(DB, 'SELECT COUNT(*)::int FROM dbo.commerza_franchise_bag_items WHERE bag_id = @id', { id });
+    if (!items) return bad(res, 'Add at least one parcel before sealing the bag');
+    if (!/^[A-Z0-9-]{3,50}$/.test(seal)) return bad(res, 'Enter the seal number (3-50 letters / digits) to seal the bag');
+  }
+  if (next === 'DISPATCHED') {
+    const vErr = checkVehicle(vehicle, { required: true });
+    if (vErr) return bad(res, vErr);
+  }
+  const note = str(req.body?.discrepancy_note);
+  if (note.length > 500) return bad(res, 'Discrepancy note must be 500 characters or fewer');
+
   const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_franchise_bags
-     SET status = COALESCE(@status, status),
-         seal_no = COALESCE(@seal, seal_no),
-         updated_at = NOW()
-     WHERE id = @id AND franchise_id = @fid
+     SET status = @status, seal_no = @seal, vehicle_no = @vehicle,
+         discrepancy_note = CASE WHEN @note::text <> '' THEN @note::text ELSE discrepancy_note END, updated_at = NOW()
+     WHERE id = @id AND franchise_id = @fid AND status = @from
      RETURNING *`,
-    { id, fid, status: status ? String(status).toUpperCase() : null, seal: seal_no || null }
+    { id, fid, from: bag.status, status: next, seal, vehicle, note }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Bag not found' });
-  res.json({ status: 'true', bag: updated });
+  if (!updated) return res.status(409).json({ status: 'false', message: 'The bag changed meanwhile. Refresh and try again.' });
+  res.json({ status: 'true', message: `Bag ${updated.bag_code} is now ${next}`, bag: updated });
 }));
 
 // ---- Custody & Reports ----
@@ -742,6 +1131,9 @@ router.get('/api/franchise/custody', ...guard, asyncHandler(async (req, res) => 
   const fid = Number(req.user.franchiseId);
   const from = String(req.query.from || '').trim() || new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10);
   const to = String(req.query.to || '').trim() || new Date().toISOString().slice(0, 10);
+  if (!isDate(from) || !isDate(to)) return bad(res, 'Dates must be valid (YYYY-MM-DD)');
+  if (from > to) return bad(res, '"From" date must be on or before "To" date');
+  if ((Date.parse(to) - Date.parse(from)) / 86400000 > 366) return bad(res, 'Date range can be at most one year');
 
   const [
     parcelsInHand,
@@ -923,22 +1315,65 @@ router.get('/api/franchise/prime-sellers', ...guard, asyncHandler(async (req, re
 }));
 
 // ---- COD Remittance ----
+/**
+ * Hand all COD cash held at the counter (cod_status = with_franchise) over to head office.
+ * The amount is the sum of those shipments; if the client sends an amount it must match.
+ */
 router.post('/api/franchise/cod/remit', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
-  const amount = Number(req.body?.amount || 0);
-  const reference_no = String(req.body?.reference_no || '').trim();
-  const notes = String(req.body?.notes || '').trim();
-  if (!(amount > 0)) {
-    return res.status(400).json({ status: 'false', message: 'Amount must be greater than 0' });
-  }
-  const row = await db.queryOne(
-    DB,
-    `INSERT INTO dbo.commerza_franchise_cod_remittances (franchise_id, amount, reference_no, notes)
-     VALUES (@fid, @amount, @ref, @notes) RETURNING *`,
-    { fid, amount, ref: reference_no, notes }
-  );
-  res.json({ status: 'true', remittance: row });
+  const reference_no = str(req.body?.reference_no).toUpperCase();
+  const notes = str(req.body?.notes);
+  const err = firstError([
+    !/^[A-Z0-9/-]{4,80}$/.test(reference_no) ? 'Enter the bank / UPI reference number (4-80 letters or digits)' : null,
+    checkText(notes, 'Notes', { required: false, max: 300 }),
+    checkNumber(req.body?.amount, 'Amount', { required: false, min: 1, max: 10000000 }),
+  ]);
+  if (err) return bad(res, err);
+
+  const result = await db.tx(DB, async (t) => {
+    const rows = await t.query(
+      `SELECT id, cod_amount FROM dbo.commerza_franchise_shipments
+       WHERE franchise_id = @fid AND payment_mode = 'cod' AND cod_status = 'with_franchise' FOR UPDATE`,
+      { fid }
+    );
+    const total = Number(rows.reduce((s, r) => s + Number(r.cod_amount || 0), 0).toFixed(2));
+    if (!rows.length || total <= 0) return { error: 'There is no COD cash at your counter to remit' };
+    const sent = req.body?.amount;
+    if (sent !== undefined && sent !== null && sent !== '' && Math.abs(Number(sent) - total) > 0.009) {
+      return { error: `Amount must equal the COD cash at your counter: ₹${total.toFixed(2)}` };
+    }
+    const row = await t.queryOne(
+      `INSERT INTO dbo.commerza_franchise_cod_remittances (franchise_id, amount, reference_no, notes, shipment_count)
+       VALUES (@fid, @amount, @ref, @notes, @n) RETURNING *`,
+      { fid, amount: total, ref: reference_no, notes, n: rows.length }
+    );
+    await t.exec(
+      `UPDATE dbo.commerza_franchise_shipments SET cod_status = 'remitted', cod_remittance_id = @rid, updated_at = NOW()
+       WHERE id = ANY(@ids::int[])`,
+      { rid: row.id, ids: rows.map((r) => r.id) }
+    );
+    return { row };
+  });
+  if (result.error) return bad(res, result.error);
+  res.status(201).json({ status: 'true', message: `₹${Number(result.row.amount).toFixed(2)} remitted for ${result.row.shipment_count} shipment(s)`, remittance: result.row });
+}));
+
+router.get('/api/franchise/cod/remittances', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const [remittances, pending] = await Promise.all([
+    db.query(DB, 'SELECT * FROM dbo.commerza_franchise_cod_remittances WHERE franchise_id = @fid ORDER BY remitted_at DESC LIMIT 100', { fid }),
+    db.query(
+      DB,
+      `SELECT s.id, s.awb, s.cod_amount, s.cod_status, s.receiver_json, s.updated_at, a.name AS agent_name
+       FROM dbo.commerza_franchise_shipments s LEFT JOIN dbo.commerza_franchise_agents a ON a.id = s.agent_id
+       WHERE s.franchise_id = @fid AND s.payment_mode = 'cod' AND s.status = 'delivered' AND s.cod_status IN ('with_agent','with_franchise')
+       ORDER BY s.updated_at DESC`,
+      { fid }
+    ),
+  ]);
+  res.json({ status: 'true', remittances, pending });
 }));
 
 module.exports = router;
