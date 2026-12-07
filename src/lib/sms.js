@@ -60,8 +60,11 @@ try {
   console.error('[sms] SMS_API_HEADERS is not valid JSON; ignored.');
 }
 
+// SMS_ENABLED=false switches all SMS sending off (OTP login then works like before: dummy OTP in the response outside production)
+const ENABLED = String(env.SMS_ENABLED || 'true').trim().toLowerCase() !== 'false';
+
 function isConfigured() {
-  return Boolean(API_URL);
+  return ENABLED && Boolean(API_URL);
 }
 
 function normaliseMobile(v) {
