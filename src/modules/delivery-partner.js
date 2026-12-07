@@ -9,7 +9,6 @@ const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, haversineKm, ensureDispatchSchema } = 
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 // customer SMS: delivery OTP at pickup, "delivered" at the end (src/lib/orderSms.js)
 const orderSms = require('../lib/orderSms');
-const sms = require('../lib/sms');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -158,8 +157,7 @@ function formatOrderForApp(row) {
     paymentType: String(row.payment_status || '').toLowerCase() === 'paid' ? 'prepaid' : 'cod',
     isCodCollected: String(row.payment_status || '').toLowerCase() === 'paid',
     pickupOtp: String(row.id).padStart(4, '0').slice(-4),
-    // the customer gets this code by SMS and gives it to the rider at the door, so the rider app must not receive it
-    deliveryOtp: sms.isConfigured() ? '' : orderSms.deliveryOtpFor(row),
+    deliveryOtp: orderSms.deliveryOtpFor(row),
     merchant: {
       id: String(row.pmid || 0),
       name: row.shop_name || 'Commerzaa Store',

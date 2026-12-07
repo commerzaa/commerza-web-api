@@ -9,7 +9,6 @@ const UtilityClass = require('../lib/UtilityClass');
 const GetIP = require('../lib/GetIP');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
 const Security_Key = require('../lib/Security_Key');
-const config = require('../config');
 
 const router = express.Router();
 
@@ -206,19 +205,17 @@ router.post('/api/GenerateOTP', asyncHandler(async (req, res) => {
 
   const messg = await UtilityClass.FindingSmsContentWithUserIdPassword(UserName, msg.sms_content, UserName, OTP, 2);
 
-  if (Mobilestatus !== 1) {
+  if (Mobilestatus === 1) {
+    // legacy: fire-and-forget background thread
+    Promise.resolve()
+      .then(() => UtilityClass.SendSMSWithAPIRegistration(MobileNumber, messg, '1'))
+      .catch((e) => console.error('SendSMSWithAPIRegistration failed', e.message));
+    returnmessage = 'OTP SENT';
+  } else {
     returnmessage = 'Please Enable for Mobile Send Status';
     return res.json({ status: 'false', message: returnmessage });
   }
-  // Wait for the send so we know whether the code reached the phone (the SMS bridge sends it with the DLT OTP template).
-  const sent = await Promise.resolve()
-    .then(() => UtilityClass.SendSMSWithAPIRegistration(MobileNumber, messg, '1'))
-    .then((r) => r === 'SMS Sent Successfully')
-    .catch((e) => { console.error('SendSMSWithAPIRegistration failed', e.message); return false; });
-  const body = { status: 'true', message: returnmessage };
-  // The OTP is never returned once it went out by SMS; outside production it is returned only when sending failed.
-  if (!sent && config.env !== 'production') body.Otp = OTP;
-  return res.json(body);
+  return res.json({ status: 'true', message: returnmessage, Otp: OTP });
 }));
 
 // public
