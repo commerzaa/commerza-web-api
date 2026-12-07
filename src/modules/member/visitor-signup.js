@@ -333,6 +333,11 @@ router.all(`${BASE}/SignUpNow{/:id}`, asyncHandler(async (req, res) => {
       const LoginEmailOTP = sessionOtp(req, 'SessionEmailOTP');
       if (VerificationEmailOtp !== LoginEmailOTP) return res.json('Please Enter Valid Email OTP .');
     }
+    // Email must be verified with a code from POST /api/VerifyEmailOTP (Purpose signup). MEMBER_SIGNUP_EMAIL_VERIFY=false turns this off.
+    if (String(process.env.MEMBER_SIGNUP_EMAIL_VERIFY || 'true').toLowerCase() !== 'false'
+      && !require('../email-otp').checkEmailVerifiedToken(p.EmailVerifiedToken, email, 'signup')) {
+      return res.json('Please verify your email address with the code we sent you.');
+    }
     if (!isNull(GoogleCaptcha) && GoogleCaptcha !== '') {
       const isCapthcaValid = await ValidateCaptcha(GoogleCaptcha);
       if (!isCapthcaValid) return res.json('Invalid Captcha.');

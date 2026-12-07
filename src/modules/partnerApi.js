@@ -551,28 +551,25 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     return res.status(400).json({ status: 'false', message: 'Email ID is required to send Email OTP' });
   }
 
-  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const otp = String(require('crypto').randomInt(100000, 1000000));
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   storeActivationOtp(loginId, otp);
   storeActivationOtp(targetEmail, otp);
 
+  // Sent from the Gmail account in .env (src/lib/mailer.js)
   let emailSent = false;
-  try {
-    const SendMail = require('../lib/SendMail');
-    const mailRes = await SendMail.Send(
-      Number(m.regno || 0),
-      '',
-      targetEmail,
-      '',
-      '',
-      'Commerzaa Business Account Activation OTP',
-      `<p>Hello ${[m.fname, m.lname].filter(Boolean).join(' ') || loginId},</p>
-       <p>Your OTP to activate your Commerzaa Business Account (<strong>${loginId}</strong>) is: <strong style="font-size:18px;">${otp}</strong></p>
-       <p>This OTP is valid for 10 minutes.</p>`,
-      'Commerzaa'
-    );
-    emailSent = mailRes === 's';
-  } catch { /* fallback to devOtp in non-production when SMTP is not configured */ }
+  const mailer = require('../lib/mailer');
+  if (mailer.isConfigured()) {
+    try {
+      await mailer.sendOtpEmail({ to: targetEmail, otp, name: [m.fname, m.lname].filter(Boolean).join(' ') || loginId, purpose: 'verify', validMinutes: 10 });
+      emailSent = true;
+    } catch (e) {
+      console.error('[partner] activation OTP email failed:', e.message);
+    }
+  }
+  if (!emailSent && config.env === 'production') {
+    return res.status(502).json({ status: 'false', message: 'We could not send the OTP email right now. Please try again in a minute.' });
+  }
 
   res.json({
     status: 'true',
@@ -3008,6 +3005,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
     { id, pmid, status }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (status === 'delivered') require('../lib/orderSms').notifyDelivered(id); // customer SMS
   if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
   }

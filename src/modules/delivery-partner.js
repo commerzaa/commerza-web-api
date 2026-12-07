@@ -7,6 +7,8 @@ const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, haversineKm, ensureDispatchSchema } = require('../lib/deliveryDispatch');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
+// customer SMS: delivery OTP at pickup, "delivered" at the end (src/lib/orderSms.js)
+const orderSms = require('../lib/orderSms');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -155,7 +157,7 @@ function formatOrderForApp(row) {
     paymentType: String(row.payment_status || '').toLowerCase() === 'paid' ? 'prepaid' : 'cod',
     isCodCollected: String(row.payment_status || '').toLowerCase() === 'paid',
     pickupOtp: String(row.id).padStart(4, '0').slice(-4),
-    deliveryOtp: String(Number(row.id) + 1234).padStart(4, '0').slice(-4),
+    deliveryOtp: orderSms.deliveryOtpFor(row),
     merchant: {
       id: String(row.pmid || 0),
       name: row.shop_name || 'Commerzaa Store',
@@ -1073,6 +1075,8 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
      WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
     { id, pmid, uid: req.user.uid, status: dbStatus }
   );
+  if (dbStatus === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
+  if (dbStatus === 'delivered') orderSms.notifyDelivered(id);
 const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
 res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
@@ -1096,6 +1100,7 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
   if (!updated) {
     return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   }
+  await orderSms.sendDeliveryOtp(id); // the customer gets the code to give the rider at the door
   res.json({ status: 'true', verified: true });
 }));
 
@@ -1103,8 +1108,8 @@ router.post('/api/delivery/orders/:id/verify-delivery', ...guard, asyncHandler(a
   await ensureDeliveryColumns();
   const id = parseInt(req.params.id, 10);
   const otp = String(req.body?.deliveryOtp || '').trim();
-  const expectedOtp = String(Number(id) + 1234).padStart(4, '0').slice(-4);
-  if (otp !== expectedOtp) {
+  const expectedOtp = await orderSms.storedDeliveryOtp(id);
+  if (!expectedOtp || otp !== expectedOtp) {
     return res.status(400).json({ status: 'false', message: 'Invalid Customer Delivery OTP' });
   }
   res.json({ status: 'true', verified: true });
@@ -1126,6 +1131,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
      WHERE id = @id AND assigned_delivery_user_id = @uid`,
     { id, uid: req.user.uid, cod: isCodCollected }
   );
+  orderSms.notifyDelivered(id);
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));

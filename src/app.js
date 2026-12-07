@@ -7,6 +7,8 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const compression = require('compression');
 const config = require('./config');
+// Gmail SMTP for every outgoing mail (must load before any module sends mail): see src/lib/mailer.js
+require('./lib/mailer');
 
 // MVC route namespaces reference shared libraries that do not all have
 // namespace-local copies. Resolve missing namespace imports against src/lib.
@@ -34,6 +36,9 @@ Module._resolveFilename = function resolveFilename(request, parent, isMain, opti
     return originalResolveFilename.call(this, candidate, parent, isMain, options);
   }
 };
+
+// DLT-registered OTP SMS for the legacy senders (after the resolver above, before any route): see src/lib/smsLegacyBridge.js
+require('./lib/smsLegacyBridge').install();
 
 const params = require('./middleware/params');
 const { notFound, errorHandler } = require('./middleware/error');

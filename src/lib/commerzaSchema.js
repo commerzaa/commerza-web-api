@@ -454,6 +454,7 @@ async function ensureCommerzaSchema() {
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS parent_franchise_id INTEGER REFERENCES dbo.commerza_franchises(id) ON DELETE SET NULL;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS state_name VARCHAR(100) NOT NULL DEFAULT 'Kerala';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS zone_name VARCHAR(100) NOT NULL DEFAULT '';
