@@ -4,7 +4,7 @@ const path = require('path');
 const express = require('express');
 const db = require('../db');
 const config = require('../config');
-const { signToken, auth, requireType } = require('../middleware/auth');
+const { signToken, auth, optionalAuth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
@@ -24,6 +24,8 @@ const {
   checkNumber, checkPassword, checkOptionalRegex, firstError,
 } = require('../lib/validators');
 const shiprocket = require('../lib/shiprocket');
+const orderSms = require('../lib/orderSms');
+const orderEmails = require('../lib/orderEmails');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -2680,9 +2682,13 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
 }));
 
 // ---- Storefront Customer Order Placement (Public: Website / App / Customer / Merchant / Franchise)
-router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
+router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res) => {
   await ensureDispatchSchema();
+  await orderEmails.ensureOrderEmailColumns();
   const b = req.body || {};
+  const customerClid = req.user && req.user.userType === 'customer' && Number.isInteger(Number(req.user.clid))
+    ? Number(req.user.clid)
+    : null;
   const items = Array.isArray(b.items) ? b.items : [];
   if (items.length === 0) {
     return res.status(400).json({ status: 'false', message: 'Order items are required' });
@@ -2734,12 +2740,12 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
     const row = await db.queryOne(
       DB,
       `INSERT INTO commerza_orders (
-         order_number, pmid, customer_name, customer_phone, customer_email,
+         order_number, pmid, customer_clid, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
          subtotal, total_amount, payment_status, fulfillment_status, items_json
        ) VALUES (
-         @orderNumber, @pmid, @name, @phone, @email,
+         @orderNumber, @pmid, @customerClid, @name, @phone, @email,
          @addr, @pin, @lat, @lng,
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb
@@ -2747,6 +2753,7 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
       {
         orderNumber,
         pmid,
+        customerClid,
         name: customerName,
         phone: customerPhone,
         email: customerEmail,
@@ -2779,6 +2786,8 @@ router.post('/api/storefront/orders', asyncHandler(async (req, res) => {
       deliveryBreakdown: breakdown,
     });
   }
+
+  orderEmails.notifyOrderPlaced(createdOrders, { paymentMethod: b.paymentMethod, clid: customerClid });
 
   res.status(201).json({
     status: 'true',
@@ -2852,6 +2861,9 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
   let notifiedRiders = [];
   if (row && method === 'local') {
     notifiedRiders = await notifyNearbyDeliveryBoys(row).catch(() => []);
+  }
+  if (row) {
+    orderEmails.notifyOrderPlaced([row], { paymentMethod: b.paymentMethod });
   }
 
   res.status(201).json({
@@ -2940,7 +2952,7 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
 
-  const updated = await db.exec(
+  const updatedRow = await db.queryOne(
     DB,
     `UPDATE commerza_orders
      SET assigned_delivery_user_id = @uid,
@@ -2949,7 +2961,8 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
          assigned_at = NOW(),
          fulfillment_status = CASE WHEN @markOut AND fulfillment_status IN ('pending','accepted','preparing') THEN 'out_for_delivery' ELSE fulfillment_status END,
          updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid`,
+     WHERE id = @id AND pmid = @pmid
+     RETURNING id, fulfillment_status`,
     {
       id,
       pmid,
@@ -2959,7 +2972,14 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
       markOut: Boolean(markOutForDelivery),
     }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (!updatedRow) return res.status(404).json({ status: 'false', message: 'Order not found' });
+
+  if (updatedRow.fulfillment_status === 'out_for_delivery') {
+    await orderSms.sendDeliveryOtp(id);
+    orderEmails.notifyOrderStatus(id, 'out_for_delivery', { riderName: rider.full_name, riderPhone: rider.phone || '' });
+  } else {
+    orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name, riderPhone: rider.phone || '', force: true });
+  }
 
   res.json({ status: 'true', message: `Order assigned to ${rider.full_name}`, deliveryBoy: rider });
 }));
@@ -2987,6 +3007,7 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   if (method === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
   }
+  orderEmails.notifyOrderStatus(id, updatedOrder.fulfillment_status);
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
 }));
 
@@ -3005,7 +3026,9 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
     { id, pmid, status }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  if (status === 'delivered') require('../lib/orderSms').notifyDelivered(id); // customer SMS
+  if (status === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
+  if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
+  orderEmails.notifyOrderStatus(id, status);
   if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
   }
@@ -3098,6 +3121,11 @@ router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubsc
     `UPDATE commerza_orders SET delivery_method = 'shiprocket', fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`,
     { oid: order.id }
   );
+  orderEmails.notifyOrderStatus(order.id, 'shipped', {
+    awbCode,
+    courierName,
+    trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
+  });
 
   res.json({ status: 'true', message: 'Shiprocket shipment created', awbCode, courierName, shiprocket: srRes });
 }));

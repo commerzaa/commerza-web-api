@@ -53,6 +53,10 @@ async function emailTakenMessage(account, email) {
     const used = await db.scalar(DB, 'select 1 from dbo.tbl_customerlogin where lower(emailid) = @email and did = @did limit 1', { email, did });
     return used ? 'This email address is already registered. Please sign in.' : null;
   }
+  if (account === 'delivery') {
+    const used = await db.scalar(DB, 'select 1 from dbo.commerza_partner_staff where lower(email) = @email limit 1', { email });
+    return used ? 'This email address is already registered as a delivery partner. Please sign in.' : null;
+  }
   return null;
 }
 
@@ -94,6 +98,84 @@ function readInput(req) {
   return { email, purpose };
 }
 
+/**
+ * Issues and emails a 6-digit OTP for `email` and `purpose` (used by /api/SendEmailOTP and delivery password reset).
+ * Returns `{ ok, statusCode, message, expiresInMinutes, emailed, Otp? }`.
+ */
+async function sendEmailOtpFor(rawEmail, rawPurpose, { name = '', ip = '' } = {}) {
+  const email = str(rawEmail).toLowerCase();
+  const purpose = str(rawPurpose).toLowerCase() || 'verify';
+  if (!isEmail(email)) return { ok: false, statusCode: 200, message: 'Please enter a valid email address.' };
+  if (!PURPOSES.includes(purpose)) return { ok: false, statusCode: 200, message: `Purpose must be one of: ${PURPOSES.join(', ')}.` };
+  await ensureTable();
+
+  const recent = await db.scalar(DB, `select 1 from dbo.commerza_email_otps where email = @email and purpose = @purpose
+      and created_at > NOW() - make_interval(secs => @secs) limit 1`, { email, purpose, secs: RESEND_SECONDS });
+  if (recent) return { ok: false, statusCode: 200, message: `Please wait ${RESEND_SECONDS} seconds before requesting another code.` };
+
+  const otp = String(crypto.randomInt(100000, 1000000));
+  await db.tx(DB, async (t) => {
+    await t.exec('update dbo.commerza_email_otps set used_at = NOW() where email = @email and purpose = @purpose and used_at is null',
+      { email, purpose });
+    await t.exec(`insert into dbo.commerza_email_otps (email, purpose, otp_hash, expires_at, request_ip)
+      values (@email, @purpose, @hash, NOW() + make_interval(mins => @mins), @ip)`,
+    { email, purpose, hash: sha256(otp), mins: VALID_MINUTES, ip: String(ip || '').slice(0, 64) });
+  });
+
+  const out = {
+    ok: true,
+    statusCode: 200,
+    message: `We've emailed a 6-digit code to ${email}. It is valid for ${VALID_MINUTES} minutes.`,
+    expiresInMinutes: VALID_MINUTES,
+    emailed: false,
+  };
+  if (mailer.isConfigured()) {
+    try {
+      await mailer.sendOtpEmail({ to: email, otp, name: str(name), purpose, validMinutes: VALID_MINUTES });
+      out.emailed = true;
+    } catch (e) {
+      console.error('[email-otp] send failed:', e.message);
+      return { ok: false, statusCode: 502, message: 'We could not send the email right now. Please try again in a minute.' };
+    }
+  } else if (DEV) {
+    console.log(`[email-otp] Gmail not configured. OTP for ${email} (${purpose}): ${otp}`);
+    out.Otp = otp;
+  } else {
+    return { ok: false, statusCode: 503, message: 'Email service is not configured.' };
+  }
+  return out;
+}
+
+/**
+ * Verifies a 6-digit OTP for `email` and `purpose`, marks it used, and returns an `emailVerifiedToken` JWT.
+ */
+async function verifyEmailOtpFor(rawEmail, rawOtp, rawPurpose = 'verify') {
+  const email = str(rawEmail).toLowerCase();
+  const purpose = str(rawPurpose).toLowerCase() || 'verify';
+  const otp = str(rawOtp);
+  if (!isEmail(email)) return { ok: false, message: 'Please enter a valid email address.' };
+  if (!PURPOSES.includes(purpose)) return { ok: false, message: `Purpose must be one of: ${PURPOSES.join(', ')}.` };
+  if (!/^\d{6}$/.test(otp)) return { ok: false, message: 'Please enter the 6-digit code.' };
+  await ensureTable();
+
+  const row = await db.queryOne(DB, `select id, otp_hash, attempts from dbo.commerza_email_otps
+      where email = @email and purpose = @purpose and used_at is null and expires_at > NOW()
+      order by id desc limit 1`, { email, purpose });
+  if (!row) return { ok: false, message: 'This code has expired. Please request a new one.' };
+  if (row.attempts >= MAX_ATTEMPTS) return { ok: false, message: 'Too many wrong codes. Please request a new one.' };
+
+  const ok = crypto.timingSafeEqual(Buffer.from(row.otp_hash), Buffer.from(sha256(otp)));
+  if (!ok) {
+    await db.exec(DB, 'update dbo.commerza_email_otps set attempts = attempts + 1 where id = @id', { id: row.id });
+    const left = MAX_ATTEMPTS - row.attempts - 1;
+    return { ok: false, message: left > 0 ? `Wrong code. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong codes. Please request a new one.' };
+  }
+  await db.exec(DB, 'update dbo.commerza_email_otps set used_at = NOW() where id = @id', { id: row.id });
+
+  const emailVerifiedToken = jwt.sign({ typ: 'email-verified', email, purpose }, config.jwt.secret, { expiresIn: '30m' });
+  return { ok: true, message: 'Email verified.', emailVerifiedToken };
+}
+
 // public
 router.post('/api/SendEmailOTP', limiter(10), asyncHandler(async (req, res) => {
   const { email, purpose, error } = readInput(req);
@@ -103,35 +185,15 @@ router.post('/api/SendEmailOTP', limiter(10), asyncHandler(async (req, res) => {
     const taken = await emailTakenMessage(account, email);
     if (taken) return res.json({ status: 'false', code: 'EMAIL_TAKEN', message: taken });
   }
-  await ensureTable();
-
-  const recent = await db.scalar(DB, `select 1 from dbo.commerza_email_otps where email = @email and purpose = @purpose
-      and created_at > NOW() - make_interval(secs => @secs) limit 1`, { email, purpose, secs: RESEND_SECONDS });
-  if (recent) return fail(res, `Please wait ${RESEND_SECONDS} seconds before requesting another code.`);
-
-  const otp = String(crypto.randomInt(100000, 1000000));
-  await db.tx(DB, async (t) => {
-    await t.exec('update dbo.commerza_email_otps set used_at = NOW() where email = @email and purpose = @purpose and used_at is null',
-      { email, purpose });
-    await t.exec(`insert into dbo.commerza_email_otps (email, purpose, otp_hash, expires_at, request_ip)
-      values (@email, @purpose, @hash, NOW() + make_interval(mins => @mins), @ip)`,
-    { email, purpose, hash: sha256(otp), mins: VALID_MINUTES, ip: String(req.ip || '').slice(0, 64) });
-  });
-
-  const body = { status: 'true', message: `We've emailed a 6-digit code to ${email}. It is valid for ${VALID_MINUTES} minutes.`, expiresInMinutes: VALID_MINUTES };
-  if (mailer.isConfigured()) {
-    try {
-      await mailer.sendOtpEmail({ to: email, otp, name: str(req.p.Name), purpose, validMinutes: VALID_MINUTES });
-    } catch (e) {
-      console.error('[email-otp] send failed:', e.message);
-      return fail(res, 'We could not send the email right now. Please try again in a minute.', 502);
-    }
-  } else if (DEV) {
-    console.log(`[email-otp] Gmail not configured. OTP for ${email} (${purpose}): ${otp}`);
-    body.Otp = otp;
-  } else {
-    return fail(res, 'Email service is not configured.', 503);
-  }
+  const result = await sendEmailOtpFor(email, purpose, { name: str(req.p.Name), ip: req.ip });
+  if (!result.ok) return fail(res, result.message, result.statusCode);
+  const body = {
+    status: 'true',
+    message: result.message,
+    expiresInMinutes: result.expiresInMinutes,
+    emailed: result.emailed,
+  };
+  if (result.Otp) body.Otp = result.Otp;
   return res.json(body);
 }));
 
@@ -139,26 +201,9 @@ router.post('/api/SendEmailOTP', limiter(10), asyncHandler(async (req, res) => {
 router.post('/api/VerifyEmailOTP', limiter(30), asyncHandler(async (req, res) => {
   const { email, purpose, error } = readInput(req);
   if (error) return fail(res, error);
-  const otp = str(req.p.Otp);
-  if (!/^\d{6}$/.test(otp)) return fail(res, 'Please enter the 6-digit code.');
-  await ensureTable();
-
-  const row = await db.queryOne(DB, `select id, otp_hash, attempts from dbo.commerza_email_otps
-      where email = @email and purpose = @purpose and used_at is null and expires_at > NOW()
-      order by id desc limit 1`, { email, purpose });
-  if (!row) return fail(res, 'This code has expired. Please request a new one.');
-  if (row.attempts >= MAX_ATTEMPTS) return fail(res, 'Too many wrong codes. Please request a new one.');
-
-  const ok = crypto.timingSafeEqual(Buffer.from(row.otp_hash), Buffer.from(sha256(otp)));
-  if (!ok) {
-    await db.exec(DB, 'update dbo.commerza_email_otps set attempts = attempts + 1 where id = @id', { id: row.id });
-    const left = MAX_ATTEMPTS - row.attempts - 1;
-    return fail(res, left > 0 ? `Wrong code. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong codes. Please request a new one.');
-  }
-  await db.exec(DB, 'update dbo.commerza_email_otps set used_at = NOW() where id = @id', { id: row.id });
-
-  const emailVerifiedToken = jwt.sign({ typ: 'email-verified', email, purpose }, config.jwt.secret, { expiresIn: '30m' });
-  return res.json({ status: 'true', message: 'Email verified.', emailVerifiedToken });
+  const result = await verifyEmailOtpFor(email, str(req.p.Otp), purpose);
+  if (!result.ok) return fail(res, result.message);
+  return res.json({ status: 'true', message: result.message, emailVerifiedToken: result.emailVerifiedToken });
 }));
 
 /** true when `token` came from VerifyEmailOTP for this email (and purpose, when given) and has not expired. */
@@ -173,3 +218,5 @@ function checkEmailVerifiedToken(token, email, purpose) {
 
 module.exports = router;
 module.exports.checkEmailVerifiedToken = checkEmailVerifiedToken;
+module.exports.sendEmailOtpFor = sendEmailOtpFor;
+module.exports.verifyEmailOtpFor = verifyEmailOtpFor;

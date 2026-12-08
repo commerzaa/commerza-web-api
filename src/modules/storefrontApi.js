@@ -8,6 +8,9 @@ const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
+const { auth, optionalAuth, requireType } = require('../middleware/auth');
+const orderEmails = require('../lib/orderEmails');
+const sms = require('../lib/sms');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -531,6 +534,108 @@ router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {
     deliveryMethod: b.deliveryMethod || 'local',
   });
   res.json({ status: 'true', ...quote });
+}));
+
+// ---- Customer Service Bookings (Public submission + authenticated listing) -----------------
+router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  await orderEmails.ensureOrderEmailColumns();
+  const b = req.body || {};
+
+  const customerName = String(b.customerName || b.name || '').trim().replace(/\s+/g, ' ');
+  const rawPhone = String(b.phone || b.customerPhone || '').trim();
+  const phone = sms.normaliseMobile(rawPhone) || rawPhone.replace(/\D/g, '').slice(-10);
+  const email = String(b.email || b.customerEmail || '').trim().toLowerCase();
+  const serviceAddress = String(b.serviceAddress || b.address || '').trim().replace(/\s+/g, ' ');
+  const preferredDate = String(b.preferredDate || b.date || '').trim();
+  const timeSlot = String(b.timeSlot || b.slot || '').trim();
+  const providerName = String(b.providerName || b.serviceName || '').trim();
+  const subService = String(b.subService || b.selectedSubService || '').trim();
+  const category = String(b.category || '').trim();
+  const notes = String(b.notes || '').trim();
+
+  if (!customerName || customerName.length < 2) {
+    return res.status(400).json({ status: 'false', message: 'Please enter your full name.' });
+  }
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return res.status(400).json({ status: 'false', message: 'Please enter a valid 10-digit Indian mobile number.' });
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[a-z]{2,24}$/i.test(email)) {
+    return res.status(400).json({ status: 'false', message: 'Please enter a valid email address.' });
+  }
+  if (!serviceAddress || serviceAddress.length < 10) {
+    return res.status(400).json({ status: 'false', message: 'Please enter your complete service address (at least 10 characters).' });
+  }
+  if (!providerName || !preferredDate || !timeSlot) {
+    return res.status(400).json({ status: 'false', message: 'Service provider, preferred date, and time slot are required.' });
+  }
+
+  const customerClid = req.user && req.user.userType === 'customer' && Number.isInteger(Number(req.user.clid))
+    ? Number(req.user.clid)
+    : null;
+  const bookingNumber = String(b.bookingNumber || `BK-${Date.now().toString(36).toUpperCase()}`).slice(0, 60);
+
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_service_bookings (
+       booking_number, service_id, provider_name, provider_phone, category, sub_service,
+       starting_price, price_unit, customer_clid, customer_name, customer_phone, customer_email,
+       service_address, preferred_date, time_slot, notes, status
+     ) VALUES (
+       @bookingNumber, @serviceId, @providerName, @providerPhone, @category, @subService,
+       @startingPrice, @priceUnit, @customerClid, @customerName, @phone, @email,
+       @serviceAddress, @preferredDate, @timeSlot, @notes, 'requested'
+     ) RETURNING *`,
+    {
+      bookingNumber,
+      serviceId: String(b.serviceId || '').slice(0, 60),
+      providerName: providerName.slice(0, 150),
+      providerPhone: String(b.providerPhone || '').slice(0, 40),
+      category: category.slice(0, 100),
+      subService: subService.slice(0, 200),
+      startingPrice: Number(b.startingPrice || 0) || 0,
+      priceUnit: String(b.priceUnit || '').slice(0, 60),
+      customerClid,
+      customerName: customerName.slice(0, 150),
+      phone,
+      email: email.slice(0, 150),
+      serviceAddress,
+      preferredDate: preferredDate.slice(0, 40),
+      timeSlot: timeSlot.slice(0, 80),
+      notes,
+    }
+  );
+
+  const emailed = await orderEmails.notifyBookingCreated(row);
+
+  res.status(201).json({
+    status: 'true',
+    message: emailed
+      ? 'Booking confirmed! A copy has been sent to your email.'
+      : 'Booking confirmed!',
+    booking: row,
+    emailed,
+  });
+}));
+
+router.get('/api/storefront/bookings', auth, requireType('customer'), asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const clid = Number(req.user.clid);
+  const customer = await db.queryOne(
+    DB,
+    'SELECT phone FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1',
+    { clid }
+  );
+  const phone = sms.normaliseMobile(customer?.phone || '') || String(customer?.phone || '');
+  const bookings = await db.query(
+    DB,
+    `SELECT * FROM dbo.commerza_service_bookings
+     WHERE customer_clid = @clid OR (@phone <> '' AND customer_phone = @phone)
+     ORDER BY id DESC
+     LIMIT 100`,
+    { clid, phone }
+  );
+  res.json({ status: 'true', bookings });
 }));
 
 module.exports = router;

@@ -3,12 +3,16 @@ const express = require('express');
 const db = require('../db');
 const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
+const { authLimiter } = require('../lib/rateLimiters');
 const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, haversineKm, ensureDispatchSchema } = require('../lib/deliveryDispatch');
-const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
-// customer SMS: delivery OTP at pickup, "delivered" at the end (src/lib/orderSms.js)
+const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
+const sms = require('../lib/sms');
+const { checkEmailVerifiedToken, sendEmailOtpFor, verifyEmailOtpFor } = require('./email-otp');
+// customer SMS & email copies: delivery OTP at pickup, status updates, "delivered" at the end
 const orderSms = require('../lib/orderSms');
+const orderEmails = require('../lib/orderEmails');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -190,8 +194,58 @@ function formatOrderForApp(row) {
   };
 }
 
+const isValidEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
+
+function maskEmail(email) {
+  const parts = String(email || '').trim().toLowerCase().split('@');
+  if (parts.length !== 2) return '***';
+  const [local, domain] = parts;
+  const prefix = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  const stars = '*'.repeat(Math.min(5, Math.max(2, local.length - prefix.length)));
+  return `${prefix}${stars}@${domain}`;
+}
+
+async function findDeliveryPartnerByIdentifier(rawIdentifier) {
+  const cleanId = String(rawIdentifier || '').trim();
+  if (!cleanId) return null;
+  const normPhone = sms.normaliseMobile(cleanId);
+  return db.queryOne(
+    DB,
+    `SELECT u.id, u.pmid, u.full_name, u.email, u.phone, u.password, u.role, u.user_type,
+            u.vehicle_type, u.vehicle_number, u.license_number, u.is_available, u.is_active, u.created_at,
+            pm.companyname AS hub_name, pm.address AS hub_address, pm.mobileno AS hub_phone,
+            (SELECT COUNT(*)::int FROM dbo.commerza_orders o WHERE o.assigned_delivery_user_id = u.id AND o.fulfillment_status = 'delivered') AS total_deliveries
+     FROM dbo.commerza_partner_staff u
+     LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+     WHERE (u.user_type = 'delivery_boy' OR u.role = 'delivery_boy')
+       AND (lower(u.email) = lower(@id) OR u.phone = @id OR (@normPhone <> '' AND u.phone = @normPhone))
+     LIMIT 1`,
+    { id: cleanId, normPhone }
+  );
+}
+
+/** Resolves an active delivery partner and their registered email for password reset endpoints. */
+async function resolveResetTarget(req, res) {
+  const rawId = req.body?.identifier || req.body?.email || req.body?.phone || '';
+  const user = await findDeliveryPartnerByIdentifier(rawId);
+  if (!user) {
+    res.status(404).json({ status: 'false', message: 'No delivery partner account found with this email or mobile number.' });
+    return null;
+  }
+  if (!user.is_active) {
+    res.status(403).json({ status: 'false', message: 'Your delivery partner account is disabled' });
+    return null;
+  }
+  const email = String(user.email || '').trim().toLowerCase();
+  if (!isValidEmail(email)) {
+    res.status(400).json({ status: 'false', message: 'No registered email address is linked to this partner account. Contact hub support.' });
+    return null;
+  }
+  return { user, email };
+}
+
 // ---- Auth: Delivery Boy Login (Email or Mobile + Password) with JWT + Refresh Token --------
-router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
+router.post('/api/delivery/auth/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const { identifier, password } = req.body || {};
   const cleanId = String(identifier || '').trim();
@@ -201,19 +255,7 @@ router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
     return res.status(400).json({ status: 'false', message: 'Email/mobile and password are required' });
   }
 
-  const user = await db.queryOne(
-    DB,
-    `SELECT u.id, u.pmid, u.full_name, u.email, u.phone, u.password, u.role, u.user_type,
-            u.vehicle_type, u.vehicle_number, u.license_number, u.is_available, u.is_active, u.created_at,
-            pm.companyname AS hub_name, pm.address AS hub_address, pm.mobileno AS hub_phone,
-            (SELECT COUNT(*)::int FROM dbo.commerza_orders o WHERE o.assigned_delivery_user_id = u.id AND o.fulfillment_status = 'delivered') AS total_deliveries
-     FROM dbo.commerza_partner_staff u
-     LEFT JOIN portal_master pm ON pm.pmid = u.pmid
-     WHERE (u.user_type = 'delivery_boy' OR u.role = 'delivery_boy')
-       AND (lower(u.email) = lower(@id) OR u.phone = @id)
-     LIMIT 1`,
-    { id: cleanId }
-  );
+  const user = await findDeliveryPartnerByIdentifier(cleanId);
 
   if (!user) {
     return res.status(401).json({ status: 'false', message: 'Invalid delivery partner credentials' });
@@ -275,20 +317,37 @@ router.post('/api/delivery/auth/login', asyncHandler(async (req, res) => {
 }));
 
 // ---- Auth: New Delivery Partner Registration -----------------------------------------------
-router.post('/api/delivery/auth/register', asyncHandler(async (req, res) => {
+router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const b = req.body || {};
   const fullName = String(b.fullName || '').trim();
-  const phone = String(b.phone || '').trim();
+  const phone = sms.normaliseMobile(b.phone);
   const email = String(b.email || '').trim().toLowerCase();
-  const password = String(b.password || '123456');
+  const password = String(b.password || '');
+  const emailVerifiedToken = String(b.emailVerifiedToken || '').trim();
   const vehicleType = String(b.vehicleType || 'bike').trim().toLowerCase();
   const vehicleNumber = String(b.vehicleNumber || '').trim();
   const licenseNumber = String(b.licenseNumber || '').trim();
   const pmid = Number(b.pmid || 1);
 
-  if (!fullName || (!phone && !email)) {
-    return res.status(400).json({ status: 'false', message: 'Full name and phone or email are required' });
+  if (!fullName) {
+    return res.status(400).json({ status: 'false', message: 'Full name is required' });
+  }
+  if (!phone) {
+    return res.status(400).json({ status: 'false', message: 'Please enter a valid 10-digit mobile number' });
+  }
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ status: 'false', message: 'Please enter a valid email address' });
+  }
+  if (password.length < 6 || password.length > 128) {
+    return res.status(400).json({ status: 'false', message: 'Password must be between 6 and 128 characters' });
+  }
+  if (!checkEmailVerifiedToken(emailVerifiedToken, email, 'signup')) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      message: 'Please verify your email address with the 6-digit code first.',
+    });
   }
 
   const existing = await db.queryOne(
@@ -335,10 +394,19 @@ router.post('/api/delivery/auth/register', asyncHandler(async (req, res) => {
   });
 
   const workSummary = await getWorkHoursSummary(created.id);
+  const emailed = await orderEmails.sendDeliveryPartnerWelcomeEmail({
+    email,
+    name: fullName,
+    phone,
+    hubName: hub?.hub_name || 'Commerzaa Hub',
+    vehicleType,
+    vehicleNumber,
+  });
 
   res.status(201).json({
     status: 'true',
     message: 'Registration successful',
+    emailed,
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
@@ -359,6 +427,99 @@ router.post('/api/delivery/auth/register', asyncHandler(async (req, res) => {
       joinedDate: created.created_at,
       ...workSummary,
     },
+  });
+}));
+
+// ---- Auth: Forgot Password / Email OTP / Reset Password ------------------------------------
+router.post('/api/delivery/auth/forgot-password', authLimiter, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const target = await resolveResetTarget(req, res);
+  if (!target) return;
+
+  const result = await sendEmailOtpFor(target.email, 'reset', { name: target.user.full_name, ip: req.ip });
+  if (!result.ok) {
+    return res.status(result.statusCode || 400).json({ status: 'false', message: result.message });
+  }
+  const emailHint = maskEmail(target.email);
+  const body = {
+    status: 'true',
+    message: `We've emailed a 6-digit password reset code to ${emailHint}. It is valid for ${result.expiresInMinutes} minutes.`,
+    emailHint,
+    expiresInMinutes: result.expiresInMinutes,
+    emailed: result.emailed,
+  };
+  if (result.Otp) body.Otp = result.Otp;
+  res.json(body);
+}));
+
+router.post('/api/delivery/auth/verify-reset-otp', authLimiter, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const target = await resolveResetTarget(req, res);
+  if (!target) return;
+
+  const otp = String(req.body?.otp || req.body?.code || req.body?.Otp || '').trim();
+  const result = await verifyEmailOtpFor(target.email, otp, 'reset');
+  if (!result.ok) {
+    return res.status(400).json({ status: 'false', message: result.message });
+  }
+  res.json({
+    status: 'true',
+    message: result.message,
+    emailVerifiedToken: result.emailVerifiedToken,
+    emailHint: maskEmail(target.email),
+  });
+}));
+
+router.post('/api/delivery/auth/reset-password', authLimiter, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const target = await resolveResetTarget(req, res);
+  if (!target) return;
+
+  const b = req.body || {};
+  const newPassword = String(b.newPassword || b.password || '');
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    return res.status(400).json({ status: 'false', message: 'Password must be between 6 and 128 characters.' });
+  }
+
+  const token = String(b.emailVerifiedToken || '').trim();
+  const rawOtp = String(b.otp || b.code || b.Otp || '').trim();
+  if (token) {
+    if (!checkEmailVerifiedToken(token, target.email, 'reset')) {
+      return res.status(400).json({ status: 'false', message: 'Your email verification session expired. Please verify the code again.' });
+    }
+  } else if (rawOtp) {
+    const verified = await verifyEmailOtpFor(target.email, rawOtp, 'reset');
+    if (!verified.ok) {
+      return res.status(400).json({ status: 'false', message: verified.message });
+    }
+  } else {
+    return res.status(400).json({ status: 'false', message: 'Email OTP verification is required to reset your password.' });
+  }
+
+  const pwHash = hashStaffPassword(newPassword);
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_partner_staff SET password = @pwHash WHERE id = @uid',
+    { uid: Number(target.user.id), pwHash }
+  );
+  await ensureRefreshTokenTable();
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_refresh_tokens
+     SET revoked_at = NOW()
+     WHERE user_type = 'delivery_boy' AND subject_id = @uid AND revoked_at IS NULL`,
+    { uid: Number(target.user.id) }
+  );
+
+  const emailed = await orderEmails.sendDeliveryPartnerPasswordResetConfirmEmail({
+    email: target.email,
+    name: target.user.full_name,
+  });
+
+  res.json({
+    status: 'true',
+    message: 'Your password has been reset. Please sign in with your new password.',
+    emailed,
   });
 }));
 
@@ -436,6 +597,107 @@ router.get('/api/delivery/profile', ...guard, asyncHandler(async (req, res) => {
       totalDeliveries: Number(user.total_deliveries || 0),
       joinedDate: user.created_at,
       ...workSummary,
+    },
+  });
+}));
+
+router.patch('/api/delivery/profile', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const uid = Number(req.user.uid);
+  const current = await db.queryOne(
+    DB,
+    `SELECT id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, is_available, created_at
+     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
+    { uid }
+  );
+  if (!current) return res.status(404).json({ status: 'false', message: 'Partner not found' });
+
+  const b = req.body || {};
+  const fullName = String(b.fullName !== undefined ? b.fullName : current.full_name).trim();
+  const currentEmail = String(current.email || '').trim().toLowerCase();
+  const nextEmail = b.email !== undefined ? String(b.email || '').trim().toLowerCase() : currentEmail;
+  const rawPhone = b.phone !== undefined ? String(b.phone || '').trim() : String(current.phone || '').trim();
+  const nextPhone = rawPhone ? sms.normaliseMobile(rawPhone) : '';
+
+  if (!fullName) {
+    return res.status(400).json({ status: 'false', message: 'Full name is required' });
+  }
+  if (rawPhone && !nextPhone) {
+    return res.status(400).json({ status: 'false', message: 'Please enter a valid 10-digit mobile number' });
+  }
+
+  const emailChanged = Boolean(nextEmail !== currentEmail);
+  if (b.email !== undefined) {
+    if (!isValidEmail(nextEmail)) {
+      return res.status(400).json({ status: 'false', message: 'Please enter a valid email address' });
+    }
+    if (emailChanged) {
+      const token = String(b.emailVerifiedToken || '').trim();
+      if (!checkEmailVerifiedToken(token, nextEmail, 'verify')) {
+        return res.status(400).json({
+          status: 'false',
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          message: 'Please verify your new email address with the 6-digit code first.',
+        });
+      }
+    }
+  }
+
+  const dup = await db.queryOne(
+    DB,
+    `SELECT id, email, phone FROM dbo.commerza_partner_staff
+     WHERE id <> @uid
+       AND ((NULLIF(@email, '') IS NOT NULL AND lower(email) = @email)
+         OR (NULLIF(@phone, '') IS NOT NULL AND phone = @phone))
+     LIMIT 1`,
+    { uid, email: nextEmail, phone: nextPhone }
+  );
+  if (dup) {
+    const emailConflict = nextEmail && String(dup.email || '').toLowerCase() === nextEmail;
+    return res.status(409).json({
+      status: 'false',
+      message: emailConflict
+        ? 'Another delivery partner account already uses this email address.'
+        : 'Another delivery partner account already uses this mobile number.',
+    });
+  }
+
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_partner_staff
+     SET full_name = @fullName,
+         email = @nextEmail,
+         phone = @nextPhone
+     WHERE id = @uid
+     RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, is_available, created_at`,
+    { uid, fullName, nextEmail, nextPhone }
+  );
+
+  let emailed = false;
+  if (emailChanged) {
+    emailed = await orderEmails.sendDeliveryPartnerProfileEmailUpdated({
+      email: nextEmail,
+      previousEmail: currentEmail,
+      name: updated.full_name,
+      phone: updated.phone || '',
+    });
+  }
+
+  res.json({
+    status: 'true',
+    message: 'Personal profile information updated',
+    emailed,
+    data: {
+      id: updated.id,
+      pmid: updated.pmid,
+      fullName: updated.full_name,
+      email: updated.email || '',
+      phone: updated.phone || '',
+      vehicleType: updated.vehicle_type || 'bike',
+      vehicleNumber: updated.vehicle_number || '',
+      licenseNumber: updated.license_number || '',
+      isAvailable: Boolean(updated.is_available),
+      joinedDate: updated.created_at,
     },
   });
 }));
@@ -1050,6 +1312,8 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     { id, uid: req.user.uid }
   ).catch(() => {});
 
+  orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name || '', riderPhone: rider.phone || '', force: true });
+
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
@@ -1077,6 +1341,7 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
   );
   if (dbStatus === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
   if (dbStatus === 'delivered') orderSms.notifyDelivered(id);
+  orderEmails.notifyOrderStatus(id, dbStatus);
 const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
 res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
@@ -1101,6 +1366,7 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
     return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   }
   await orderSms.sendDeliveryOtp(id); // the customer gets the code to give the rider at the door
+  orderEmails.notifyOrderStatus(id, 'out_for_delivery');
   res.json({ status: 'true', verified: true });
 }));
 
@@ -1132,6 +1398,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
     { id, uid: req.user.uid, cod: isCodCollected }
   );
   orderSms.notifyDelivered(id);
+  orderEmails.notifyOrderStatus(id, 'delivered');
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));

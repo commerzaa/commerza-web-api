@@ -111,6 +111,14 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS delivery_distance_km NUMERIC(8,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS delivery_breakdown_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS customer_clid BIGINT;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS last_emailed_status VARCHAR(40) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS delivery_otp_emailed_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS delivered_emailed_at TIMESTAMP;
     ALTER TABLE dbo.commerza_shop_delivery_settings
       ADD COLUMN IF NOT EXISTS per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 10;
     ALTER TABLE dbo.product_category
@@ -596,6 +604,32 @@ async function ensureCommerzaSchema() {
       notes TEXT NOT NULL DEFAULT '',
       remitted_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_service_bookings (
+      id SERIAL PRIMARY KEY,
+      booking_number VARCHAR(60) UNIQUE NOT NULL,
+      service_id VARCHAR(60) NOT NULL DEFAULT '',
+      provider_name VARCHAR(150) NOT NULL DEFAULT '',
+      provider_phone VARCHAR(40) NOT NULL DEFAULT '',
+      category VARCHAR(100) NOT NULL DEFAULT '',
+      sub_service VARCHAR(200) NOT NULL DEFAULT '',
+      starting_price NUMERIC(10,2) NOT NULL DEFAULT 0,
+      price_unit VARCHAR(60) NOT NULL DEFAULT '',
+      customer_clid BIGINT,
+      customer_name VARCHAR(150) NOT NULL DEFAULT '',
+      customer_phone VARCHAR(40) NOT NULL DEFAULT '',
+      customer_email VARCHAR(150) NOT NULL DEFAULT '',
+      service_address TEXT NOT NULL DEFAULT '',
+      preferred_date VARCHAR(40) NOT NULL DEFAULT '',
+      time_slot VARCHAR(80) NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      status VARCHAR(40) NOT NULL DEFAULT 'requested',
+      last_emailed_status VARCHAR(40) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS ix_commerza_service_bookings_phone ON dbo.commerza_service_bookings (customer_phone);
+    CREATE INDEX IF NOT EXISTS ix_commerza_service_bookings_clid ON dbo.commerza_service_bookings (customer_clid);
   `;
   await db.query('shopping', sql);
 

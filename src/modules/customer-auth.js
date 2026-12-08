@@ -285,7 +285,7 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
   let emailed = false;
   if (email && !validateEmail(email) && mailer.isConfigured()) {
     try {
-      await mailer.sendOtpEmail({ to: email, otp, name: mode === 'login' ? str(existing.fname) : '', purpose: mode, validMinutes: OTP_VALID_MINUTES });
+      await mailer.sendOtpEmail({ to: email, otp, name: mode === 'login' ? str(existing.fname) : str(req.p.FullName || req.p.Name), purpose: mode, validMinutes: OTP_VALID_MINUTES });
       emailed = true;
     } catch (e) {
       console.error('[customer-auth] OTP email failed:', e.message);
@@ -359,6 +359,15 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
   });
 
   if (result.error) return fail(res, result.error);
+  if (email && mailer.isConfigured()) {
+    require('../lib/orderEmails').sendCustomerWelcomeEmail({
+      email,
+      name: fullName,
+      phone: mobile,
+      loginId: result.customer.loginid,
+      referralCode: result.customer.referalcode,
+    });
+  }
   return res.json({ status: 'true', message: 'Account created successfully.', ...customerResponse(result.customer, result.session) });
 }));
 

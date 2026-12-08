@@ -7,6 +7,7 @@ const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require(
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { authLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
+const orderEmails = require('../lib/orderEmails');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -545,6 +546,7 @@ router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) =
     }
   );
 
+  if (shipment) orderEmails.notifyFranchiseShipmentUpdate(shipment, 'created');
   res.json({ status: 'true', shipment, message: `Booking created (${awb})` });
 }));
 
@@ -570,6 +572,7 @@ router.post('/api/franchise/shipments/:id/status', ...guard, asyncHandler(async 
     { id, fid, status: nextStatus, agentId: agentId ? parseInt(agentId, 10) : null }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Shipment not found' });
+  orderEmails.notifyFranchiseShipmentUpdate(updated, 'status');
   res.json({ status: 'true', shipment: updated });
 }));
 
