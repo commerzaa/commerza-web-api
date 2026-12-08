@@ -10,6 +10,7 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { packageOfferProjection } = require('../lib/packageOffers');
 const {
   PRIME_LEVELS, ensurePrimeMeetingSchema, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
 } = require('../lib/primeMeetings');
@@ -36,7 +37,10 @@ async function getPartnerSubscriptionState(pmid) {
   await ensureCommerzaSchema();
   const latest = await db.queryOne(
     DB,
-    `SELECT s.*, pkg.code AS package_code, pkg.max_products, pkg.local_delivery_allowed, pkg.shiprocket_allowed
+    `SELECT s.*, pkg.code AS package_code,
+            COALESCE(s.max_products, pkg.max_products) AS max_products,
+            COALESCE(s.local_delivery_allowed, pkg.local_delivery_allowed) AS local_delivery_allowed,
+            COALESCE(s.shiprocket_allowed, pkg.shiprocket_allowed) AS shiprocket_allowed
      FROM commerza_partner_subscriptions s
      LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
      WHERE s.pmid = @pmid
@@ -45,7 +49,10 @@ async function getPartnerSubscriptionState(pmid) {
   );
   const active = await db.queryOne(
     DB,
-    `SELECT s.*, pkg.code AS package_code, pkg.max_products, pkg.local_delivery_allowed, pkg.shiprocket_allowed
+    `SELECT s.*, pkg.code AS package_code,
+            COALESCE(s.max_products, pkg.max_products) AS max_products,
+            COALESCE(s.local_delivery_allowed, pkg.local_delivery_allowed) AS local_delivery_allowed,
+            COALESCE(s.shiprocket_allowed, pkg.shiprocket_allowed) AS shiprocket_allowed
      FROM commerza_partner_subscriptions s
      LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
      WHERE s.pmid = @pmid
@@ -134,7 +141,7 @@ async function getPartnerSubscriptionState(pmid) {
     if (mmKyc) {
       const kycRow = await db.queryOne(
         'affiliate',
-        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
         { r: Number(mmKyc.regno) }
       ).catch(() => null);
       const allSt = Number(kycRow?.allstatus || 0);
@@ -425,7 +432,7 @@ async function evaluateMemberEligibility(m) {
   try {
     kycRow = await db.queryOne(
       'affiliate',
-      'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
       { r: Number(m.regno) }
     );
   } catch { kycRow = null; }
@@ -446,7 +453,7 @@ async function evaluateMemberEligibility(m) {
     kycSubmitted,
     kycComplete,
     kycPendingReview: Boolean(kycSubmitted && !kycComplete),
-    eligibleForPartner: Boolean(m),
+    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
   };
 }
 
@@ -1100,7 +1107,8 @@ router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const [packages, subState, balances] = await Promise.all([
-    db.query(DB, 'SELECT * FROM commerza_packages WHERE is_active = true ORDER BY sort_order ASC, id ASC'),
+    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')}
+                  FROM commerza_packages p WHERE p.is_active = true ORDER BY p.sort_order ASC, p.id ASC`),
     getPartnerSubscriptionState(pmid),
     getWalletBalances(pmid),
   ]);
@@ -1109,13 +1117,14 @@ router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
     : 0;
 
   const enriched = packages.map((pkg) => {
-    const price = Number(pkg.price || 0);
+    const price = Number(pkg.current_price || 0);
+    const regularPrice = Number(pkg.price || 0);
     const isCurrent = subState.activeSubscription?.package_id === pkg.id;
     const isUpgrade = Boolean(subState.activeSubscription) && !isCurrent && price > currentPlanPrice;
     const payableAmount = subState.activeSubscription
       ? Math.max(0, Number((price - currentPlanPrice).toFixed(2)))
       : price;
-    return { ...pkg, isCurrent, isUpgrade, currentPlanPrice, payableAmount };
+    return { ...pkg, price, regular_price: regularPrice, isCurrent, isUpgrade, currentPlanPrice, payableAmount };
   });
 
   res.json({ status: 'true', packages: enriched, topupBalance: balances.topupBalance, currentPlanPrice });
@@ -1129,7 +1138,12 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
     return res.status(400).json({ status: 'false', message: 'packageId is required' });
   }
 
-  const pkg = await db.queryOne(DB, 'SELECT * FROM commerza_packages WHERE id = @id AND is_active = true', { id: parseInt(packageId, 10) });
+  const pkg = await db.queryOne(
+    DB,
+    `SELECT p.*, ${packageOfferProjection('p')}
+     FROM commerza_packages p WHERE p.id = @id AND p.is_active = true`,
+    { id: parseInt(packageId, 10) }
+  );
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Package not found' });
 
   const [subState, balances] = await Promise.all([
@@ -1144,10 +1158,11 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
   const currentPlanPrice = subState.activeSubscription
     ? Number(subState.activeSubscription.amount_expected || subState.activeSubscription.amount_paid || 0)
     : 0;
-  const isUpgrade = Boolean(subState.activeSubscription) && Number(pkg.price) > currentPlanPrice;
+  const packagePrice = Number(pkg.current_price || 0);
+  const isUpgrade = Boolean(subState.activeSubscription) && packagePrice > currentPlanPrice;
   const payable = subState.activeSubscription
-    ? Math.max(0, Number((Number(pkg.price) - currentPlanPrice).toFixed(2)))
-    : Number(pkg.price);
+    ? Math.max(0, Number((packagePrice - currentPlanPrice).toFixed(2)))
+    : packagePrice;
 
   if (balances.topupBalance < payable) {
     const shortfall = Number((payable - balances.topupBalance).toFixed(2));
@@ -1167,7 +1182,7 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
           pmid,
           amt: payable,
           desc: isUpgrade
-            ? `Upgraded to ${pkg.name} (Plan ₹${pkg.price} - Previous ₹${currentPlanPrice})`
+            ? `Upgraded to ${pkg.name} (Plan ₹${packagePrice} - Previous ₹${currentPlanPrice})`
             : `Purchased ${pkg.name}`,
         }
       );
@@ -1175,21 +1190,37 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
 
     const row = await t.queryOne(
       `INSERT INTO commerza_partner_subscriptions (
-         pmid, package_id, package_name, amount_expected, amount_paid,
+         pmid, package_id, package_name, duration_days, bonus_days, effective_days,
+         max_products, local_delivery_allowed, shiprocket_allowed, features_json,
+         list_price, offer_price, offer_started_at, offer_ends_at,
+         amount_expected, amount_paid,
          payment_method, transaction_ref, notes, status, verified_by, starts_at, expires_at
        ) VALUES (
-         @pmid, @pkgId, @pkgName, @expected, @paid,
-         'topup_wallet', @ref, @notes, 'approved', 'wallet_auto', NOW(), NOW() + (@days || ' days')::interval
+         @pmid, @pkgId, @pkgName, @days, @bonusDays, @effectiveDays,
+         @maxProducts, @local, @sr, @features::jsonb,
+         @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt,
+         @expected, @paid,
+         'topup_wallet', @ref, @notes, 'approved', 'wallet_auto', NOW(), NOW() + (@effectiveDays || ' days')::interval
        ) RETURNING *`,
       {
         pmid,
         pkgId: pkg.id,
         pkgName: pkg.name,
-        expected: Number(pkg.price),
+        days: Number(pkg.duration_days || 365),
+        bonusDays: Number(pkg.bonus_days || 0),
+        effectiveDays: Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0),
+        maxProducts: Number(pkg.max_products || 25),
+        local: Boolean(pkg.local_delivery_allowed),
+        sr: Boolean(pkg.shiprocket_allowed),
+        features: JSON.stringify(pkg.features_json || []),
+        listPrice: Number(pkg.price),
+        offerPrice: pkg.offer_active ? Number(pkg.offer_price) : null,
+        offerStartedAt: pkg.offer_active ? pkg.offer_starts_at : null,
+        offerEndsAt: pkg.offer_active ? pkg.offer_ends_at : null,
+        expected: packagePrice,
         paid: payable,
         ref: `WALLET-${Date.now()}`,
         notes: isUpgrade ? `Upgraded from ₹${currentPlanPrice} plan` : 'Purchased via Top-Up Wallet',
-        days: Number(pkg.duration_days || 365),
       }
     );
 
@@ -1246,7 +1277,11 @@ router.get('/api/partner/subscription', ...guard, asyncHandler(async (req, res) 
     db.scalar(DB, 'SELECT COUNT(*)::int FROM commerza_partner_subscriptions WHERE pmid = @pmid', { pmid }),
     db.query(
       DB,
-      `SELECT s.*, pkg.code AS package_code, pkg.max_products
+      `SELECT s.*, pkg.code AS package_code,
+              COALESCE(s.max_products, pkg.max_products) AS max_products,
+              COALESCE(s.features_json, pkg.features_json) AS features_json,
+              COALESCE(s.local_delivery_allowed, pkg.local_delivery_allowed) AS local_delivery_allowed,
+              COALESCE(s.shiprocket_allowed, pkg.shiprocket_allowed) AS shiprocket_allowed
        FROM commerza_partner_subscriptions s
        LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
        WHERE s.pmid = @pmid
@@ -1346,7 +1381,12 @@ router.post('/api/partner/packages/purchase', ...guard, asyncHandler(async (req,
     return res.status(400).json({ status: 'false', message: 'packageId and transactionRef (UTR / Payment Reference) are required' });
   }
 
-  const pkg = await db.queryOne(DB, 'SELECT * FROM commerza_packages WHERE id = @id AND is_active = true', { id: parseInt(packageId, 10) });
+  const pkg = await db.queryOne(
+    DB,
+    `SELECT p.*, ${packageOfferProjection('p')}
+     FROM commerza_packages p WHERE p.id = @id AND p.is_active = true`,
+    { id: parseInt(packageId, 10) }
+  );
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Package not found' });
 
   const pending = await db.queryOne(
@@ -1361,21 +1401,37 @@ router.post('/api/partner/packages/purchase', ...guard, asyncHandler(async (req,
     });
   }
 
-  const paid = amountPaid !== undefined ? Number(amountPaid) : Number(pkg.price);
+  const currentPrice = Number(pkg.current_price || 0);
+  const paid = amountPaid !== undefined ? Number(amountPaid) : currentPrice;
   const sub = await db.queryOne(
     DB,
     `INSERT INTO commerza_partner_subscriptions (
-       pmid, package_id, package_name, amount_expected, amount_paid,
-       payment_method, transaction_ref, payment_proof_url, notes, status
+       pmid, package_id, package_name, duration_days, bonus_days, effective_days,
+       max_products, local_delivery_allowed, shiprocket_allowed, features_json,
+       list_price, offer_price, offer_started_at, offer_ends_at,
+       amount_expected, amount_paid, payment_method, transaction_ref, payment_proof_url, notes, status
      ) VALUES (
-       @pmid, @pkgId, @pkgName, @expected, @paid,
+       @pmid, @pkgId, @pkgName, @days, @bonusDays, @effectiveDays,
+       @maxProducts, @local, @sr, @features::jsonb,
+       @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt, @expected, @paid,
        @method, @ref, @proof, @notes, 'pending'
      ) RETURNING *`,
     {
       pmid,
       pkgId: pkg.id,
       pkgName: pkg.name,
-      expected: Number(pkg.price),
+      days: Number(pkg.duration_days || 365),
+      bonusDays: Number(pkg.bonus_days || 0),
+      effectiveDays: Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0),
+      maxProducts: Number(pkg.max_products || 25),
+      local: Boolean(pkg.local_delivery_allowed),
+      sr: Boolean(pkg.shiprocket_allowed),
+      features: JSON.stringify(pkg.features_json || []),
+      listPrice: Number(pkg.price),
+      offerPrice: pkg.offer_active ? Number(pkg.offer_price) : null,
+      offerStartedAt: pkg.offer_active ? pkg.offer_starts_at : null,
+      offerEndsAt: pkg.offer_active ? pkg.offer_ends_at : null,
+      expected: currentPrice,
       paid,
       method: String(paymentMethod),
       ref: String(transactionRef).trim(),
@@ -1558,7 +1614,7 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     db.queryOne(DB, 'SELECT * FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null),
   ]);
   const kycRow = mm
-    ? await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
+    ? await db.queryOne('affiliate', 'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
     : null;
 
   const allSt = Number(kycRow?.allstatus || 0);
@@ -1657,11 +1713,11 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       }
     );
 
-    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
     if (existingKyc) {
       await db.exec(
         'affiliate',
-        `UPDATE dbo.tbl_member_kyc_details
+        `UPDATE public.tbl_member_kyc_details
          SET idfruntimgtype = 2,
              idfruntimgno = @passportNo,
              pcidtype = 1,
@@ -1703,10 +1759,10 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
         }
       );
     } else {
-      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
+      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details').catch(() => 1);
       await db.exec(
         'affiliate',
-        `INSERT INTO dbo.tbl_member_kyc_details
+        `INSERT INTO public.tbl_member_kyc_details
            (mkdid, regno, idfruntimgtype, idfruntimgno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, fruntimg, backimg, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
          VALUES
            (@mkdid, @regno, 2, @passportNo, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @fruntimg, @backimg, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,

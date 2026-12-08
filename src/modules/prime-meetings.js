@@ -52,6 +52,7 @@ const { adminAccess } = require('../lib/adminAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { checkText, firstError } = require('../lib/validators');
 const P = require('../lib/primeMeetings');
+const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 
 const router = express.Router();
 const DB = P.DB;
@@ -430,7 +431,10 @@ function scopeClause(prime) {
 
 router.get('/api/partner/prime/status', ...partnerGuard, asyncHandler(async (req, res) => {
   const application = await P.getPartnerPrimeApplication(Number(req.user.pmid));
-  const approved = application && application.status === 'approved' ? application : null;
+  const approved = application && application.status === 'approved'
+    && (!application.expiresAt || new Date(application.expiresAt) > new Date())
+    ? application
+    : null;
   res.json({ status: 'true', isPrime: Boolean(approved), prime: approved, application });
 }));
 
@@ -841,14 +845,56 @@ async function approveWithPayment(kind, req, res, row, { pincode = null, accessI
   if (row.status === 'approved') { bad(res, 'Already approved'); return null; }
   const { error, values } = await readPaymentBody(req.body);
   if (error) { bad(res, error); return null; }
+  let primePackage = null;
+  if (kind === 'registration' && !req.body?.packageId) {
+    bad(res, 'Select an active Prime Seller package');
+    return null;
+  }
+  if (kind === 'registration') {
+    primePackage = await db.queryOne(
+      DB,
+      `SELECT p.*, ${packageOfferProjection('p')}
+       FROM commerza_prime_packages p WHERE p.id = @id AND p.is_active = true`,
+      { id: optId(req.body.packageId) }
+    );
+    if (!primePackage) { bad(res, 'Select an active Prime Seller package'); return null; }
+  }
   const by = adminName(req);
   try {
     await db.tx(DB, async (t) => {
       await t.query(
-        `INSERT INTO commerza_prime_payments (pmid, amount, payment_mode, reference_no, paid_on, notes, collected_by, purpose, access_id, pincode)
-         VALUES (@pmid, @amount, @mode, @referenceNo, @paidOn::date, @notes, @by, @purpose, @accessId, @pincode)`,
-        { pmid: row.pmid, by, purpose: REVIEWS[kind].purpose, accessId, pincode, ...values });
+        `INSERT INTO commerza_prime_payments (
+           pmid, amount, payment_mode, reference_no, paid_on, notes, collected_by, purpose, access_id, pincode, package_id,
+           list_price, offer_price, offer_started_at, offer_ends_at
+         ) VALUES (
+           @pmid, @amount, @mode, @referenceNo, @paidOn::date, @notes, @by, @purpose, @accessId, @pincode, @packageId,
+           @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt
+         )`,
+        {
+          pmid: row.pmid, by, purpose: REVIEWS[kind].purpose, accessId, pincode, packageId: primePackage?.id || null,
+          listPrice: primePackage ? Number(primePackage.price) : null,
+          offerPrice: primePackage?.offer_active ? Number(primePackage.offer_price) : null,
+          offerStartedAt: primePackage?.offer_active ? primePackage.offer_starts_at : null,
+          offerEndsAt: primePackage?.offer_active ? primePackage.offer_ends_at : null,
+          ...values,
+        });
       await t.query(setReviewSql(kind), { status: 'approved', reason: '', by, key: row[REVIEWS[kind].key] });
+      if (kind === 'registration') {
+        await t.query(
+          `UPDATE commerza_partner_prime
+           SET package_id = @packageId, starts_at = NOW(), bonus_days = @bonusDays,
+               effective_days = @effectiveDays, features_json = @features::jsonb,
+               expires_at = NOW() + (@effectiveDays || ' days')::interval
+           WHERE pmid = @pmid`,
+          {
+            pmid: row.pmid,
+            packageId: primePackage?.id || null,
+            bonusDays: Number(primePackage?.bonus_days || 0),
+            effectiveDays: Number(primePackage?.duration_days || 365) + Number(primePackage?.bonus_days || 0),
+            features: JSON.stringify(primePackage?.features_json || []),
+          }
+        );
+      }
     });
   } catch (e) {
     if (e && e.code === '23505') { res.status(409).json({ status: 'false', message: 'Another partner holds this category in this pincode.' }); return null; }
@@ -868,6 +914,115 @@ async function rejectWithReason(kind, req, res, row) {
 router.get('/api/admin/prime-payment-modes', ...adminGuard, (_req, res) => {
   res.json({ status: 'true', paymentModes: Object.entries(P.PAYMENT_MODES).map(([value, label]) => ({ value, label })) });
 });
+
+router.get('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (_req, res) => {
+  await P.ensurePrimeMeetingSchema();
+  const packages = await db.query(
+    DB,
+    `SELECT p.*, ${packageOfferProjection('p')}
+     FROM commerza_prime_packages p ORDER BY p.sort_order, p.id`
+  );
+  res.json({ status: 'true', packages });
+}));
+
+router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req, res) => {
+  await P.ensurePrimeMeetingSchema();
+  const b = req.body || {};
+  const name = String(b.name || '').trim();
+  const code = String(b.code || '').trim().toUpperCase();
+  const description = String(b.description || '').trim();
+  const price = Number(b.price);
+  const durationDays = Number(b.durationDays ?? 365);
+  const bonusDays = Number(b.bonusDays ?? 0);
+  const sortOrder = Number(b.sortOrder ?? 0);
+  const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
+  const offer = resolveOfferChange(b, price);
+  const error = firstError([
+    checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
+    checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
+    checkText(description, 'Description', { required: false, max: 500 }),
+    Number.isFinite(price) && price >= 0 && price <= 10000000 ? null : 'Package price must be between 0 and 10000000',
+    Number.isInteger(durationDays) && durationDays >= 1 && durationDays <= 3650 ? null : 'Duration must be between 1 and 3650 days',
+    Number.isInteger(bonusDays) && bonusDays >= 0 && bonusDays <= 3650 ? null : 'Bonus days must be between 0 and 3650',
+    offer.error || null,
+  ]);
+  if (error) return bad(res, error);
+  const row = await db.queryOne(DB,
+    `INSERT INTO commerza_prime_packages (
+       code, name, description, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
+       features_json, sort_order, is_active
+     ) VALUES (
+       @code, @name, @description, @price, @days, @bonus, @offerPrice,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @features::jsonb, @sort, @active
+     ) RETURNING *`,
+    {
+      code, name, description, price, days: durationDays, bonus: bonusDays,
+      offerPrice: offer.offerPrice, offerDays: offer.offerDays,
+      features: JSON.stringify(features), sort: Number.isInteger(sortOrder) ? sortOrder : 0, active: b.isActive !== false,
+    });
+  res.status(201).json({ status: 'true', pkg: row });
+}));
+
+router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (req, res) => {
+  await P.ensurePrimeMeetingSchema();
+  const id = optId(req.params.id);
+  if (!id) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const b = req.body || {};
+  const name = b.name === undefined ? null : String(b.name || '').trim();
+  const code = b.code === undefined ? null : String(b.code || '').trim().toUpperCase();
+  const description = b.description === undefined ? null : String(b.description || '').trim();
+  const price = b.price === undefined ? null : Number(b.price);
+  const durationDays = b.durationDays === undefined ? null : Number(b.durationDays);
+  const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
+  const features = Array.isArray(b.features) ? JSON.stringify(b.features.map((feature) => String(feature).trim()).filter(Boolean)) : null;
+  const sortOrder = b.sortOrder === undefined ? null : Number(b.sortOrder);
+  const current = await db.queryOne(
+    DB,
+    `SELECT price, offer_price,
+            (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
+     FROM commerza_prime_packages WHERE id = @id`,
+    { id }
+  );
+  if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const regularPrice = price === null ? Number(current.price) : price;
+  const offer = resolveOfferChange(b, regularPrice);
+  if (offer.error) return bad(res, offer.error);
+  const resultingOfferPrice = offer.changed
+    ? offer.offerPrice
+    : (current.offer_active ? Number(current.offer_price) : null);
+  if (resultingOfferPrice !== null && resultingOfferPrice >= regularPrice) {
+    return bad(res, 'Update or clear the offer price before lowering the regular package price');
+  }
+  const error = firstError([
+    name !== null ? checkText(name, 'Package name', { required: true, min: 2, max: 120 }) : null,
+    code !== null ? checkText(code, 'Package code', { required: true, min: 2, max: 40 }) : null,
+    description !== null ? checkText(description, 'Description', { required: false, max: 500 }) : null,
+    price !== null && (!Number.isFinite(price) || price < 0 || price > 10000000) ? 'Package price must be between 0 and 10000000' : null,
+    durationDays !== null && (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 3650) ? 'Duration must be between 1 and 3650 days' : null,
+    bonusDays !== null && (!Number.isInteger(bonusDays) || bonusDays < 0 || bonusDays > 3650) ? 'Bonus days must be between 0 and 3650' : null,
+  ]);
+  if (error) return bad(res, error);
+  const row = await db.queryOne(DB,
+    `UPDATE commerza_prime_packages
+     SET code = COALESCE(@code, code), name = COALESCE(@name, name),
+         description = COALESCE(@description, description), price = COALESCE(@price, price),
+         duration_days = COALESCE(@days, duration_days), bonus_days = COALESCE(@bonus, bonus_days),
+         offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         features_json = COALESCE(@features::jsonb, features_json), sort_order = COALESCE(@sort, sort_order),
+         is_active = COALESCE(@active, is_active), updated_at = NOW()
+     WHERE id = @id RETURNING *`,
+    {
+      id, code, name, description, price, days: durationDays, bonus: bonusDays,
+      offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
+      features, sort: Number.isInteger(sortOrder) ? sortOrder : null, active: b.isActive === undefined ? null : Boolean(b.isActive),
+    });
+  if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  res.json({ status: 'true', pkg: row });
+}));
 
 // ---- categories ----
 
@@ -973,6 +1128,11 @@ router.get('/api/admin/prime-sellers', ...adminGuard, asyncHandler(async (req, r
       reviewedBy: r.reviewed_by || '',
       meetingsAttended: Number(r.meetings_attended || 0),
       createdAt: r.created_at,
+      startsAt: r.starts_at,
+      expiresAt: r.expires_at,
+      packageBonusDays: Number(r.bonus_days || 0),
+      effectiveDays: Number(r.effective_days || 0),
+      features: r.features_json || [],
       payment: paymentOut(r),
     })),
     pagination: buildPagination(page, limit, total),
@@ -991,6 +1151,58 @@ router.post('/api/admin/prime-sellers/:id/approve', ...adminGuard, asyncHandler(
   const amount = await approveWithPayment('registration', req, res, row);
   if (amount === null) return;
   res.json({ status: 'true', message: `Payment of ₹${amount.toFixed(2)} recorded and Prime Seller approved. The partner can now see meetings.` });
+}));
+
+router.post('/api/admin/prime-sellers/:id/renew', ...adminGuard, asyncHandler(async (req, res) => {
+  await P.ensurePrimeMeetingSchema();
+  const pmid = optId(req.params.id);
+  const prime = pmid
+    ? await db.queryOne(DB, "SELECT * FROM commerza_partner_prime WHERE pmid = @pmid AND is_active = true AND status = 'approved'", { pmid })
+    : null;
+  if (!prime) return res.status(404).json({ status: 'false', message: 'Active Prime Seller registration not found' });
+  const { error, values } = await readPaymentBody(req.body);
+  if (error) return bad(res, error);
+  const packageId = optId(req.body?.packageId);
+  const plan = packageId
+    ? await db.queryOne(
+      DB,
+      `SELECT p.*, ${packageOfferProjection('p')}
+       FROM commerza_prime_packages p WHERE p.id = @id AND p.is_active = true`,
+      { id: packageId }
+    )
+    : null;
+  if (!plan) return bad(res, 'Select an active Prime Seller package');
+  await db.tx(DB, async (t) => {
+    await t.query(
+      `INSERT INTO commerza_prime_payments (
+         pmid, amount, payment_mode, reference_no, paid_on, notes, collected_by, purpose, package_id,
+         list_price, offer_price, offer_started_at, offer_ends_at
+       ) VALUES (
+         @pmid, @amount, @mode, @referenceNo, @paidOn::date, @notes, @by, 'registration', @packageId,
+         @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt
+       )`,
+      {
+        pmid, ...values, by: adminName(req), packageId,
+        listPrice: Number(plan.price),
+        offerPrice: plan.offer_active ? Number(plan.offer_price) : null,
+        offerStartedAt: plan.offer_active ? plan.offer_starts_at : null,
+        offerEndsAt: plan.offer_active ? plan.offer_ends_at : null,
+      }
+    );
+    await t.query(
+      `UPDATE commerza_partner_prime
+       SET package_id = @packageId, starts_at = COALESCE(starts_at, NOW()),
+           bonus_days = @bonusDays, effective_days = @effectiveDays, features_json = @features::jsonb,
+           expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@effectiveDays || ' days')::interval, is_active = true
+       WHERE pmid = @pmid`,
+      {
+        pmid, packageId, bonusDays: Number(plan.bonus_days || 0),
+        effectiveDays: Number(plan.duration_days || 365) + Number(plan.bonus_days || 0),
+        features: JSON.stringify(plan.features_json || []),
+      }
+    );
+  });
+  res.json({ status: 'true', message: `${plan.name} renewed through ${Number(plan.duration_days) + Number(plan.bonus_days || 0)} days.` });
 }));
 
 router.post('/api/admin/prime-sellers/:id/reject', ...adminGuard, asyncHandler(async (req, res) => {

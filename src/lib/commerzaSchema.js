@@ -263,6 +263,10 @@ async function ensureCommerzaSchema() {
       price NUMERIC(10,2) NOT NULL DEFAULT 0,
       package_type VARCHAR(40) NOT NULL DEFAULT 'Seller',
       duration_days INTEGER NOT NULL DEFAULT 365,
+      bonus_days INTEGER NOT NULL DEFAULT 0,
+      offer_price NUMERIC(12,2),
+      offer_starts_at TIMESTAMP,
+      offer_ends_at TIMESTAMP,
       max_products INTEGER NOT NULL DEFAULT 25,
       local_delivery_allowed BOOLEAN NOT NULL DEFAULT TRUE,
       shiprocket_allowed BOOLEAN NOT NULL DEFAULT TRUE,
@@ -275,6 +279,10 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS min_amount NUMERIC(10,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS max_amount NUMERIC(10,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS package_type VARCHAR(40) NOT NULL DEFAULT 'Seller';
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS bonus_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_master_settings (
       setting_key VARCHAR(80) PRIMARY KEY,
@@ -381,6 +389,17 @@ async function ensureCommerzaSchema() {
       pmid BIGINT NOT NULL,
       package_id INTEGER REFERENCES dbo.commerza_packages(id) ON DELETE SET NULL,
       package_name VARCHAR(120) NOT NULL,
+      duration_days INTEGER,
+      bonus_days INTEGER,
+      effective_days INTEGER,
+      max_products INTEGER,
+      local_delivery_allowed BOOLEAN,
+      shiprocket_allowed BOOLEAN,
+      features_json JSONB,
+      list_price NUMERIC(12,2),
+      offer_price NUMERIC(12,2),
+      offer_started_at TIMESTAMP,
+      offer_ends_at TIMESTAMP,
       amount_expected NUMERIC(10,2) NOT NULL DEFAULT 0,
       amount_paid NUMERIC(10,2) NOT NULL DEFAULT 0,
       payment_method VARCHAR(40) NOT NULL DEFAULT 'upi',
@@ -395,6 +414,35 @@ async function ensureCommerzaSchema() {
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS bonus_days INTEGER;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS effective_days INTEGER;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS max_products INTEGER;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS local_delivery_allowed BOOLEAN;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS shiprocket_allowed BOOLEAN;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS features_json JSONB;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS list_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_started_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    UPDATE dbo.commerza_partner_subscriptions s
+    SET duration_days = COALESCE(s.duration_days, p.duration_days),
+        bonus_days = COALESCE(s.bonus_days, p.bonus_days, 0),
+        effective_days = COALESCE(s.effective_days, COALESCE(s.duration_days, p.duration_days) + COALESCE(s.bonus_days, p.bonus_days, 0)),
+        max_products = COALESCE(s.max_products, p.max_products),
+        local_delivery_allowed = COALESCE(s.local_delivery_allowed, p.local_delivery_allowed),
+        shiprocket_allowed = COALESCE(s.shiprocket_allowed, p.shiprocket_allowed),
+        features_json = COALESCE(s.features_json, p.features_json, '[]'::jsonb)
+    FROM dbo.commerza_packages p
+    WHERE s.package_id = p.id AND s.features_json IS NULL;
+    UPDATE dbo.commerza_partner_subscriptions s
+    SET starts_at = COALESCE(s.starts_at, s.created_at),
+        expires_at = COALESCE(
+          s.expires_at,
+          COALESCE(s.starts_at, s.created_at) +
+            (COALESCE(s.effective_days, s.duration_days, 365) || ' days')::interval
+        )
+    WHERE s.status = 'approved' AND s.expires_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_shop_details (
       pmid BIGINT PRIMARY KEY,
@@ -471,21 +519,58 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS requested_pincode VARCHAR(20) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_name VARCHAR(120) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS bonus_days INTEGER;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS effective_days INTEGER;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS features_json JSONB;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS payment_status VARCHAR(30) NOT NULL DEFAULT 'admin_issued';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) NOT NULL DEFAULT 'approved';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP;
-
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_packages (
       id SERIAL PRIMARY KEY,
       code VARCHAR(40) UNIQUE NOT NULL,
       name VARCHAR(120) NOT NULL,
       price NUMERIC(12,2) NOT NULL DEFAULT 15000,
+      duration_days INTEGER NOT NULL DEFAULT 365,
+      bonus_days INTEGER NOT NULL DEFAULT 0,
+      offer_price NUMERIC(12,2),
+      offer_starts_at TIMESTAMP,
+      offer_ends_at TIMESTAMP,
       commission_rate NUMERIC(5,2) NOT NULL DEFAULT 10.00,
       quick_delivery_included BOOLEAN NOT NULL DEFAULT FALSE,
+      features_json JSONB NOT NULL DEFAULT '[]'::jsonb,
       description TEXT NOT NULL DEFAULT '',
       is_active BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS duration_days INTEGER NOT NULL DEFAULT 365;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS bonus_days INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_franchise_packages(id) ON DELETE SET NULL;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
+    UPDATE dbo.commerza_franchises f
+    SET bonus_days = COALESCE(f.bonus_days, (
+          SELECT p.bonus_days FROM dbo.commerza_franchise_packages p WHERE p.id = f.package_id
+        ), 0),
+        effective_days = COALESCE(f.effective_days, (
+          SELECT p.duration_days + p.bonus_days FROM dbo.commerza_franchise_packages p WHERE p.id = f.package_id
+        ), 365),
+        features_json = COALESCE(f.features_json, (
+          SELECT p.features_json FROM dbo.commerza_franchise_packages p WHERE p.id = f.package_id
+        ), '[]'::jsonb),
+        starts_at = COALESCE(f.starts_at, f.approved_at, f.created_at),
+        expires_at = COALESCE(
+          f.expires_at,
+          COALESCE(f.approved_at, f.created_at) +
+            (COALESCE(f.effective_days, (
+              SELECT p.duration_days + p.bonus_days FROM dbo.commerza_franchise_packages p WHERE p.id = f.package_id
+            ), 365) || ' days')::interval
+        )
+    WHERE f.approval_status = 'approved' AND f.member_regno IS NOT NULL
+      AND (f.expires_at IS NULL OR f.features_json IS NULL);
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_purchases (
       id SERIAL PRIMARY KEY,
@@ -494,6 +579,14 @@ async function ensureCommerzaSchema() {
       package_code VARCHAR(40) NOT NULL,
       package_name VARCHAR(120) NOT NULL,
       amount NUMERIC(12,2) NOT NULL,
+      list_price NUMERIC(12,2),
+      offer_price NUMERIC(12,2),
+      offer_started_at TIMESTAMP,
+      offer_ends_at TIMESTAMP,
+      duration_days INTEGER,
+      bonus_days INTEGER,
+      effective_days INTEGER,
+      features_json JSONB,
       commission_rate NUMERIC(5,2) NOT NULL DEFAULT 10.00,
       quick_delivery_included BOOLEAN NOT NULL DEFAULT FALSE,
       payment_status VARCHAR(30) NOT NULL DEFAULT 'paid_wallet',
@@ -501,6 +594,33 @@ async function ensureCommerzaSchema() {
       franchise_id INTEGER REFERENCES dbo.commerza_franchises(id) ON DELETE SET NULL,
       purchased_at TIMESTAMP NOT NULL DEFAULT NOW(),
       applied_at TIMESTAMP
+    );
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS bonus_days INTEGER;
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS effective_days INTEGER;
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS features_json JSONB;
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS list_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS offer_started_at TIMESTAMP;
+    ALTER TABLE dbo.commerza_franchise_purchases ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    UPDATE dbo.commerza_franchise_purchases purchase
+    SET duration_days = COALESCE(purchase.duration_days, pkg.duration_days),
+        bonus_days = COALESCE(purchase.bonus_days, pkg.bonus_days, 0),
+        effective_days = COALESCE(purchase.effective_days, COALESCE(purchase.duration_days, pkg.duration_days) + COALESCE(purchase.bonus_days, pkg.bonus_days, 0)),
+        features_json = COALESCE(purchase.features_json, pkg.features_json, '[]'::jsonb)
+    FROM dbo.commerza_franchise_packages pkg
+    WHERE purchase.package_id = pkg.id AND purchase.features_json IS NULL;
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_package_renewal_audit (
+      id SERIAL PRIMARY KEY,
+      package_type VARCHAR(30) NOT NULL,
+      record_id BIGINT NOT NULL,
+      old_expires_at TIMESTAMP,
+      new_expires_at TIMESTAMP NOT NULL,
+      extension_days INTEGER NOT NULL,
+      reason VARCHAR(300) NOT NULL DEFAULT '',
+      extended_by VARCHAR(120) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_pincodes (
