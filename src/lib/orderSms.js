@@ -45,6 +45,21 @@ async function storedDeliveryOtp(orderId) {
   return row ? deliveryOtpFor(row) : null;
 }
 
+/** Ensures an order has a persisted 4-digit delivery_otp (used by SMS & email copies) and returns it. */
+async function ensureDeliveryOtp(orderId) {
+  const id = parseInt(orderId, 10);
+  if (!Number.isInteger(id)) return '';
+  await ensureColumns();
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_orders SET delivery_otp = @otp
+      WHERE id = @id AND delivery_otp IS NULL`,
+    { id, otp: String(crypto.randomInt(1000, 10000)) }
+  );
+  const row = await db.queryOne(DB, 'SELECT id, delivery_otp FROM dbo.commerza_orders WHERE id = @id', { id });
+  return row ? deliveryOtpFor(row) : '';
+}
+
 /**
  * For an order in `status`: marks `column` as sent when it was not yet (so two parallel calls send one SMS), runs `send`, and clears the mark
  * again when sending fails so a later call can retry.
@@ -89,4 +104,4 @@ function notifyDelivered(orderId) {
     (o) => sms.sendTemplate(o.customer_phone, 'DELIVERED', [o.order_number || `CMZ-${o.id}`]));
 }
 
-module.exports = { ensureColumns, deliveryOtpFor, storedDeliveryOtp, sendDeliveryOtp, notifyDelivered };
+module.exports = { ensureColumns, deliveryOtpFor, storedDeliveryOtp, ensureDeliveryOtp, sendDeliveryOtp, notifyDelivered };

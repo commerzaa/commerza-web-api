@@ -69,7 +69,12 @@ router.post('/api/shiprocket/webhook', asyncHandler(async (req, res) => {
       'UPDATE commerza_orders SET fulfillment_status = @st, updated_at = NOW() WHERE id = @oid',
       { st: orderStatus, oid: shipment.order_id }
     );
+    if (orderStatus === 'out_for_delivery') await require('../lib/orderSms').sendDeliveryOtp(shipment.order_id);
     if (orderStatus === 'delivered' && !lower.includes('undeliver')) require('../lib/orderSms').notifyDelivered(shipment.order_id); // customer SMS
+    require('../lib/orderEmails').notifyOrderStatus(shipment.order_id, orderStatus, {
+      awbCode: awb || shipment.awb_code,
+      courierName: payload.courier_name || shipment.courier_name,
+    });
   }
 
   res.json({ status: 'true', message: 'Webhook processed', shipmentId: shipment.id, currentStatus: nextStatus });
