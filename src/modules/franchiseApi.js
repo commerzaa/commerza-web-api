@@ -89,9 +89,25 @@ const handleMemberTownFranchiseStatus = asyncHandler(async (req, res) => {
       `SELECT p.*, ${packageOfferProjection('p')}
        FROM dbo.commerza_franchise_packages p WHERE p.is_active = true ORDER BY p.price ASC`
     ),
-    db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE member_regno = @regno ORDER BY id DESC LIMIT 1', { regno }),
+    db.queryOne(
+      DB,
+      `SELECT f.*,
+              (f.approval_status = 'approved' AND f.expires_at IS NOT NULL AND f.expires_at <= NOW()) AS expired
+       FROM dbo.commerza_franchises f
+       WHERE f.member_regno = @regno
+       ORDER BY f.id DESC LIMIT 1`,
+      { regno }
+    ),
     db.queryOne(DB, "SELECT * FROM dbo.commerza_franchise_purchases WHERE member_regno = @regno AND status = 'purchased' AND payment_status = 'paid_wallet' ORDER BY id DESC LIMIT 1", { regno }),
   ]);
+  if (application?.expired) {
+    await db.exec(
+      DB,
+      "UPDATE dbo.commerza_franchises SET status = 'INACTIVE', updated_at = NOW() WHERE id = @id AND status <> 'INACTIVE'",
+      { id: application.id }
+    );
+    application.status = 'INACTIVE';
+  }
   const packageOptions = packages.map((pkg) => ({
     ...pkg,
     regular_price: Number(pkg.price || 0),
@@ -266,11 +282,14 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
     });
   }
 
-  const expiredFranchise = await db.queryOne(
+  const reusableFranchise = await db.queryOne(
     DB,
     `SELECT * FROM dbo.commerza_franchises
-     WHERE member_regno = @regno AND approval_status = 'approved'
-       AND expires_at IS NOT NULL AND expires_at <= NOW()
+     WHERE member_regno = @regno
+       AND (
+         approval_status = 'rejected'
+         OR (approval_status = 'approved' AND expires_at IS NOT NULL AND expires_at <= NOW())
+       )
      ORDER BY id DESC LIMIT 1`,
     { regno }
   );
@@ -296,9 +315,9 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
     checkStrongPassword(password, { required: true }),
   ]);
   if (err) return bad(res, err);
-  const taken = await identifierTaken({ phone, email, exceptId: expiredFranchise?.id });
+  const taken = await identifierTaken({ phone, email, exceptId: reusableFranchise?.id });
   if (taken) return bad(res, taken);
-  const clash = await pincodeClash([requestedPincode], expiredFranchise?.id);
+  const clash = await pincodeClash([requestedPincode], reusableFranchise?.id);
   if (clash) return bad(res, `${clash}. Choose another pincode for your Town Franchise.`);
 
   const code = `FRN${String(regno).slice(-3)}${Math.floor(100 + Math.random() * 900)}`;
@@ -324,9 +343,9 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
     bonusDays: Number(purchased.bonus_days || 0),
     effectiveDays: Number(purchased.effective_days || purchased.duration_days || 365),
     features: JSON.stringify(purchased.features_json || []),
-    existingId: expiredFranchise?.id || 0,
+    existingId: reusableFranchise?.id || 0,
   };
-  const fr = expiredFranchise
+  const fr = reusableFranchise
     ? await db.queryOne(
       DB,
       `UPDATE dbo.commerza_franchises

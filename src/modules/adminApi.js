@@ -2223,7 +2223,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
-     LEFT JOIN dbo.tbl_member_kyc_details k ON k.regno = mm.regno
+     LEFT JOIN public.tbl_member_kyc_details k ON k.regno = mm.regno
      WHERE (
        mm.kycstatus = true
        OR COALESCE(mm.panno, '') <> ''
@@ -2231,7 +2231,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
        OR k.regno IS NOT NULL
      )
      ORDER BY mm.regno DESC`
-  ).catch(() => []);
+  );
 
   const allMapped = rows.map((r) => {
     const status = (r.kycstatus === true || r.allstatus === 1 || r.allstatus === true)
@@ -2308,47 +2308,57 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
   const approved = action === 'approve';
   const allst = approved ? 1 : 3;
   const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
-  await db.exec('affiliate', 'UPDATE dbo.member_master SET kycstatus = @st WHERE regno = @regno', { st: approved, regno });
+  const updated = await db.tx('affiliate', async (t) => {
+    const member = await t.queryOne(
+      'SELECT regno, panno, kycidnumber, dob FROM dbo.member_master WHERE regno = @regno FOR UPDATE',
+      { regno }
+    );
+    if (!member) return false;
 
-  const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
-  if (existingKyc) {
-    await db.exec(
-      'affiliate',
-      `UPDATE dbo.tbl_member_kyc_details
-       SET allstatus = @allst,
-           photostatus = @allst,
-           idfruntimgstatus = @allst,
-           panstatus = @allst,
-           bankstatus = @allst,
-           allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
-           photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
-           idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
-           panremark = COALESCE(NULLIF(@remark, ''), panremark),
-           bankremark = COALESCE(NULLIF(@remark, ''), bankremark),
-           updateddate = NOW()
-       WHERE regno = @regno`,
-      { allst, remark: finalRemark, regno }
-    ).catch(() => { });
-  } else {
-    const mm = await db.queryOne('affiliate', 'SELECT panno, kycidnumber, dob FROM dbo.member_master WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
-    const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
-    await db.exec(
-      'affiliate',
-      `INSERT INTO dbo.tbl_member_kyc_details
-         (mkdid, regno, idfruntimgno, pcidno, dob, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, photoremark, idfruntimgremark, panremark, bankremark, createdate, updateddate)
-       VALUES
-         (@mkdid, @regno, @idno, @pan, @dob, @allst, @allst, @allst, @allst, @allst, @remark, @remark, @remark, @remark, NOW(), NOW())`,
-      {
-        mkdid: Number(nextMkd || 1),
-        regno,
-        idno: mm?.kycidnumber || '',
-        pan: mm?.panno || '',
-        dob: mm?.dob || null,
-        allst,
-        remark: finalRemark,
-      }
-    ).catch(() => { });
-  }
+    await t.exec('UPDATE dbo.member_master SET kycstatus = @approved WHERE regno = @regno', { approved, regno });
+    const existingKyc = await t.queryOne(
+      'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1 FOR UPDATE',
+      { regno }
+    );
+    if (existingKyc) {
+      await t.exec(
+        `UPDATE public.tbl_member_kyc_details
+         SET allstatus = @allst,
+             photostatus = @allst,
+             idfruntimgstatus = @allst,
+             panstatus = @allst,
+             bankstatus = @allst,
+             allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
+             photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
+             idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
+             panremark = COALESCE(NULLIF(@remark, ''), panremark),
+             bankremark = COALESCE(NULLIF(@remark, ''), bankremark),
+             updateddate = NOW()
+         WHERE regno = @regno`,
+        { allst, remark: finalRemark, regno }
+      );
+    } else {
+      await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: 'member-kyc-mkdid' });
+      const nextMkd = await t.scalar('SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details');
+      await t.exec(
+        `INSERT INTO public.tbl_member_kyc_details
+           (mkdid, regno, idfruntimgno, pcidno, dob, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, photoremark, idfruntimgremark, panremark, bankremark, createdate, updateddate)
+         VALUES
+           (@mkdid, @regno, @idno, @pan, @dob, @allst, @allst, @allst, @allst, @allst, @remark, @remark, @remark, @remark, NOW(), NOW())`,
+        {
+          mkdid: Number(nextMkd || 1),
+          regno,
+          idno: member.kycidnumber || '',
+          pan: member.panno || '',
+          dob: member.dob || null,
+          allst,
+          remark: finalRemark,
+        }
+      );
+    }
+    return true;
+  });
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Member not found' });
 
   res.json({
     status: 'true',

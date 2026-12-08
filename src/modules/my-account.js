@@ -215,7 +215,7 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
   }
 
   let ObjKycDetatls = mapRow(await procOne('affiliate', 'usp_memberkyc_statusimg', { mode: 6, regno: Plid }), MemberKycProps);
-  const kycRow = await queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @plid LIMIT 1', { plid: Plid });
+  const kycRow = await queryOne('affiliate', 'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @plid LIMIT 1', { plid: Plid });
   const mmRow = await queryOne('affiliate', 'SELECT kycstatus, panno, kycidtype, kycidnumber, dob FROM dbo.member_master WHERE regno = @plid LIMIT 1', { plid: Plid });
   const statusWord = (n, fallbackApproved) => {
     const v = Number(n);
@@ -461,7 +461,7 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
 
   const [mm, kyc, deposits] = await Promise.all([
     queryOne('affiliate', 'SELECT kycstatus, panno, kycidnumber FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
-    queryOne('affiliate', 'SELECT allstatus, photoremark, idfruntimgremark, panremark, bankremark, updateddate FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
+    queryOne('affiliate', 'SELECT allstatus, photoremark, idfruntimgremark, panremark, bankremark, updateddate FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
     query('affiliate', 'SELECT tfhid, amount, status, paymentmodename, referencenumber, remark, created_on FROM dbo.tbl_deposit_request WHERE regno = @r ORDER BY tfhid DESC LIMIT 5', { r: regno }).catch(() => []),
   ]);
 

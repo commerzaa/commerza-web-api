@@ -141,7 +141,7 @@ async function getPartnerSubscriptionState(pmid) {
     if (mmKyc) {
       const kycRow = await db.queryOne(
         'affiliate',
-        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
         { r: Number(mmKyc.regno) }
       ).catch(() => null);
       const allSt = Number(kycRow?.allstatus || 0);
@@ -432,7 +432,7 @@ async function evaluateMemberEligibility(m) {
   try {
     kycRow = await db.queryOne(
       'affiliate',
-      'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
       { r: Number(m.regno) }
     );
   } catch { kycRow = null; }
@@ -453,7 +453,7 @@ async function evaluateMemberEligibility(m) {
     kycSubmitted,
     kycComplete,
     kycPendingReview: Boolean(kycSubmitted && !kycComplete),
-    eligibleForPartner: Boolean(m),
+    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
   };
 }
 
@@ -1614,7 +1614,7 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     db.queryOne(DB, 'SELECT * FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null),
   ]);
   const kycRow = mm
-    ? await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
+    ? await db.queryOne('affiliate', 'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
     : null;
 
   const allSt = Number(kycRow?.allstatus || 0);
@@ -1713,11 +1713,11 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       }
     );
 
-    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
     if (existingKyc) {
       await db.exec(
         'affiliate',
-        `UPDATE dbo.tbl_member_kyc_details
+        `UPDATE public.tbl_member_kyc_details
          SET idfruntimgtype = 2,
              idfruntimgno = @passportNo,
              pcidtype = 1,
@@ -1759,10 +1759,10 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
         }
       );
     } else {
-      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
+      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details').catch(() => 1);
       await db.exec(
         'affiliate',
-        `INSERT INTO dbo.tbl_member_kyc_details
+        `INSERT INTO public.tbl_member_kyc_details
            (mkdid, regno, idfruntimgtype, idfruntimgno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, fruntimg, backimg, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
          VALUES
            (@mkdid, @regno, 2, @passportNo, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @fruntimg, @backimg, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,
