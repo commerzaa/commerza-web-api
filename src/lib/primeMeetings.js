@@ -151,7 +151,40 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS reject_reason VARCHAR(300) NOT NULL DEFAULT '';
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(120) NOT NULL DEFAULT '';
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS bonus_days INTEGER;
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS effective_days INTEGER;
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS features_json JSONB;
       ALTER TABLE dbo.commerza_partner_prime ALTER COLUMN ctid_col DROP NOT NULL;
+      CREATE TABLE IF NOT EXISTS dbo.commerza_prime_packages (
+        id SERIAL PRIMARY KEY,
+        code VARCHAR(40) UNIQUE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        price NUMERIC(12,2) NOT NULL DEFAULT 0,
+        duration_days INTEGER NOT NULL DEFAULT 365,
+        bonus_days INTEGER NOT NULL DEFAULT 0,
+        offer_price NUMERIC(12,2),
+        offer_starts_at TIMESTAMP,
+        offer_ends_at TIMESTAMP,
+        features_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS bonus_days INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      INSERT INTO dbo.commerza_prime_packages (code, name, description, price, duration_days, sort_order) VALUES
+        ('PRIME-ANNUAL', 'Prime Seller Annual', 'Annual Prime Seller access with state-level meeting access.', 4999, 365, 1),
+        ('PRIME-PLUS-ANNUAL', 'Prime Plus Annual', 'Annual Prime Plus access with meeting access across India.', 9999, 365, 2)
+      ON CONFLICT (code) DO NOTHING;
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_prime_packages(id) ON DELETE SET NULL;
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
+      ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
+
       CREATE UNIQUE INDEX IF NOT EXISTS uq_prime_pincode_category ON dbo.commerza_partner_prime (pincode, category_id)
         WHERE status IN ('pending', 'approved') AND pincode IS NOT NULL AND category_id IS NOT NULL;
 
@@ -165,8 +198,18 @@ function ensurePrimeMeetingSchema() {
         paid_on DATE NOT NULL,
         notes VARCHAR(300) NOT NULL DEFAULT '',
         collected_by VARCHAR(120) NOT NULL DEFAULT '',
+        package_id INTEGER REFERENCES dbo.commerza_prime_packages(id) ON DELETE SET NULL,
+        list_price NUMERIC(12,2),
+        offer_price NUMERIC(12,2),
+        offer_started_at TIMESTAMP,
+        offer_ends_at TIMESTAMP,
         created_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_prime_packages(id) ON DELETE SET NULL;
+      ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS list_price NUMERIC(12,2);
+      ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
+      ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS offer_started_at TIMESTAMP;
+      ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
       CREATE INDEX IF NOT EXISTS ix_cpp_pmid ON dbo.commerza_prime_payments (pmid);
 
       -- Meeting pincode: a partner can use (attend) meetings only in pincodes they have access to.
@@ -195,6 +238,52 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS access_id INTEGER;
       ALTER TABLE dbo.commerza_prime_payments ADD COLUMN IF NOT EXISTS pincode VARCHAR(6);
       CREATE INDEX IF NOT EXISTS ix_cpp_access ON dbo.commerza_prime_payments (access_id);
+      UPDATE dbo.commerza_partner_prime p
+      SET package_id = COALESCE(p.package_id, (
+            SELECT x.package_id FROM dbo.commerza_prime_payments x
+            WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+          )),
+          bonus_days = COALESCE(p.bonus_days, (
+            SELECT pkg.bonus_days FROM dbo.commerza_prime_packages pkg
+            WHERE pkg.id = COALESCE(p.package_id, (
+              SELECT x.package_id FROM dbo.commerza_prime_payments x
+              WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+            ))
+          ), 0),
+          effective_days = COALESCE(p.effective_days, (
+            SELECT pkg.duration_days + pkg.bonus_days FROM dbo.commerza_prime_packages pkg
+            WHERE pkg.id = COALESCE(p.package_id, (
+              SELECT x.package_id FROM dbo.commerza_prime_payments x
+              WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+            ))
+          ), 365),
+          features_json = COALESCE(p.features_json, (
+            SELECT pkg.features_json FROM dbo.commerza_prime_packages pkg
+            WHERE pkg.id = COALESCE(p.package_id, (
+              SELECT x.package_id FROM dbo.commerza_prime_payments x
+              WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+            ))
+          ), '[]'::jsonb),
+          starts_at = COALESCE(p.starts_at, (
+            SELECT x.created_at FROM dbo.commerza_prime_payments x
+            WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+          ), p.created_at),
+          expires_at = COALESCE(
+            p.expires_at,
+            COALESCE((
+              SELECT x.created_at FROM dbo.commerza_prime_payments x
+              WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+            ), p.created_at) + (
+              COALESCE(p.effective_days, (
+                SELECT pkg.duration_days + pkg.bonus_days FROM dbo.commerza_prime_packages pkg
+                WHERE pkg.id = COALESCE(p.package_id, (
+                  SELECT x.package_id FROM dbo.commerza_prime_payments x
+                  WHERE x.pmid = p.pmid AND x.purpose = 'registration' ORDER BY x.id DESC LIMIT 1
+                ))
+              ), 365) || ' days'
+            )::interval
+          )
+      WHERE p.status = 'approved' AND (p.expires_at IS NULL OR p.features_json IS NULL);
     `).catch((e) => {
       ready = null;
       throw e;
@@ -225,6 +314,12 @@ function primeOut(row) {
     categoryName: row.category_name || '',
     status: row.status,
     rejectReason: row.reject_reason || '',
+    packageId: row.package_id == null ? null : Number(row.package_id),
+    startsAt: row.starts_at || null,
+    expiresAt: row.expires_at || null,
+    bonusDays: Number(row.bonus_days || 0),
+    effectiveDays: Number(row.effective_days || 0),
+    features: row.features_json || [],
   };
 }
 
@@ -234,7 +329,7 @@ const PRIME_SELECT = `SELECT p.*, c.name AS category_name
 /** The partner's approved Prime record, or null (not a Prime Seller, or still waiting for admin approval). */
 async function getPartnerPrime(pmid) {
   await ensurePrimeMeetingSchema();
-  const row = await db.queryOne(DB, `${PRIME_SELECT} WHERE p.pmid = @pmid AND p.is_active = true AND p.status = 'approved'`, { pmid });
+  const row = await db.queryOne(DB, `${PRIME_SELECT} WHERE p.pmid = @pmid AND p.is_active = true AND p.status = 'approved' AND (p.expires_at IS NULL OR p.expires_at > NOW())`, { pmid });
   return row ? primeOut(row) : null;
 }
 

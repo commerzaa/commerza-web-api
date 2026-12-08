@@ -9,6 +9,8 @@ const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
+const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -214,23 +216,78 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   const params = search ? { q: `%${search}%`, limit, offset } : { limit, offset };
   const [total, packages] = await Promise.all([
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_packages ${where}`, params),
-    db.query(DB, `SELECT * FROM commerza_packages ${where} ORDER BY sort_order ASC, id ASC LIMIT @limit OFFSET @offset`, params),
+    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')} FROM commerza_packages p ${where} ORDER BY p.sort_order ASC, p.id ASC LIMIT @limit OFFSET @offset`, params),
   ]);
   res.json({ status: 'true', packages, pagination: buildPagination(page, limit, total) });
+}));
+
+router.get('/api/admin/offer-purchases', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  await ensurePrimeMeetingSchema();
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+  const search = String(req.query.search || '').trim();
+  const searchWhere = search
+    ? 'WHERE (buyer_name ILIKE @q OR buyer_id ILIKE @q OR package_name ILIKE @q)'
+    : '';
+  const params = search ? { q: `%${search}%`, limit, offset } : { limit, offset };
+  const offerPurchasesSql = `
+    SELECT 'partner'::text AS package_type, s.id AS purchase_id, s.pmid::text AS buyer_id,
+           COALESCE(NULLIF(pm.companyname, ''), 'Partner ' || s.pmid::text) AS buyer_name,
+           s.package_name, s.list_price, s.offer_price, s.amount_paid AS amount_charged,
+           s.created_at AS purchased_at, s.offer_started_at, s.offer_ends_at, s.status
+    FROM commerza_partner_subscriptions s
+    LEFT JOIN portal_master pm ON pm.pmid = s.pmid
+    WHERE s.offer_price IS NOT NULL AND s.status <> 'rejected'
+    UNION ALL
+    SELECT 'town_franchise'::text, purchase.id, purchase.member_regno::text,
+           COALESCE(NULLIF(f.owner_name, ''), 'Member ' || purchase.member_regno::text),
+           purchase.package_name, purchase.list_price, purchase.offer_price, purchase.amount,
+           purchase.purchased_at, purchase.offer_started_at, purchase.offer_ends_at, purchase.status
+    FROM dbo.commerza_franchise_purchases purchase
+    LEFT JOIN dbo.commerza_franchises f ON f.id = purchase.franchise_id
+    WHERE purchase.offer_price IS NOT NULL
+      AND purchase.payment_status = 'paid_wallet'
+      AND purchase.status NOT IN ('paying', 'refunded')
+    UNION ALL
+    SELECT 'prime_seller'::text, pay.id, pay.pmid::text,
+           COALESCE(NULLIF(pm.companyname, ''), 'Partner ' || pay.pmid::text),
+           pkg.name, pay.list_price, pay.offer_price, pay.amount,
+           pay.created_at, pay.offer_started_at, pay.offer_ends_at, 'approved'::text
+    FROM dbo.commerza_prime_payments pay
+    LEFT JOIN dbo.commerza_prime_packages pkg ON pkg.id = pay.package_id
+    LEFT JOIN portal_master pm ON pm.pmid = pay.pmid
+    WHERE pay.offer_price IS NOT NULL AND pay.purpose = 'registration'
+  `;
+  const [total, purchases] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int FROM (${offerPurchasesSql}) offer_purchases ${searchWhere}`, params),
+    db.query(
+      DB,
+      `SELECT *, GREATEST(list_price - offer_price, 0)::numeric(12,2) AS discount_amount
+       FROM (${offerPurchasesSql}) offer_purchases ${searchWhere}
+       ORDER BY purchased_at DESC, purchase_id DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+  ]);
+  res.json({ status: 'true', purchases, pagination: buildPagination(page, limit, total) });
 }));
 
 router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const {
     code, name, description = '', minAmount, maxAmount, price,
-    packageType = 'Seller', durationDays = 365, maxProducts = 25,
+    packageType = 'Seller', durationDays = 365, bonusDays = 0, maxProducts = 25,
     localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
   } = req.body || {};
+  const offer = resolveOfferChange(req.body || {}, price);
   const validationErr = firstError([
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkNumber(price, 'Package price', { required: true, min: 0, max: 10000000 }),
     checkNumber(durationDays, 'Duration (days)', { required: false, min: 1, max: 3650 }),
+    checkNumber(bonusDays, 'Bonus days', { required: false, min: 0, max: 3650 }),
+    Number.isInteger(Number(bonusDays)) ? null : 'Bonus days must be a whole number',
+    offer.error || null,
     checkNumber(maxProducts, 'Max products', { required: false, min: 1, max: 100000 }),
     checkText(description, 'Description', { required: false, max: 500 }),
   ]);
@@ -242,10 +299,14 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     DB,
     `INSERT INTO commerza_packages (
        code, name, description, min_amount, max_amount, price, package_type,
-       duration_days, max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active
+       duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
+       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
-       @durationDays, @maxProducts, @local, @sr, @features::jsonb, @active
+       @durationDays, @bonusDays, @offerPrice,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @maxProducts, @local, @sr, @features::jsonb, @active
      ) RETURNING *`,
     {
       code: String(code).toUpperCase().trim(),
@@ -256,6 +317,9 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
       price: mrp,
       pkgType: String(packageType || 'Seller'),
       durationDays: parseInt(durationDays, 10),
+      bonusDays: parseInt(bonusDays, 10),
+      offerPrice: offer.offerPrice,
+      offerDays: offer.offerDays,
       maxProducts: parseInt(maxProducts, 10),
       local: Boolean(localDeliveryAllowed),
       sr: Boolean(shiprocketAllowed),
@@ -270,6 +334,33 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10);
   const b = req.body || {};
+  const current = await db.queryOne(
+    DB,
+    `SELECT price, offer_price,
+            (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
+     FROM commerza_packages WHERE id = @id`,
+    { id }
+  );
+  if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const regularPrice = b.price === undefined ? Number(current.price) : Number(b.price);
+  const offer = resolveOfferChange(b, regularPrice);
+  if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
+  if (b.price !== undefined) {
+    const priceError = checkNumber(regularPrice, 'Package price', { required: true, min: 0, max: 10000000 });
+    if (priceError) return res.status(400).json({ status: 'false', message: priceError });
+  }
+  const resultingOfferPrice = offer.changed
+    ? offer.offerPrice
+    : (current.offer_active ? Number(current.offer_price) : null);
+  if (resultingOfferPrice !== null && resultingOfferPrice >= regularPrice) {
+    return res.status(400).json({ status: 'false', message: 'Update or clear the offer price before lowering the regular package price' });
+  }
+  const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
+  const validationErr = firstError([
+    bonusDays !== null ? checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }) : null,
+    bonusDays !== null && !Number.isInteger(bonusDays) ? 'Bonus days must be a whole number' : null,
+  ]);
+  if (validationErr) return res.status(400).json({ status: 'false', message: validationErr });
   const row = await db.queryOne(
     DB,
     `UPDATE commerza_packages
@@ -281,6 +372,10 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          price = COALESCE(@price, price),
          package_type = COALESCE(@pkgType, package_type),
          duration_days = COALESCE(@durationDays, duration_days),
+         bonus_days = COALESCE(@bonusDays, bonus_days),
+         offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          max_products = COALESCE(@maxProducts, max_products),
          local_delivery_allowed = COALESCE(@local, local_delivery_allowed),
          shiprocket_allowed = COALESCE(@sr, shiprocket_allowed),
@@ -298,6 +393,10 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
       price: b.price !== undefined ? Number(b.price) : null,
       pkgType: b.packageType ?? null,
       durationDays: b.durationDays !== undefined ? parseInt(b.durationDays, 10) : null,
+      bonusDays,
+      offerChanged: offer.changed,
+      offerPrice: offer.offerPrice,
+      offerDays: offer.offerDays,
       maxProducts: b.maxProducts !== undefined ? parseInt(b.maxProducts, 10) : null,
       local: b.localDeliveryAllowed !== undefined ? Boolean(b.localDeliveryAllowed) : null,
       sr: b.shiprocketAllowed !== undefined ? Boolean(b.shiprocketAllowed) : null,
@@ -397,7 +496,11 @@ router.get('/api/admin/subscriptions', ...guard, asyncHandler(async (req, res) =
     db.query(
       DB,
       `SELECT s.*, pm.companyname, pm.comemailid, pm.mobileno, pm.isverified AS shop_verified,
-              pkg.code AS package_code, pkg.max_products, pkg.duration_days
+              pkg.code AS package_code,
+              COALESCE(s.max_products, pkg.max_products) AS max_products,
+              COALESCE(s.duration_days, pkg.duration_days) AS duration_days,
+              COALESCE(s.features_json, pkg.features_json) AS features_json,
+              s.bonus_days, s.effective_days
        FROM commerza_partner_subscriptions s
        LEFT JOIN portal_master pm ON pm.pmid = s.pmid
        LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
@@ -421,13 +524,16 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
 
   const sub = await db.queryOne(
     DB,
-    `SELECT s.*, COALESCE(pkg.duration_days, 365) AS duration_days
+    `SELECT s.*, COALESCE(s.effective_days, s.duration_days, pkg.duration_days, 365) AS activation_days
      FROM commerza_partner_subscriptions s
      LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
      WHERE s.id = @id`,
     { id }
   );
   if (!sub) return res.status(404).json({ status: 'false', message: 'Subscription request not found' });
+  if (sub.status !== 'pending') {
+    return res.status(409).json({ status: 'false', message: `This package payment is already ${sub.status}.` });
+  }
 
   await db.tx(DB, async (t) => {
     if (action === 'approve') {
@@ -442,7 +548,7 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
              expires_at = NOW() + (@days || ' days')::interval,
              updated_at = NOW()
          WHERE id = @id`,
-        { id, amount, remark: String(remark), admin: req.user.userName || 'admin', days: Number(sub.duration_days) }
+        { id, amount, remark: String(remark), admin: req.user.userName || 'admin', days: Number(sub.activation_days) }
       );
       // Verify the partner shop & delivery settings so they can immediately add products
       await t.query(
@@ -496,6 +602,123 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
   });
 
   res.json({ status: 'true', message: `Subscription ${action === 'approve' ? 'approved and shop unlocked' : 'rejected'}` });
+}));
+
+router.get('/api/admin/renewals', ...guard, asyncHandler(async (_req, res) => {
+  await ensureCommerzaSchema();
+  await ensurePrimeMeetingSchema();
+  const [partnerRows, franchiseRows] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT s.id, s.pmid, s.package_name, s.amount_paid, s.expires_at, pm.companyname AS customer_name,
+              pl.loginid, pl.emailid, pl.phone, 'partner' AS package_type,
+              FLOOR(EXTRACT(EPOCH FROM (s.expires_at - NOW())) / 86400)::int AS days_remaining
+       FROM commerza_partner_subscriptions s
+       LEFT JOIN portal_master pm ON pm.pmid = s.pmid
+       LEFT JOIN LATERAL (SELECT loginid, emailid, phone FROM portal_login WHERE pmid = s.pmid ORDER BY plid LIMIT 1) pl ON TRUE
+       WHERE s.status = 'approved' AND s.expires_at IS NOT NULL
+         AND s.expires_at <= NOW() + interval '30 days'
+         AND NOT EXISTS (
+           SELECT 1 FROM commerza_partner_subscriptions newer
+           WHERE newer.pmid = s.pmid AND newer.status = 'approved' AND newer.id > s.id
+         )`
+    ),
+    db.query(
+      DB,
+      `SELECT f.id, f.member_regno AS pmid, f.package_name, f.package_amount AS amount_paid,
+              f.expires_at, f.name AS customer_name, f.email AS emailid, f.phone, 'town_franchise' AS package_type,
+              FLOOR(EXTRACT(EPOCH FROM (f.expires_at - NOW())) / 86400)::int AS days_remaining
+       FROM dbo.commerza_franchises f
+       WHERE f.approval_status = 'approved' AND f.expires_at IS NOT NULL
+         AND f.expires_at <= NOW() + interval '30 days'`
+    ),
+  ]);
+  const primeRows = await db.query(
+    DB,
+    `SELECT p.pmid AS id, p.pmid, pkg.name AS package_name, pay.amount AS amount_paid,
+            p.expires_at, COALESCE(pm.companyname, pl.loginid, 'Partner ' || p.pmid::text) AS customer_name,
+            pl.loginid, pl.emailid, pl.phone, 'prime_seller' AS package_type,
+            FLOOR(EXTRACT(EPOCH FROM (p.expires_at - NOW())) / 86400)::int AS days_remaining
+     FROM dbo.commerza_partner_prime p
+     LEFT JOIN dbo.commerza_prime_packages pkg ON pkg.id = p.package_id
+     LEFT JOIN portal_master pm ON pm.pmid = p.pmid
+     LEFT JOIN LATERAL (SELECT loginid, emailid, phone FROM portal_login WHERE pmid = p.pmid ORDER BY plid LIMIT 1) pl ON TRUE
+     LEFT JOIN LATERAL (
+       SELECT amount FROM dbo.commerza_prime_payments x
+       WHERE x.pmid = p.pmid AND x.purpose = 'registration'
+       ORDER BY x.id DESC LIMIT 1
+     ) pay ON TRUE
+     WHERE p.status = 'approved' AND p.expires_at IS NOT NULL
+       AND p.expires_at <= NOW() + interval '30 days'`
+  );
+  const renewals = [...partnerRows, ...franchiseRows, ...primeRows]
+    .sort((a, b) => new Date(a.expires_at).getTime() - new Date(b.expires_at).getTime());
+  res.json({ status: 'true', renewals, noticeDays: 30 });
+}));
+
+router.patch('/api/admin/renewals/:type/:id/extend', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  await ensurePrimeMeetingSchema();
+  const type = String(req.params.type || '').toLowerCase();
+  const id = parseInt(req.params.id, 10) || 0;
+  const days = Number(req.body?.days);
+  const reason = String(req.body?.reason || '').trim().slice(0, 300);
+  if (!id || !['partner', 'town_franchise', 'prime_seller'].includes(type)) {
+    return res.status(400).json({ status: 'false', message: 'Select a valid renewal record' });
+  }
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    return res.status(400).json({ status: 'false', message: 'Extension must be between 1 and 3650 days' });
+  }
+
+  const result = await db.tx(DB, async (t) => {
+    let oldExpires;
+    let updateSql;
+    let params = { id, days };
+    if (type === 'partner') {
+      oldExpires = await t.queryOne('SELECT expires_at FROM commerza_partner_subscriptions WHERE id = @id AND status = \'approved\'', { id });
+      updateSql = `UPDATE commerza_partner_subscriptions
+        SET expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@days || ' days')::interval,
+            updated_at = NOW()
+        WHERE id = @id AND status = 'approved' RETURNING expires_at`;
+    } else if (type === 'town_franchise') {
+      oldExpires = await t.queryOne("SELECT expires_at FROM dbo.commerza_franchises WHERE id = @id AND approval_status = 'approved'", { id });
+      updateSql = `UPDATE dbo.commerza_franchises
+        SET expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@days || ' days')::interval,
+            starts_at = COALESCE(starts_at, NOW()), status = 'ACTIVE', updated_at = NOW()
+        WHERE id = @id AND approval_status = 'approved' RETURNING expires_at`;
+    } else {
+      params.pmid = id;
+      oldExpires = await t.queryOne("SELECT expires_at FROM dbo.commerza_partner_prime WHERE pmid = @pmid AND status = 'approved'", { pmid: id });
+      updateSql = `UPDATE dbo.commerza_partner_prime
+        SET expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@days || ' days')::interval,
+            starts_at = COALESCE(starts_at, NOW()), is_active = TRUE, updated_at = NOW()
+        WHERE pmid = @pmid AND status = 'approved' RETURNING expires_at`;
+    }
+    if (!oldExpires) return null;
+    const updated = await t.queryOne(updateSql, params);
+    if (!updated) return null;
+    await t.query(
+      `INSERT INTO dbo.commerza_package_renewal_audit
+       (package_type, record_id, old_expires_at, new_expires_at, extension_days, reason, extended_by)
+       VALUES (@type, @id, @old, @new, @days, @reason, @by)`,
+      {
+        type,
+        id: type === 'partner' ? id : (type === 'town_franchise' ? id : params.pmid),
+        old: oldExpires.expires_at,
+        new: updated.expires_at,
+        days,
+        reason,
+        by: req.user.userName || 'admin',
+      }
+    );
+    if (type === 'partner') {
+      const sub = await t.queryOne('SELECT pmid FROM commerza_partner_subscriptions WHERE id = @id', { id });
+      if (sub?.pmid) await t.query('UPDATE portal_master SET active = TRUE WHERE pmid = @pmid', { pmid: sub.pmid });
+    }
+    return updated;
+  });
+  if (!result) return res.status(404).json({ status: 'false', message: 'Approved package activation not found' });
+  res.json({ status: 'true', message: `Activation extended by ${days} days`, expiresAt: result.expires_at });
 }));
 
 // ---- Shop Verification ---------------------------------------------------------------------
@@ -2595,6 +2818,127 @@ function genFrCode(prefix) {
   return `${prefix}${y}${m}${day}${rand}`;
 }
 
+// ---- Town Franchise packages ---------------------------------------------------------------
+router.get('/api/admin/franchise-packages', ...guard, asyncHandler(async (_req, res) => {
+  await ensureCommerzaSchema();
+  const packages = await db.query(
+    DB,
+    `SELECT p.*, ${packageOfferProjection('p')}
+     FROM dbo.commerza_franchise_packages p ORDER BY p.price, p.id`
+  );
+  res.json({ status: 'true', packages });
+}));
+
+router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const b = req.body || {};
+  const code = String(b.code || '').trim().toUpperCase();
+  const name = String(b.name || '').trim();
+  const description = String(b.description || '').trim();
+  const price = Number(b.price);
+  const durationDays = Number(b.durationDays ?? 365);
+  const bonusDays = Number(b.bonusDays ?? 0);
+  const commissionRate = Number(b.commissionRate ?? 10);
+  const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
+  const offer = resolveOfferChange(b, price);
+  const error = firstError([
+    checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
+    checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
+    checkText(description, 'Description', { required: false, max: 500 }),
+    checkNumber(price, 'Price', { required: true, min: 0, max: 10000000 }),
+    checkNumber(durationDays, 'Duration (days)', { required: true, min: 1, max: 3650 }),
+    checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }),
+    Number.isInteger(bonusDays) ? null : 'Bonus days must be a whole number',
+    checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }),
+    offer.error || null,
+  ]);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_franchise_packages
+       (code, name, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
+        features_json, commission_rate, quick_delivery_included, description, is_active)
+     VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @features::jsonb, @commission, @quick, @description, @active)
+     RETURNING *`,
+    {
+      code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
+      features: JSON.stringify(features), commission: commissionRate,
+      quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
+    }
+  );
+  res.status(201).json({ status: 'true', pkg: row });
+}));
+
+router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  const b = req.body || {};
+  const code = b.code === undefined ? null : String(b.code || '').trim().toUpperCase();
+  const name = b.name === undefined ? null : String(b.name || '').trim();
+  const description = b.description === undefined ? null : String(b.description || '').trim();
+  const price = b.price === undefined ? null : Number(b.price);
+  const durationDays = b.durationDays === undefined ? null : Number(b.durationDays);
+  const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
+  const features = Array.isArray(b.features) ? JSON.stringify(b.features.map((feature) => String(feature).trim()).filter(Boolean)) : null;
+  const commissionRate = b.commissionRate === undefined ? null : Number(b.commissionRate);
+  const current = await db.queryOne(
+    DB,
+    `SELECT price, offer_price,
+            (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
+     FROM dbo.commerza_franchise_packages WHERE id = @id`,
+    { id }
+  );
+  if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const regularPrice = price === null ? Number(current.price) : price;
+  const offer = resolveOfferChange(b, regularPrice);
+  if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
+  const resultingOfferPrice = offer.changed
+    ? offer.offerPrice
+    : (current.offer_active ? Number(current.offer_price) : null);
+  if (resultingOfferPrice !== null && resultingOfferPrice >= regularPrice) {
+    return res.status(400).json({ status: 'false', message: 'Update or clear the offer price before lowering the regular package price' });
+  }
+  const error = firstError([
+    code !== null ? checkText(code, 'Package code', { required: true, min: 2, max: 40 }) : null,
+    name !== null ? checkText(name, 'Package name', { required: true, min: 2, max: 120 }) : null,
+    description !== null ? checkText(description, 'Description', { required: false, max: 500 }) : null,
+    price !== null ? checkNumber(price, 'Price', { required: true, min: 0, max: 10000000 }) : null,
+    durationDays !== null ? checkNumber(durationDays, 'Duration (days)', { required: true, min: 1, max: 3650 }) : null,
+    bonusDays !== null ? checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }) : null,
+    bonusDays !== null && !Number.isInteger(bonusDays) ? 'Bonus days must be a whole number' : null,
+    commissionRate !== null ? checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }) : null,
+  ]);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_franchise_packages
+     SET code = COALESCE(@code, code), name = COALESCE(@name, name),
+         description = COALESCE(@description, description), price = COALESCE(@price, price),
+         duration_days = COALESCE(@days, duration_days),
+         bonus_days = COALESCE(@bonus, bonus_days),
+         offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         features_json = COALESCE(@features::jsonb, features_json),
+         commission_rate = COALESCE(@commission, commission_rate),
+         quick_delivery_included = COALESCE(@quick, quick_delivery_included),
+         is_active = COALESCE(@active, is_active)
+     WHERE id = @id RETURNING *`,
+    {
+      id, code, name, description, price, days: durationDays, bonus: bonusDays,
+      offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
+      features, commission: commissionRate,
+      quick: b.quickDeliveryIncluded === undefined ? null : Boolean(b.quickDeliveryIncluded),
+      active: b.isActive === undefined ? null : Boolean(b.isActive),
+    }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  res.json({ status: 'true', pkg: row });
+}));
+
 router.get('/api/admin/franchises', ...guard, asyncHandler(async (_req, res) => {
   await ensureCommerzaSchema();
   const rows = await db.query(
@@ -2603,7 +2947,7 @@ router.get('/api/admin/franchises', ...guard, asyncHandler(async (_req, res) => 
             p.code AS parent_code, p.name AS parent_name,
             f.state_name, f.zone_name, f.district_name,
             f.member_regno, f.requested_pincode, f.package_name, f.package_amount,
-            f.payment_status, f.approval_status, f.approved_at, f.reject_reason,
+            f.payment_status, f.approval_status, f.approved_at, f.starts_at, f.expires_at, f.reject_reason,
             f.owner_name, f.phone, f.email,
             f.counter_address, f.place, f.pincode, f.facility_name,
             f.quick_delivery_enabled, f.commission_rate, f.created_at,
@@ -2784,7 +3128,20 @@ router.put('/api/admin/franchises/:id', ...guard, asyncHandler(async (req, res) 
 router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10) || 0;
-  const fr = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE id = @id', { id });
+  const fr = await db.queryOne(
+    DB,
+    `SELECT f.*,
+            COALESCE(
+              (SELECT purchase.effective_days FROM dbo.commerza_franchise_purchases purchase
+               WHERE purchase.franchise_id = f.id AND purchase.status = 'applied'
+               ORDER BY purchase.id DESC LIMIT 1),
+              p.duration_days + p.bonus_days, 365
+            ) AS activation_days
+     FROM dbo.commerza_franchises f
+     LEFT JOIN dbo.commerza_franchise_packages p ON p.id = f.package_id
+     WHERE f.id = @id`,
+    { id }
+  );
   if (!fr) return res.status(404).json({ status: 'false', message: 'Franchise not found' });
   if (fr.approval_status === 'rejected') return frBad(res, 'This application was rejected (and refunded). The member can apply again.');
   if (fr.member_regno && fr.payment_status !== 'paid_wallet') {
@@ -2802,10 +3159,12 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   await db.exec(
     DB,
     `UPDATE dbo.commerza_franchises
-     SET status = 'ACTIVE', approval_status = 'approved', approved_at = COALESCE(approved_at, NOW()), pincode = @primaryPin, updated_at = NOW()
+     SET status = 'ACTIVE', approval_status = 'approved', approved_at = NOW(), starts_at = NOW(),
+         expires_at = NOW() + (@days || ' days')::interval, pincode = @primaryPin, updated_at = NOW()
      WHERE id = @id`,
-    { id, primaryPin: uniquePins[0] }
+    { id, primaryPin: uniquePins[0], days: Number(fr.activation_days || 365) }
   );
+  await db.exec(DB, "UPDATE dbo.commerza_franchise_purchases SET status = 'approved' WHERE franchise_id = @id AND status = 'applied'", { id });
   await savePincodes(id, uniquePins[0], uniquePins);
 
   res.json({

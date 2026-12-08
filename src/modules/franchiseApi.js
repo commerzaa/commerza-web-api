@@ -5,6 +5,7 @@ const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { packageOfferProjection } = require('../lib/packageOffers');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { authLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const orderEmails = require('../lib/orderEmails');
@@ -22,8 +23,17 @@ const DB = 'shopping';
  */
 const activeFranchise = asyncHandler(async (req, res, next) => {
   await ensureCommerzaSchema();
-  const fr = await db.queryOne(DB, 'SELECT status, approval_status FROM dbo.commerza_franchises WHERE id = @fid', { fid: Number(req.user?.franchiseId || 0) });
-  if (!fr || String(fr.status).toUpperCase() !== 'ACTIVE' || String(fr.approval_status || 'approved').toLowerCase() !== 'approved') {
+  const fid = Number(req.user?.franchiseId || 0);
+  const fr = await db.queryOne(
+    DB,
+    'SELECT status, approval_status, expires_at, (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired FROM dbo.commerza_franchises WHERE id = @fid',
+    { fid }
+  );
+  const expired = Boolean(fr?.expired);
+  if (expired) {
+    await db.exec(DB, "UPDATE dbo.commerza_franchises SET status = 'INACTIVE', updated_at = NOW() WHERE id = @fid", { fid });
+  }
+  if (!fr || expired || String(fr.status).toUpperCase() !== 'ACTIVE' || String(fr.approval_status || 'approved').toLowerCase() !== 'approved') {
     return res.status(401).json({ status: 'false', message: 'Your franchise account is inactive. Contact head office.', code: 'FRANCHISE_INACTIVE' });
   }
   next();
@@ -74,10 +84,19 @@ const handleMemberTownFranchiseStatus = asyncHandler(async (req, res) => {
 
   const [perf, packages, application, purchasedPackage] = await Promise.all([
     db.queryOne('affiliate', 'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @regno LIMIT 1', { regno }),
-    db.query(DB, 'SELECT * FROM dbo.commerza_franchise_packages WHERE is_active = true ORDER BY price ASC'),
+    db.query(
+      DB,
+      `SELECT p.*, ${packageOfferProjection('p')}
+       FROM dbo.commerza_franchise_packages p WHERE p.is_active = true ORDER BY p.price ASC`
+    ),
     db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchises WHERE member_regno = @regno ORDER BY id DESC LIMIT 1', { regno }),
     db.queryOne(DB, "SELECT * FROM dbo.commerza_franchise_purchases WHERE member_regno = @regno AND status = 'purchased' AND payment_status = 'paid_wallet' ORDER BY id DESC LIMIT 1", { regno }),
   ]);
+  const packageOptions = packages.map((pkg) => ({
+    ...pkg,
+    regular_price: Number(pkg.price || 0),
+    price: Number(pkg.current_price || 0),
+  }));
 
   let assignedPincodes = [];
   if (application?.id) {
@@ -92,7 +111,7 @@ const handleMemberTownFranchiseStatus = asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     walletBalance: Number(perf?.available_fund || 0),
-    packages,
+    packages: packageOptions,
     purchasedPackage: purchasedPackage || null,
     application: application ? { ...sanitizeFranchise(application), assignedPincodes } : null,
   });
@@ -113,7 +132,10 @@ router.post('/api/member/town-franchise/purchase', auth, asyncHandler(async (req
 
   const existingApp = await db.queryOne(
     DB,
-    "SELECT id, approval_status FROM dbo.commerza_franchises WHERE member_regno = @regno AND approval_status IN ('pending', 'approved') LIMIT 1",
+    `SELECT id, approval_status FROM dbo.commerza_franchises
+     WHERE member_regno = @regno
+       AND (approval_status = 'pending' OR (approval_status = 'approved' AND (expires_at IS NULL OR expires_at > NOW())))
+     ORDER BY id DESC LIMIT 1`,
     { regno }
   );
   if (existingApp) {
@@ -129,10 +151,15 @@ router.post('/api/member/town-franchise/purchase', auth, asyncHandler(async (req
     return res.status(400).json({ status: 'false', message: `You have already purchased ${existingPurchase.package_name}. Please send your Town Franchise registration request to Admin.` });
   }
 
-  const pkg = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_packages WHERE id = @pid AND is_active = true', { pid: packageId });
+  const pkg = await db.queryOne(
+    DB,
+    `SELECT p.*, ${packageOfferProjection('p')}
+     FROM dbo.commerza_franchise_packages p WHERE p.id = @pid AND p.is_active = true`,
+    { pid: packageId }
+  );
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Selected Town Franchise package not found' });
 
-  const price = Number(pkg.price || 0);
+  const price = Number(pkg.current_price || 0);
   if (!(price > 0)) return bad(res, 'This package has no valid price. Contact Admin.');
 
   // 1. Reserve: a unique index allows one open ('paying' / 'purchased') purchase per member, so a double click or
@@ -142,10 +169,24 @@ router.post('/api/member/town-franchise/purchase', auth, asyncHandler(async (req
     reserved = await db.queryOne(
       DB,
       `INSERT INTO dbo.commerza_franchise_purchases
-        (member_regno, package_id, package_code, package_name, amount, commission_rate, quick_delivery_included, payment_status, status)
-       VALUES (@regno, @pid, @pcode, @pname, @amt, @comm, @quick, 'pending', 'paying')
+        (member_regno, package_id, package_code, package_name, amount, list_price, offer_price,
+         offer_started_at, offer_ends_at, duration_days, bonus_days, effective_days,
+         features_json, commission_rate, quick_delivery_included, payment_status, status)
+       VALUES (@regno, @pid, @pcode, @pname, @amt, @listPrice, @offerPrice,
+         @offerStartedAt, @offerEndsAt, @days, @bonus, @effective, @features::jsonb,
+         @comm, @quick, 'pending', 'paying')
        RETURNING id`,
-      { regno, pid: pkg.id, pcode: pkg.code, pname: pkg.name, amt: price, comm: Number(pkg.commission_rate || 10), quick: Boolean(pkg.quick_delivery_included) }
+      {
+        regno, pid: pkg.id, pcode: pkg.code, pname: pkg.name, amt: price,
+        listPrice: Number(pkg.price),
+        offerPrice: pkg.offer_active ? Number(pkg.offer_price) : null,
+        offerStartedAt: pkg.offer_active ? pkg.offer_starts_at : null,
+        offerEndsAt: pkg.offer_active ? pkg.offer_ends_at : null,
+        days: Number(pkg.duration_days || 365), bonus: Number(pkg.bonus_days || 0),
+        effective: Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0),
+        features: JSON.stringify(pkg.features_json || []),
+        comm: Number(pkg.commission_rate || 10), quick: Boolean(pkg.quick_delivery_included),
+      }
     );
   } catch (e) {
     if (e.code === '23505') return bad(res, 'A Town Franchise purchase is already in progress or completed for your account. Refresh the page.');
@@ -203,7 +244,10 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
 
   const existing = await db.queryOne(
     DB,
-    "SELECT id, approval_status FROM dbo.commerza_franchises WHERE member_regno = @regno AND approval_status IN ('pending', 'approved') LIMIT 1",
+    `SELECT id, approval_status FROM dbo.commerza_franchises
+     WHERE member_regno = @regno
+       AND (approval_status = 'pending' OR (approval_status = 'approved' AND (expires_at IS NULL OR expires_at > NOW())))
+     ORDER BY id DESC LIMIT 1`,
     { regno }
   );
   if (existing) {
@@ -221,6 +265,15 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
       message: 'Only members who have purchased a Town Franchise package can send a registration request to Admins.',
     });
   }
+
+  const expiredFranchise = await db.queryOne(
+    DB,
+    `SELECT * FROM dbo.commerza_franchises
+     WHERE member_regno = @regno AND approval_status = 'approved'
+       AND expires_at IS NOT NULL AND expires_at <= NOW()
+     ORDER BY id DESC LIMIT 1`,
+    { regno }
+  );
 
   const b = req.body || {};
   const requestedPincode = str(b.requestedPincode);
@@ -243,43 +296,65 @@ router.post('/api/member/town-franchise/apply', auth, asyncHandler(async (req, r
     checkStrongPassword(password, { required: true }),
   ]);
   if (err) return bad(res, err);
-  const taken = await identifierTaken({ phone, email });
+  const taken = await identifierTaken({ phone, email, exceptId: expiredFranchise?.id });
   if (taken) return bad(res, taken);
-  const clash = await pincodeClash([requestedPincode]);
+  const clash = await pincodeClash([requestedPincode], expiredFranchise?.id);
   if (clash) return bad(res, `${clash}. Choose another pincode for your Town Franchise.`);
 
   const code = `FRN${String(regno).slice(-3)}${Math.floor(100 + Math.random() * 900)}`;
   const pwHash = hashStaffPassword(password);
 
-  const fr = await db.queryOne(
-    DB,
-    `INSERT INTO dbo.commerza_franchises
-      (code, name, tier, status, owner_name, phone, email, counter_address, place, pincode,
-       facility_name, quick_delivery_enabled, commission_rate, password_hash,
-       member_regno, requested_pincode, package_name, package_amount, payment_status, approval_status)
-     VALUES
-      (@code, @name, 'Town', 'INACTIVE', @owner, @phone, @email, @addr, @place, '',
-       @facility, @quick, @comm, @pwHash,
-       @regno, @reqPin, @pkgName, @pkgAmt, 'paid_wallet', 'pending')
-     RETURNING *`,
-    {
-      code,
-      name: branchName,
-      owner: ownerName,
-      phone,
-      email,
-      addr: counterAddress,
-      place,
-      facility: `${branchName} Town Centre`,
-      quick: Boolean(purchased.quick_delivery_included),
-      comm: Number(purchased.commission_rate || 10),
-      pwHash,
-      regno,
-      reqPin: requestedPincode,
-      pkgName: purchased.package_name,
-      pkgAmt: Number(purchased.amount || 0),
-    }
-  );
+  const values = {
+    code,
+    name: branchName,
+    owner: ownerName,
+    phone,
+    email,
+    addr: counterAddress,
+    place,
+    facility: `${branchName} Town Centre`,
+    quick: Boolean(purchased.quick_delivery_included),
+    comm: Number(purchased.commission_rate || 10),
+    pwHash,
+    regno,
+    reqPin: requestedPincode,
+    pkgId: purchased.package_id,
+    pkgName: purchased.package_name,
+    pkgAmt: Number(purchased.amount || 0),
+    bonusDays: Number(purchased.bonus_days || 0),
+    effectiveDays: Number(purchased.effective_days || purchased.duration_days || 365),
+    features: JSON.stringify(purchased.features_json || []),
+    existingId: expiredFranchise?.id || 0,
+  };
+  const fr = expiredFranchise
+    ? await db.queryOne(
+      DB,
+      `UPDATE dbo.commerza_franchises
+       SET name = @name, status = 'INACTIVE', owner_name = @owner, phone = @phone, email = @email,
+           counter_address = @addr, place = @place, requested_pincode = @reqPin,
+           facility_name = @facility, quick_delivery_enabled = @quick, commission_rate = @comm,
+           password_hash = @pwHash, package_id = @pkgId, package_name = @pkgName,
+           package_amount = @pkgAmt, payment_status = 'paid_wallet', approval_status = 'pending',
+           bonus_days = @bonusDays, effective_days = @effectiveDays, features_json = @features::jsonb,
+           reject_reason = '', approved_at = NULL, starts_at = NULL, expires_at = NULL, updated_at = NOW()
+       WHERE id = @existingId RETURNING *`,
+      values
+    )
+    : await db.queryOne(
+      DB,
+      `INSERT INTO dbo.commerza_franchises
+        (code, name, tier, status, owner_name, phone, email, counter_address, place, pincode,
+         facility_name, quick_delivery_enabled, commission_rate, password_hash,
+         member_regno, requested_pincode, package_id, package_name, package_amount, payment_status, approval_status,
+         bonus_days, effective_days, features_json)
+       VALUES
+        (@code, @name, 'Town', 'INACTIVE', @owner, @phone, @email, @addr, @place, '',
+         @facility, @quick, @comm, @pwHash,
+         @regno, @reqPin, @pkgId, @pkgName, @pkgAmt, 'paid_wallet', 'pending',
+         @bonusDays, @effectiveDays, @features::jsonb)
+       RETURNING *`,
+      values
+    );
 
   await db.exec(
     DB,
@@ -309,7 +384,7 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
 
   const fr = await db.queryOne(
     DB,
-    `SELECT * FROM dbo.commerza_franchises
+    `SELECT *, (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired FROM dbo.commerza_franchises
      WHERE UPPER(code) = @codeUpper OR (@raw <> '' AND LOWER(email) = LOWER(@raw)) OR (@mobile <> '' AND phone IN (@raw, @mobile))
      ORDER BY id DESC LIMIT 1`,
     { codeUpper, raw: rawCode, mobile: cleanMobile(rawCode) }
@@ -325,6 +400,10 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
   }
   if (String(fr.status || '').toUpperCase() !== 'ACTIVE') {
     return res.status(403).json({ status: 'false', message: 'Franchise account is inactive. Contact head office.' });
+  }
+  if (fr.expired) {
+    await db.exec(DB, "UPDATE dbo.commerza_franchises SET status = 'INACTIVE', updated_at = NOW() WHERE id = @id", { id: fr.id });
+    return res.status(403).json({ status: 'false', message: 'Town Franchise activation has expired. Renew the package to continue.' });
   }
 
   const check = verifyStaffPassword(fr.password_hash, password);
