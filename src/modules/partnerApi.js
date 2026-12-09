@@ -12,7 +12,7 @@ const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partner
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const {
-  PRIME_LEVELS, ensurePrimeMeetingSchema, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
+  getActivePrimeLevels, getPartnerPrimeApplication, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
 } = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
@@ -605,6 +605,50 @@ router.post('/api/partner/verify-activation-otp', authLimiter, asyncHandler(asyn
   res.json({ status: 'true', verified: true, message: 'Email OTP verified! You can now set your Password.' });
 }));
 
+/** Records the business type a partner signed up as (decides which packages they can see and buy). */
+function savePartnerBusinessType(t, pmid, businessType) {
+  return t.exec(
+    `INSERT INTO dbo.commerza_partner_business_type (pmid, business_type) VALUES (@pmid, @type)
+     ON CONFLICT (pmid) DO UPDATE SET business_type = EXCLUDED.business_type, updated_at = NOW()`,
+    { pmid: Number(pmid), type: businessType }
+  );
+}
+
+/**
+ * Which packages a partner gets. isPrime: signed up as a Prime Seller, who gets only Prime Seller packages
+ * (commerza_prime_packages), never partner packages. Otherwise packageType is the commerza_packages.package_type
+ * they may buy; null when no type is recorded (accounts from before types were recorded): they see every package.
+ */
+async function partnerPackageScope(pmid) {
+  const row = await db.queryOne(
+    DB,
+    `SELECT b.business_type, t.area
+     FROM dbo.commerza_partner_business_type b
+     LEFT JOIN dbo.commerza_package_types t ON lower(t.name) = lower(b.business_type)
+     WHERE b.pmid = @pmid`,
+    { pmid }
+  );
+  if (!row) return { packageType: null, isPrime: false };
+  const isPrime = row.area === 'prime_seller';
+  return { packageType: row.business_type, isPrime };
+}
+
+// Active business types a partner can sign up as (admin: Package Plans → types). Town Franchise has its own portal.
+async function signupBusinessTypes() {
+  await ensureCommerzaSchema();
+  return db.query(
+    DB,
+    `SELECT id, name, area FROM dbo.commerza_package_types
+     WHERE is_active = true AND area <> 'town_franchise'
+     ORDER BY sort_order, id`
+  );
+}
+
+router.get('/api/partner/business-types', asyncHandler(async (req, res) => {
+  const [types, primeLevels] = await Promise.all([signupBusinessTypes(), getActivePrimeLevels()]);
+  res.json({ status: 'true', types, primeLevels });
+}));
+
 router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const businessType = String(req.body?.businessType || 'Seller').trim();
@@ -624,19 +668,20 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (confirmPassword && password !== confirmPassword) {
     return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
   }
-  if (!['Professional', 'Seller', 'Service', 'Prime Seller'].includes(businessType)) {
-    return res.status(400).json({ status: 'false', message: 'Select Professional, Seller, Service or Prime Seller' });
+  const allowedTypes = (await signupBusinessTypes()).map((t) => t.name);
+  if (!allowedTypes.includes(businessType)) {
+    return res.status(400).json({ status: 'false', message: `Select ${allowedTypes.join(', ') || 'a business type'}` });
   }
 
   // Prime Seller: prime level, pincode and business category are mandatory. Only one partner per category in a
   // pincode (pending or approved); the application then waits for admin approval before the Prime menu opens.
   let prime = null;
   if (businessType === 'Prime Seller') {
-    const primeLevel = String(req.body?.primeLevel || 'PRIME').trim().toUpperCase();
-    if (!PRIME_LEVELS[primeLevel]) {
-      return res.status(400).json({ status: 'false', message: 'Select Prime Seller or Prime Plus Seller' });
+    const levels = await getActivePrimeLevels();
+    const primeLevel = String(req.body?.primeLevel || levels[0]?.code || '').trim().toUpperCase();
+    if (!levels.some((l) => l.code === primeLevel)) {
+      return res.status(400).json({ status: 'false', message: `Select ${levels.map((l) => l.label).join(' or ') || 'a Prime level'}` });
     }
-    await ensurePrimeMeetingSchema();
     const pin = await resolvePincode(req.body?.primePincode);
     if (pin.error) return res.status(400).json({ status: 'false', message: pin.error });
     const category = await getPrimeCategory(req.body?.primeCategoryId);
@@ -745,6 +790,7 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
            WHERE pmid = @pmid`,
           { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
         );
+        await savePartnerBusinessType(t, existing.pmid, businessType);
         if (prime) await upsertPartnerPrime(t, Number(existing.pmid), prime);
         return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
       }
@@ -769,6 +815,7 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
           email: mEmail,
         }
       );
+      await savePartnerBusinessType(t, nextPmid, businessType);
 
       await t.query(
         `INSERT INTO portal_login
@@ -1106,9 +1153,23 @@ async function getWalletBalances(pmid) {
 router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
+  const { packageType, isPrime } = await partnerPackageScope(pmid);
+  // Prime Seller packages are paid through admin approval (not the wallet), so they are listed to view only.
+  const primeApplication = await getPartnerPrimeApplication(pmid);
+  const showPrime = isPrime || Boolean(primeApplication);
+  const primePackages = showPrime
+    ? await db.query(
+      DB,
+      `SELECT p.id, p.code, p.name, p.description, p.price, p.offer_price, p.offer_ends_at, p.duration_days, p.bonus_days, p.features_json,
+              ${packageOfferProjection('p')}
+       FROM dbo.commerza_prime_packages p WHERE p.is_active = true ORDER BY p.sort_order, p.id`
+    )
+    : [];
   const [packages, subState, balances] = await Promise.all([
-    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')}
-                  FROM commerza_packages p WHERE p.is_active = true ORDER BY p.sort_order ASC, p.id ASC`),
+    showPrime ? [] : db.query(DB, `SELECT p.*, ${packageOfferProjection('p')}
+                  FROM commerza_packages p
+                  WHERE p.is_active = true AND (@type::text IS NULL OR lower(p.package_type) = lower(@type))
+                  ORDER BY p.sort_order ASC, p.id ASC`, { type: packageType }),
     getPartnerSubscriptionState(pmid),
     getWalletBalances(pmid),
   ]);
@@ -1127,7 +1188,14 @@ router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
     return { ...pkg, price, regular_price: regularPrice, isCurrent, isUpgrade, currentPlanPrice, payableAmount };
   });
 
-  res.json({ status: 'true', packages: enriched, topupBalance: balances.topupBalance, currentPlanPrice });
+  res.json({
+    status: 'true',
+    packages: enriched,
+    packageType,
+    isPrimeSeller: showPrime,
+    primePackages,
+    primeApplication,
+    topupBalance: balances.topupBalance, currentPlanPrice });
 }));
 
 router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler(async (req, res) => {
@@ -1145,6 +1213,13 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
     { id: parseInt(packageId, 10) }
   );
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const { packageType, isPrime } = await partnerPackageScope(pmid);
+  if (isPrime || await getPartnerPrimeApplication(pmid)) {
+    return res.status(400).json({ status: 'false', message: 'Prime Sellers use Prime Seller packages, which Commerza activates when your payment is recorded.' });
+  }
+  if (packageType && String(pkg.package_type || '').toLowerCase() !== packageType.toLowerCase()) {
+    return res.status(400).json({ status: 'false', message: `This package is for ${pkg.package_type} partners. Choose a ${packageType} package.` });
+  }
 
   const [subState, balances] = await Promise.all([
     getPartnerSubscriptionState(pmid),

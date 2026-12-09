@@ -29,6 +29,7 @@ const ROUTE_ROLES = {
 
   // Finance: packages (read), subscription and top-up payments
   'GET /api/admin/packages': ['finance'],
+  'GET /api/admin/package-types': ['finance'],
   'GET /api/admin/franchise-packages': ['finance'],
   'GET /api/admin/prime-packages': ['finance'],
   'GET /api/admin/subscriptions': ['finance'],

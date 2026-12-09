@@ -284,6 +284,41 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
 
+    -- Package / business types: the Package Plans tabs (backoffice) and the signup pills (partners website).
+    -- area says which package table holds a type's plans; types added by admins are always 'partner'
+    -- (commerza_packages.package_type = name). System rows are referenced by name in code, so they cannot be renamed.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_package_types (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(60) NOT NULL,
+      area VARCHAR(30) NOT NULL DEFAULT 'partner',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      is_system BOOLEAN NOT NULL DEFAULT FALSE,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_package_types_name ON dbo.commerza_package_types (lower(name));
+    INSERT INTO dbo.commerza_package_types (name, area, is_system, sort_order) VALUES
+      ('Professional', 'partner', true, 1),
+      ('Seller', 'partner', true, 2),
+      ('Service', 'partner', true, 3),
+      ('Prime Seller', 'prime_seller', true, 4),
+      ('Town Franchise', 'town_franchise', true, 5)
+    ON CONFLICT DO NOTHING;
+
+    -- Business type each partner signed up as. Kept apart from portal_master.companydesc, which the partner can
+    -- overwrite with a store description on the Profile page. Decides which packages the partner can see and buy.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_partner_business_type (
+      pmid BIGINT PRIMARY KEY,
+      business_type VARCHAR(60) NOT NULL,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO dbo.commerza_partner_business_type (pmid, business_type)
+    SELECT pm.pmid, t.name
+    FROM portal_master pm
+    JOIN dbo.commerza_package_types t ON lower(trim(pm.companydesc)) = lower(t.name)
+    ON CONFLICT (pmid) DO NOTHING;
+
     CREATE TABLE IF NOT EXISTS dbo.commerza_master_settings (
       setting_key VARCHAR(80) PRIMARY KEY,
       value_json JSONB NOT NULL DEFAULT '{}'::jsonb,

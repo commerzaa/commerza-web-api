@@ -181,6 +181,19 @@ function ensurePrimeMeetingSchema() {
         ('PRIME-ANNUAL', 'Prime Seller Annual', 'Annual Prime Seller access with state-level meeting access.', 4999, 365, 1),
         ('PRIME-PLUS-ANNUAL', 'Prime Plus Annual', 'Annual Prime Plus access with meeting access across India.', 9999, 365, 2)
       ON CONFLICT (code) DO NOTHING;
+      -- Prime levels offered at partner signup. The code decides meeting scope in prime-meetings.js
+      -- (PRIME = own state, PRIME_PLUS = all India), so rows are switched on/off, not re-coded.
+      CREATE TABLE IF NOT EXISTS dbo.commerza_prime_levels (
+        code VARCHAR(20) PRIMARY KEY,
+        label VARCHAR(80) NOT NULL,
+        hint VARCHAR(160) NOT NULL DEFAULT '',
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO dbo.commerza_prime_levels (code, label, hint, sort_order) VALUES
+        ('PRIME', 'Prime Seller', 'Trade tables in your state', 1),
+        ('PRIME_PLUS', 'Prime Plus Seller', 'Trade tables across India', 2)
+      ON CONFLICT (code) DO NOTHING;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_prime_packages(id) ON DELETE SET NULL;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
@@ -672,7 +685,19 @@ async function sendAttendanceMails(attendanceId) {
   }
 }
 
+/** Active Prime levels for signup, in display order: [{ code, label, hint }]. */
+async function getActivePrimeLevels() {
+  await ensurePrimeMeetingSchema();
+  return db.query(
+    DB,
+    `SELECT code, label, hint FROM dbo.commerza_prime_levels
+     WHERE is_active = true AND code IN (${Object.keys(PRIME_LEVELS).map((c) => `'${c}'`).join(', ')})
+     ORDER BY sort_order, code`
+  );
+}
+
 module.exports = {
+  getActivePrimeLevels,
   DB,
   PRIME_LEVELS,
   ATTENDANCE_TYPES,
