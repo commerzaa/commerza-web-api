@@ -167,8 +167,44 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS nav_order INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
     ALTER TABLE dbo.product_category
       ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
 
     UPDATE dbo.tbl_categorygroupmaster gm
     SET nav_order = ranked.rn

@@ -156,7 +156,15 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
   const [groups, cats, subs, counts] = await Promise.all([
     db.query(
       DB,
-      "SELECT gmid, groupname, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style FROM dbo.tbl_categorygroupmaster WHERE COALESCE(status, 1) = 1 ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC"
+      `SELECT gmid, groupname, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order,
+              COALESCE(NULLIF(card_style, ''), 'normal') AS card_style,
+              COALESCE(web_icon, '') AS web_icon,
+              COALESCE(web_image, '') AS web_image,
+              COALESCE(app_icon, '') AS app_icon,
+              COALESCE(app_image, '') AS app_image
+       FROM dbo.tbl_categorygroupmaster
+       WHERE COALESCE(status, 1) = 1
+       ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC`
     ),
     db.query(
       DB,
@@ -164,7 +172,11 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
               CASE
                 WHEN LOWER(COALESCE(c.card_style, '')) = 'long' OR LOWER(COALESCE(gm.card_style, '')) = 'long' THEN 'long'
                 ELSE 'normal'
-              END AS card_style
+              END AS card_style,
+              COALESCE(c.web_icon, '') AS web_icon,
+              COALESCE(NULLIF(c.web_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS web_image,
+              COALESCE(c.app_icon, '') AS app_icon,
+              COALESCE(NULLIF(c.app_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS app_image
        FROM dbo.product_category c
        LEFT JOIN dbo.tbl_categorygroupmaster gm ON gm.gmid = c.gmid
        WHERE COALESCE(c.catactive, true) = true
@@ -172,7 +184,12 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
     ),
     db.query(
       DB,
-      `SELECT sc.scatid, sc.scatname, sc.catid
+      `SELECT sc.scatid, sc.scatname, sc.catid, COALESCE(sc.image_url, '') AS image_url,
+              COALESCE(NULLIF(sc.card_style, ''), 'normal') AS card_style,
+              COALESCE(sc.web_icon, '') AS web_icon,
+              COALESCE(NULLIF(sc.web_image, ''), sc.image_url, '') AS web_image,
+              COALESCE(sc.app_icon, '') AS app_icon,
+              COALESCE(NULLIF(sc.app_image, ''), sc.image_url, '') AS app_image
        FROM dbo.product_subcategory sc
        WHERE COALESCE(sc.scatactive, true) = true
        ORDER BY sc.scatid ASC`

@@ -1,6 +1,10 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const db = require('../db');
+const config = require('../config');
 const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
@@ -1237,34 +1241,82 @@ router.put('/api/admin/shops/:pmid', ...guard, asyncHandler(async (req, res) => 
 }));
 
 // ---- Group Categories, Categories & Subcategories ------------------------------------------
+router.post('/api/admin/categories/upload-image', ...guard, asyncHandler(async (req, res) => {
+  const { dataUrl, fileName } = req.body || {};
+  const match = /^data:image\/([a-z0-9+.-]+);base64,([\s\S]+)$/i.exec(String(dataUrl || '').trim());
+  if (!match) {
+    return res.status(400).json({ status: 'false', message: 'Please select a valid image file (PNG, JPG, WEBP, SVG).' });
+  }
+  const rawExt = match[1].toLowerCase();
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.includes('svg') ? 'svg' : rawExt.replace(/[^a-z0-9]/gi, '') || 'png';
+  const dir = path.join(config.uploadDir, 'categories');
+  fs.mkdirSync(dir, { recursive: true });
+  const safeName = `cat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(dir, safeName), Buffer.from(match[2], 'base64'));
+  res.json({ status: 'true', url: `/uploads/categories/${safeName}`, fileName: fileName || safeName });
+}));
+
 router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const paginate = String(req.query.paginate || '') === 'true';
   if (!paginate) {
-    const [groups, categories, subcategories] = await Promise.all([
+    const [groups, categories, subcategories, subsubcategories] = await Promise.all([
       db.query(
         DB,
-        "SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style FROM tbl_categorygroupmaster ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC"
+        `SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav,
+                COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style,
+                COALESCE(web_icon, '') AS web_icon, COALESCE(web_image, '') AS web_image,
+                COALESCE(app_icon, '') AS app_icon, COALESCE(app_image, '') AS app_image
+         FROM tbl_categorygroupmaster
+         ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC`
       ),
       db.query(
         DB,
         `SELECT c.catid, c.catname, c.catdesc, COALESCE(c.catactive, true) AS active, c.gmid, g.groupname,
                 COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url,
-                COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style
+                COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style,
+                COALESCE(c.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(c.web_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS web_image,
+                COALESCE(c.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(c.app_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS app_image
          FROM product_category c
          LEFT JOIN tbl_categorygroupmaster g ON g.gmid = c.gmid
          ORDER BY c.catid ASC`
       ),
       db.query(
         DB,
-        `SELECT sc.scatid, sc.scatname, sc.scatdesc, COALESCE(sc.scatactive, true) AS active, sc.catid, c.catname,
-                COALESCE(sc.image_url, '') AS image_url
+        `SELECT sc.scatid, sc.scatname, sc.scatdesc, COALESCE(sc.scatactive, true) AS active,
+                sc.catid, c.catname, c.gmid, g.groupname,
+                COALESCE(sc.image_url, '') AS image_url,
+                COALESCE(NULLIF(sc.card_style, ''), 'normal') AS card_style,
+                COALESCE(sc.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(sc.web_image, ''), sc.image_url, '') AS web_image,
+                COALESCE(sc.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(sc.app_image, ''), sc.image_url, '') AS app_image
          FROM product_subcategory sc
          LEFT JOIN product_category c ON c.catid = sc.catid
+         LEFT JOIN tbl_categorygroupmaster g ON g.gmid = c.gmid
          ORDER BY sc.scatid ASC`
       ),
+      db.query(
+        DB,
+        `SELECT ssc.subcatid, ssc.subcatname, ssc.catid, ssc.maincatid,
+                (COALESCE(ssc.status, 1) = 1) AS active,
+                COALESCE(ssc.sub_cat_imgname, '') AS image_url,
+                COALESCE(NULLIF(ssc.card_style, ''), 'normal') AS card_style,
+                COALESCE(ssc.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(ssc.web_image, ''), ssc.sub_cat_imgname, '') AS web_image,
+                COALESCE(ssc.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(ssc.app_image, ''), ssc.sub_cat_imgname, '') AS app_image,
+                c.catname, sc.scatname
+         FROM tbl_sub_category ssc
+         LEFT JOIN product_category c ON c.catid = ssc.catid
+         LEFT JOIN product_subcategory sc ON sc.scatid = ssc.maincatid
+         WHERE COALESCE(ssc.isdelete, 0) = 0
+         ORDER BY ssc.subcatid ASC`
+      ).catch(() => []),
     ]);
-    return res.json({ status: 'true', groups, categories, subcategories });
+    return res.json({ status: 'true', groups, categories, subcategories, subsubcategories });
   }
 
   const gPg = parsePagination({ page: req.query.groupPage, limit: req.query.groupLimit }, 25, 200);
@@ -1340,21 +1392,40 @@ router.post('/api/admin/category-groups', ...guard, asyncHandler(async (req, res
   await ensureCommerzaSchema();
   const groupname = String(req.body?.groupname || '').trim();
   const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || '').trim();
   if (!groupname) return res.status(400).json({ status: 'false', message: 'groupname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(gmid), 0) + 1 FROM tbl_categorygroupmaster');
   const nextOrder = await db.scalar(DB, 'SELECT COALESCE(MAX(nav_order), 0) + 1 FROM tbl_categorygroupmaster');
   await db.query(
     DB,
-    'INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order, card_style) VALUES (@gmid, @groupname, 1, true, @navOrder, @cardStyle)',
-    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle }
+    `INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@gmid, @groupname, 1, true, @navOrder, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle, webIcon: webIcon || null, webImage: webImage || null, appIcon: appIcon || null, appImage: appImage || null }
   );
-  res.status(201).json({ status: 'true', group: { gmid: Number(nextId), groupname, status: 1, show_in_nav: true, nav_order: Number(nextOrder), card_style: cardStyle } });
+  res.status(201).json({
+    status: 'true',
+    group: {
+      gmid: Number(nextId),
+      groupname,
+      status: 1,
+      show_in_nav: true,
+      nav_order: Number(nextOrder),
+      card_style: cardStyle,
+      web_icon: webIcon,
+      web_image: webImage,
+      app_icon: appIcon,
+      app_image: appImage,
+    },
+  });
 }));
 
 router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const gmid = parseInt(req.params.gmid, 10);
-  const { groupname, status, show_in_nav, nav_order, card_style } = req.body || {};
+  const { groupname, status, show_in_nav, nav_order, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
   const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
@@ -1363,7 +1434,11 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
          status = COALESCE(@status, status),
          show_in_nav = COALESCE(@show_in_nav, show_in_nav),
          nav_order = COALESCE(@nav_order, nav_order),
-         card_style = COALESCE(@card_style, card_style)
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE gmid = @gmid`,
     {
       gmid,
@@ -1372,6 +1447,10 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
       show_in_nav: show_in_nav !== undefined ? Boolean(show_in_nav) : null,
       nav_order: nav_order !== undefined && nav_order !== '' ? Number(nav_order) : null,
       card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Group category not found' });
@@ -1380,6 +1459,14 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
       gmid,
       card_style: nextStyle,
     });
+    await db.exec(
+      DB,
+      `UPDATE product_subcategory sc
+       SET card_style = @card_style
+       FROM product_category pc
+       WHERE sc.catid = pc.catid AND pc.gmid = @gmid`,
+      { gmid, card_style: nextStyle }
+    );
   }
   res.json({ status: 'true', message: 'Group category updated' });
 }));
@@ -1396,20 +1483,39 @@ router.post('/api/admin/categories', ...guard, asyncHandler(async (req, res) => 
   const catname = String(req.body?.catname || '').trim();
   const gmid = req.body?.gmid ? parseInt(req.body.gmid, 10) : null;
   const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
   if (!catname) return res.status(400).json({ status: 'false', message: 'catname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(catid), 0) + 1 FROM product_category');
   await db.query(
     DB,
-    'INSERT INTO product_category (catid, catname, catactive, gmid, card_style) VALUES (@catid, @catname, true, @gmid, @cardStyle)',
-    { catid: nextId, catname, gmid, cardStyle }
+    `INSERT INTO product_category (catid, catname, catactive, gmid, image_url, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@catid, @catname, true, @gmid, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      catid: nextId,
+      catname,
+      gmid,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
   );
-  res.status(201).json({ status: 'true', category: { catid: Number(nextId), catname, gmid, card_style: cardStyle, active: true } });
+  res.status(201).json({
+    status: 'true',
+    category: { catid: Number(nextId), catname, gmid, image_url: imageUrl, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage, active: true },
+  });
 }));
 
 router.patch('/api/admin/categories/:catid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const catid = parseInt(req.params.catid, 10);
-  const { catname, active, gmid, card_style } = req.body || {};
+  const { catname, active, gmid, card_style, image_url, web_icon, web_image, app_icon, app_image } = req.body || {};
   const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
@@ -1417,17 +1523,33 @@ router.patch('/api/admin/categories/:catid', ...guard, asyncHandler(async (req, 
      SET catname = COALESCE(@catname, catname),
          catactive = COALESCE(@active, catactive),
          gmid = COALESCE(@gmid, gmid),
-         card_style = COALESCE(@card_style, card_style)
+         card_style = COALESCE(@card_style, card_style),
+         image_url = COALESCE(@image_url, image_url),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE catid = @catid`,
     {
       catid,
       catname: catname ?? null,
       active: active !== undefined ? Boolean(active) : null,
-      gmid: gmid !== undefined ? parseInt(gmid, 10) : null,
+      gmid: gmid !== undefined ? (gmid ? parseInt(gmid, 10) : null) : null,
       card_style: nextStyle,
+      image_url: image_url !== undefined ? String(image_url).trim() : null,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Category not found' });
+  if (nextStyle) {
+    await db.exec(DB, 'UPDATE product_subcategory SET card_style = @card_style WHERE catid = @catid', {
+      catid,
+      card_style: nextStyle,
+    });
+  }
   res.json({ status: 'true', message: 'Category updated' });
 }));
 
@@ -1435,39 +1557,142 @@ router.post('/api/admin/subcategories', ...guard, asyncHandler(async (req, res) 
   await ensureCommerzaSchema();
   const scatname = String(req.body?.scatname || '').trim();
   const catid = parseInt(req.body?.catid || 0, 10);
-  const imageUrl = String(req.body?.image_url || '').trim();
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
   if (!scatname || !catid) return res.status(400).json({ status: 'false', message: 'scatname and catid are required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(scatid), 0) + 1 FROM product_subcategory');
   await db.query(
     DB,
-    'INSERT INTO product_subcategory (scatid, scatname, scatactive, catid, image_url) VALUES (@scatid, @scatname, true, @catid, @imageUrl)',
-    { scatid: nextId, scatname, catid, imageUrl }
+    `INSERT INTO product_subcategory (scatid, scatname, scatactive, catid, image_url, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@scatid, @scatname, true, @catid, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      scatid: nextId,
+      scatname,
+      catid,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
   );
-  res.status(201).json({ status: 'true', subcategory: { scatid: Number(nextId), scatname, catid, image_url: imageUrl, active: true } });
+  res.status(201).json({
+    status: 'true',
+    subcategory: { scatid: Number(nextId), scatname, catid, image_url: imageUrl, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage, active: true },
+  });
 }));
 
 router.patch('/api/admin/subcategories/:scatid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const scatid = parseInt(req.params.scatid, 10);
-  const { scatname, active, catid, image_url } = req.body || {};
+  const { scatname, active, catid, image_url, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE product_subcategory
      SET scatname = COALESCE(@scatname, scatname),
          scatactive = COALESCE(@active, scatactive),
          catid = COALESCE(@catid, catid),
-         image_url = COALESCE(@imageUrl, image_url)
+         image_url = COALESCE(@imageUrl, image_url),
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE scatid = @scatid`,
     {
       scatid,
       scatname: scatname ?? null,
       active: active !== undefined ? Boolean(active) : null,
       catid: catid !== undefined ? parseInt(catid, 10) : null,
-      imageUrl: image_url ?? null,
+      imageUrl: image_url !== undefined ? String(image_url).trim() : null,
+      card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Subcategory not found' });
   res.json({ status: 'true', message: 'Subcategory updated' });
+}));
+
+router.post('/api/admin/subsubcategories', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const subcatname = String(req.body?.subcatname || '').trim();
+  const catid = parseInt(req.body?.catid || 0, 10);
+  const maincatid = parseInt(req.body?.maincatid || 0, 10);
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
+  if (!subcatname || !catid) return res.status(400).json({ status: 'false', message: 'subcatname and catid are required' });
+  const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(subcatid), 0) + 1 FROM tbl_sub_category');
+  await db.query(
+    DB,
+    `INSERT INTO tbl_sub_category (subcatid, catid, maincatid, subcatname, status, isdelete, sub_cat_imgname, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@subcatid, @catid, @maincatid, @subcatname, 1, 0, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      subcatid: nextId,
+      catid,
+      maincatid: maincatid || 0,
+      subcatname,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
+  );
+  res.status(201).json({
+    status: 'true',
+    subsubcategory: { subcatid: Number(nextId), catid, maincatid, subcatname, active: true, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage },
+  });
+}));
+
+router.patch('/api/admin/subsubcategories/:subcatid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const subcatid = parseInt(req.params.subcatid, 10);
+  const { subcatname, active, catid, maincatid, image_url, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
+  const updated = await db.exec(
+    DB,
+    `UPDATE tbl_sub_category
+     SET subcatname = COALESCE(@subcatname, subcatname),
+         status = COALESCE(@status, status),
+         catid = COALESCE(@catid, catid),
+         maincatid = COALESCE(@maincatid, maincatid),
+         sub_cat_imgname = COALESCE(@imageUrl, sub_cat_imgname),
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
+     WHERE subcatid = @subcatid`,
+    {
+      subcatid,
+      subcatname: subcatname ?? null,
+      status: active !== undefined ? (active ? 1 : 0) : null,
+      catid: catid !== undefined ? parseInt(catid, 10) : null,
+      maincatid: maincatid !== undefined ? parseInt(maincatid, 10) : null,
+      imageUrl: image_url !== undefined ? String(image_url).trim() : null,
+      card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
+    }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Sub-sub category not found' });
+  res.json({ status: 'true', message: 'Sub-sub category updated' });
 }));
 
 router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (req, res) => {
