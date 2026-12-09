@@ -3,6 +3,7 @@ const db = require('../db');
 const { hashStaffPassword } = require('./staffPassword');
 
 let initialized = false;
+let initPromise = null;
 
 /**
  * Ensures extension tables for Commerzaa delivery settings, shipments,
@@ -11,6 +12,15 @@ let initialized = false;
  */
 async function ensureCommerzaSchema() {
   if (initialized) return;
+  if (initPromise) return initPromise;
+  initPromise = _runEnsureCommerzaSchema().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+  return initPromise;
+}
+
+async function _runEnsureCommerzaSchema() {
   const sql = `
     CREATE SCHEMA IF NOT EXISTS dbo;
 
@@ -89,6 +99,24 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS discount_type VARCHAR(20) NOT NULL DEFAULT 'percentage';
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS discount_value NUMERIC(10,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS manufacture_date VARCHAR(30) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS expiry_date VARCHAR(30) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS batch_no VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS shelf_life VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS country_of_origin VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS warranty_period VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS model_name VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS model_number VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS whats_in_box TEXT NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_latitude DOUBLE PRECISION;
     ALTER TABLE dbo.commerza_orders
@@ -560,6 +588,16 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS payment_status VARCHAR(30) NOT NULL DEFAULT 'admin_issued';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) NOT NULL DEFAULT 'approved';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP;
+    CREATE TABLE IF NOT EXISTS dbo.commerza_brands (
+      id SERIAL PRIMARY KEY,
+      catid INTEGER NOT NULL DEFAULT 0,
+      name VARCHAR(120) NOT NULL,
+      slug VARCHAR(140) NOT NULL DEFAULT '',
+      logo_url TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_packages (
       id SERIAL PRIMARY KEY,
       code VARCHAR(40) UNIQUE NOT NULL,
@@ -1175,6 +1213,38 @@ async function ensureCommerzaSchema() {
          WHERE code = 'FRN0011'`,
         { did: dist.id }
       );
+    }
+  }
+
+  // Seed category-scoped brands idempotently if empty
+  const brandCount = await db.scalar('shopping', 'SELECT COUNT(*)::int FROM dbo.commerza_brands');
+  if (!brandCount || brandCount === 0) {
+    const starterBrands = [
+      [0, 'Generic / Unbranded', 'generic'],
+      [0, 'Commerzaa Essentials', 'commerzaa-essentials'],
+      [1, 'Tata Consumer', 'tata-consumer'],
+      [1, 'Organic India', 'organic-india'],
+      [1, 'Aashirvaad', 'aashirvaad'],
+      [2, 'Samsung', 'samsung'],
+      [2, 'Boat', 'boat'],
+      [2, 'Philips', 'philips'],
+      [2, 'Apple', 'apple'],
+      [3, 'Allen Solly', 'allen-solly'],
+      [3, 'Fabindia', 'fabindia'],
+      [3, 'Bata', 'bata'],
+      [4, 'Prestige', 'prestige'],
+      [4, 'Milton', 'milton'],
+      [5, 'Himalaya', 'himalaya'],
+      [5, 'Mamaearth', 'mamaearth'],
+      [6, 'Dabur', 'dabur'],
+      [6, 'Kottakkal Arya Vaidya Sala', 'kottakkal-avs'],
+    ];
+    for (const [catid, name, slug] of starterBrands) {
+      await db.query(
+        'shopping',
+        'INSERT INTO dbo.commerza_brands (catid, name, slug) VALUES (@catid, @name, @slug)',
+        { catid, name, slug }
+      ).catch(() => {});
     }
   }
 

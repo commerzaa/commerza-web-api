@@ -1705,17 +1705,17 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     status: 'true',
     linkedMember: mm
       ? {
-          regno: Number(mm.regno),
-          loginid: mm.loginid || `CG${mm.regno}`,
-          fullname: [mm.fname, mm.lname].filter(Boolean).join(' ').trim(),
-          mobile: mm.mobile || '',
-          emailid: mm.emailid || '',
-          address: mm.address || '',
-          cityname: mm.cityname || '',
-          statename: mm.statename || '',
-          pincode: mm.pincode || '',
-          dob: mm.dob || null,
-        }
+        regno: Number(mm.regno),
+        loginid: mm.loginid || `CG${mm.regno}`,
+        fullname: [mm.fname, mm.lname].filter(Boolean).join(' ').trim(),
+        mobile: mm.mobile || '',
+        emailid: mm.emailid || '',
+        address: mm.address || '',
+        cityname: mm.cityname || '',
+        statename: mm.statename || '',
+        pincode: mm.pincode || '',
+        dob: mm.dob || null,
+      }
       : null,
     kyc: {
       kyc_status: kycStatus,
@@ -2048,13 +2048,23 @@ async function getCatalogMetaForCategory(catid) {
 
   const defaultSizeCode = (sizes.find((s) => s.is_default) || sizes[0])?.code || '';
 
-  const attributes = await db.query(
-    DB,
-    `SELECT * FROM commerza_category_attributes
-     WHERE is_active = true AND (catid = 0 OR catid = @cid)
-     ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, sort_order ASC, id ASC`,
-    { cid }
-  );
+  const [attributes, brands] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT * FROM commerza_category_attributes
+       WHERE is_active = true AND (catid = 0 OR catid = @cid)
+       ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, sort_order ASC, id ASC`,
+      { cid }
+    ),
+    db.query(
+      DB,
+      `SELECT id, catid, name, slug, logo_url
+       FROM dbo.commerza_brands
+       WHERE is_active = true AND (catid = 0 OR catid = @cid)
+       ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, name ASC`,
+      { cid }
+    ),
+  ]);
 
   return {
     units,
@@ -2062,6 +2072,7 @@ async function getCatalogMetaForCategory(catid) {
     sizes,
     defaultSizeCode,
     attributes,
+    brands,
     restrictedToCategory: mappedUnits.length > 0,
     sizesRestrictedToCategory: mappedSizes.length > 0,
   };
@@ -2103,6 +2114,47 @@ router.get('/api/partner/catalog-meta', ...guard, asyncHandler(async (req, res) 
   const catid = parseInt(req.query.catid || 0, 10) || 0;
   const meta = await getCatalogMetaForCategory(catid);
   res.json({ status: 'true', catid, ...meta });
+}));
+
+router.get('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.query.catid || 0, 10) || 0;
+  const brands = await db.query(
+    DB,
+    `SELECT id, catid, name, slug, logo_url
+     FROM dbo.commerza_brands
+     WHERE is_active = true AND (@catid = 0 OR catid = 0 OR catid = @catid)
+     ORDER BY CASE WHEN catid = @catid THEN 0 ELSE 1 END, name ASC`,
+    { catid }
+  );
+  res.json({ status: 'true', brands });
+}));
+
+router.post('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.body?.catid || 0, 10) || 0;
+  const name = String(req.body?.name || '').trim();
+  const logoUrl = String(req.body?.logoUrl || '').trim();
+  if (!name || name.length < 2) {
+    return res.status(400).json({ status: 'false', message: 'Brand name (min 2 chars) is required' });
+  }
+  const existing = await db.queryOne(
+    DB,
+    'SELECT id, catid, name, slug, logo_url FROM dbo.commerza_brands WHERE catid = @catid AND lower(name) = lower(@name) LIMIT 1',
+    { catid, name }
+  );
+  if (existing) {
+    return res.json({ status: 'true', brand: existing, message: 'Brand already exists under this category' });
+  }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const brand = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_brands (catid, name, slug, logo_url)
+     VALUES (@catid, @name, @slug, @logoUrl)
+     RETURNING id, catid, name, slug, logo_url`,
+    { catid, name, slug, logoUrl }
+  );
+  res.status(201).json({ status: 'true', brand, message: `Added brand "${name}"` });
 }));
 
 router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
@@ -2174,7 +2226,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   const products = await db.query(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode,
-            mp.catid, mp.subcategoryid, pc.gmid, gm.groupname, pc.catname, sc.scatname,
+            mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname, pc.gmid, gm.groupname, pc.catname, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures,
             mp.minorderqty, mp.maxorderqty, mp.createddate, mp.modifydate,
             sp.qty, sp.unit, sp.color, sp.color_hex, sp.size, sp.stockin, sp.stockout, sp.stocknet,
@@ -2189,12 +2241,22 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(NULLIF(sp.hsn, ''), pm_meta.hsn_code) AS hsn_code,
             COALESCE(pm_meta.discount_type, 'percentage') AS discount_type,
             COALESCE(pm_meta.discount_value, sp.discountpercentage, 0) AS discount_value,
+            COALESCE(pm_meta.manufacture_date, '') AS manufacture_date,
+            COALESCE(pm_meta.expiry_date, '') AS expiry_date,
+            COALESCE(pm_meta.batch_no, '') AS batch_no,
+            COALESCE(pm_meta.shelf_life, '') AS shelf_life,
+            COALESCE(pm_meta.country_of_origin, '') AS country_of_origin,
+            COALESCE(pm_meta.warranty_period, '') AS warranty_period,
+            COALESCE(pm_meta.model_name, '') AS model_name,
+            COALESCE(pm_meta.model_number, '') AS model_number,
+            COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
      LEFT JOIN tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
      WHERE ${where}
      ORDER BY mp.mprid DESC, sp.sprid DESC
@@ -2304,8 +2366,11 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   );
 
   await t.query(
-    `INSERT INTO commerza_product_meta (sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value)
-     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal)`,
+    `INSERT INTO commerza_product_meta (
+       sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
+       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box
+     )
+     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box)`,
     {
       sprid: nextSprid,
       pmid,
@@ -2316,6 +2381,15 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       hsn: String(v.hsnCode || ''),
       dType: discountType,
       dVal: discountValue,
+      mfgDate: String(v.manufactureDate || ''),
+      expDate: String(v.expiryDate || ''),
+      batchNo: String(v.batchNo || ''),
+      shelfLife: String(v.shelfLife || ''),
+      origin: String(v.countryOfOrigin || ''),
+      warranty: String(v.warrantyPeriod || ''),
+      modelName: String(v.modelName || ''),
+      modelNo: String(v.modelNumber || ''),
+      box: String(v.whatsInBox || ''),
     }
   );
 
@@ -2368,6 +2442,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
     const productCode = b.productCode || `CMZ-${pmid}-${nextMprid}`;
     const catid = parseInt(b.catid || 1, 10);
     const subcatid = parseInt(b.subcatid || 0, 10);
+    const brandid = parseInt(b.brandid || 0, 10) || 0;
 
     await t.query(
       `INSERT INTO ims_masterproduct (
@@ -2375,7 +2450,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
          shotdescription, fulldescription, minorderqty, maxorderqty, paymode,
          companyid, branchid, createddate, modifydate, catid, keyfeatures
        ) VALUES (
-         @mprid, @productCode, @catid, @subcatid, 0, @title,
+         @mprid, @productCode, @catid, @subcatid, @brandid, @title,
          @shortDesc, @fullDesc, @minQty, @maxQty, 'ALL',
          @pmid, @plid, NOW(), NOW(), @catid, @keyFeatures
        )`,
@@ -2384,6 +2459,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
         productCode,
         catid,
         subcatid,
+        brandid,
         title: String(b.productTitle).trim(),
         shortDesc: String(b.shortDescription || ''),
         fullDesc: String(b.fullDescription || ''),
@@ -2483,6 +2559,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
            catid = COALESCE(@catid, catid),
            maincategoryid = COALESCE(@catid, maincategoryid),
            subcategoryid = COALESCE(@subcatid, subcategoryid),
+           brandid = COALESCE(@brandid, brandid),
            shotdescription = COALESCE(@shortDesc, shotdescription),
            fulldescription = COALESCE(@fullDesc, fulldescription),
            keyfeatures = COALESCE(@keyFeatures, keyfeatures),
@@ -2493,6 +2570,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         title: b.productTitle ?? null,
         catid: b.catid !== undefined ? parseInt(b.catid, 10) : null,
         subcatid: b.subcatid !== undefined ? parseInt(b.subcatid, 10) : null,
+        brandid: b.brandid !== undefined ? (parseInt(b.brandid, 10) || 0) : null,
         shortDesc: b.shortDescription ?? null,
         fullDesc: b.fullDescription ?? null,
         keyFeatures: b.keyFeatures ?? null,
@@ -2569,13 +2647,26 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     }
 
     await t.query(
-      `INSERT INTO commerza_product_meta (sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark, updated_at)
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', NOW())
+      `INSERT INTO commerza_product_meta (
+         sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
+         manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
+         updated_at
+       )
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box, NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
          breadth_cm = COALESCE(@br, commerza_product_meta.breadth_cm),
          height_cm = COALESCE(@h, commerza_product_meta.height_cm),
+         manufacture_date = COALESCE(@mfgDate, commerza_product_meta.manufacture_date),
+         expiry_date = COALESCE(@expDate, commerza_product_meta.expiry_date),
+         batch_no = COALESCE(@batchNo, commerza_product_meta.batch_no),
+         shelf_life = COALESCE(@shelfLife, commerza_product_meta.shelf_life),
+         country_of_origin = COALESCE(@origin, commerza_product_meta.country_of_origin),
+         warranty_period = COALESCE(@warranty, commerza_product_meta.warranty_period),
+         model_name = COALESCE(@modelName, commerza_product_meta.model_name),
+         model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
+         whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
          reject_remark = '',
          updated_at = NOW()`,
@@ -2587,6 +2678,15 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         br: b.breadthCm !== undefined ? Number(b.breadthCm) : 15,
         h: b.heightCm !== undefined ? Number(b.heightCm) : 10,
         hsn: b.hsnCode ?? '',
+        mfgDate: b.manufactureDate ?? '',
+        expDate: b.expiryDate ?? '',
+        batchNo: b.batchNo ?? '',
+        shelfLife: b.shelfLife ?? '',
+        origin: b.countryOfOrigin ?? '',
+        warranty: b.warrantyPeriod ?? '',
+        modelName: b.modelName ?? '',
+        modelNo: b.modelNumber ?? '',
+        box: b.whatsInBox ?? '',
       }
     );
   });
@@ -2737,21 +2837,21 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
 
   const targetRows = scope === 'product'
     ? await db.query(
-        DB,
-        `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      DB,
+      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
          WHERE mp.mprid = @mprid AND mp.companyid = @pmid`,
-        { mprid: parseInt(mprid, 10) || 0, pmid }
-      )
+      { mprid: parseInt(mprid, 10) || 0, pmid }
+    )
     : await db.query(
-        DB,
-        `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      DB,
+      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
          WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
-        { sprid: parseInt(sprid, 10) || 0, pmid }
-      );
+      { sprid: parseInt(sprid, 10) || 0, pmid }
+    );
 
   if (targetRows.length === 0) {
     return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
@@ -2790,23 +2890,23 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
 
   const updated = scope === 'product'
     ? await db.exec(
-        DB,
-        `UPDATE ims_subproduct sp
+      DB,
+      `UPDATE ims_subproduct sp
          SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
              offer_start_at = NULL, offer_end_at = NULL
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND mp.mprid = @mprid AND mp.companyid = @pmid`,
-        { mprid: parseInt(mprid, 10) || 0, pmid }
-      )
+      { mprid: parseInt(mprid, 10) || 0, pmid }
+    )
     : await db.exec(
-        DB,
-        `UPDATE ims_subproduct sp
+      DB,
+      `UPDATE ims_subproduct sp
          SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
              offer_start_at = NULL, offer_end_at = NULL
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
-        { sprid: parseInt(sprid, 10) || 0, pmid }
-      );
+      { sprid: parseInt(sprid, 10) || 0, pmid }
+    );
 
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
   res.json({ status: 'true', message: 'Special offer removed' });
@@ -3136,7 +3236,7 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
   if (method === 'local') {
-    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
   orderEmails.notifyOrderStatus(id, updatedOrder.fulfillment_status);
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
@@ -3161,7 +3261,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
   orderEmails.notifyOrderStatus(id, status);
   if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
-    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
   res.json({ status: 'true', message: 'Order status updated', statusValue: status });
 }));

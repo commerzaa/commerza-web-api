@@ -60,7 +60,7 @@ function groupIcon(name) {
   return 'bi-grid';
 }
 
-function mapProductRow(r) {
+function mapProductRow(r, attrs = []) {
   const mrp = Number(r.sellmrp || r.actualprice || 0);
   const dap = Number(r.dap || 0);
   const nowMs = Date.now();
@@ -78,6 +78,17 @@ function mapProductRow(r) {
   const galleryImages = parseGalleryUrls(r.productimages);
   const rating = Number(r.ratingstar || 4.4);
   const inStock = !r.isoutofstock && Number(r.stocknet ?? 1) > 0;
+  const brandName = String(r.brandname || r.manufacturerdetails || '').trim();
+  const extraSpecs = {};
+  if (Array.isArray(attrs)) {
+    for (const a of attrs) {
+      if (a?.title && a?.value) extraSpecs[String(a.title)] = String(a.value);
+    }
+  }
+  const highlights = String(r.keyfeatures || '')
+    .split(/[|\n]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
 
   return {
     id: String(r.sprid),
@@ -91,6 +102,7 @@ function mapProductRow(r) {
     gmid: r.gmid ? Number(r.gmid) : null,
     subCategory: decodeText(r.scatname || ''),
     subcatid: r.subcategoryid ? Number(r.subcategoryid) : null,
+    brandid: r.brandid ? Number(r.brandid) : null,
     price,
     originalPrice,
     discountPercent,
@@ -102,9 +114,24 @@ function mapProductRow(r) {
     color: String(r.color || ''),
     colorHex: String(r.color_hex || ''),
     size: String(r.size || ''),
+    highlights,
+    specificationSummary: String(r.specification || ''),
+    replacementDay: Number(r.replacementday ?? 7),
+    cashOnDelivery: Boolean(r.cashondelivery ?? true),
     specifications: {
       ...(r.color ? { Color: String(r.color) } : {}),
       ...(r.size ? { Size: String(r.size) } : {}),
+      ...(brandName ? { Brand: brandName } : {}),
+      ...(r.model_name ? { 'Model Name': String(r.model_name) } : {}),
+      ...(r.model_number ? { 'Model Number': String(r.model_number) } : {}),
+      ...(r.manufacture_date ? { 'Manufacture Date': String(r.manufacture_date) } : {}),
+      ...(r.expiry_date ? { 'Expiry Date': String(r.expiry_date) } : {}),
+      ...(r.batch_no ? { 'Batch No.': String(r.batch_no) } : {}),
+      ...(r.shelf_life ? { 'Shelf Life': String(r.shelf_life) } : {}),
+      ...(r.country_of_origin ? { 'Country of Origin': String(r.country_of_origin) } : {}),
+      ...(r.warranty_period ? { Warranty: String(r.warranty_period) } : {}),
+      ...(r.whats_in_box ? { "What's In The Box": String(r.whats_in_box) } : {}),
+      ...extraSpecs,
     },
     inStock,
     stockNet: Number(r.stocknet || 0),
@@ -112,12 +139,13 @@ function mapProductRow(r) {
     isPopular: rating >= 4.5,
     isBestSeller: discountPercent >= 20,
     description: String(r.fulldescription || r.shotdescription || ''),
-    brand: String(r.manufacturerdetails || ''),
+    shortDescription: String(r.shotdescription || ''),
+    brand: brandName,
     storeName: String(r.companyname || ''),
     shippingCharges: Number(r.shippingcharges || 0),
     offerStartAt: r.offer_start_at || null,
     offerEndAt: r.offer_end_at || null,
-    tags: [r.productcode, r.groupname, r.catname, r.scatname, r.brand, r.color, r.size]
+    tags: [r.productcode, r.groupname, r.catname, r.scatname, brandName, r.color, r.size]
       .filter((t) => typeof t === 'string' && t.trim().length > 0),
   };
 }
@@ -221,7 +249,32 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
   res.json({ status: 'true', parentCategories, categories });
 }));
 
+router.get('/api/storefront/brands', readLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.query.catid || 0, 10) || 0;
+  const brands = await db.query(
+    DB,
+    `SELECT br.id, br.catid, br.name, br.slug, br.logo_url,
+            COALESCE(pc.catname, 'All Categories') AS categoryname,
+            COUNT(DISTINCT sp.sprid)::int AS product_count
+     FROM dbo.commerza_brands br
+     LEFT JOIN dbo.product_category pc ON pc.catid = br.catid
+     LEFT JOIN dbo.ims_masterproduct mp ON mp.brandid = br.id
+     LEFT JOIN dbo.ims_subproduct sp
+       ON sp.mprid = mp.mprid
+      AND COALESCE(sp.isactive, true) = true
+      AND COALESCE(sp.isverified, 0) = 1
+     WHERE br.is_active = true
+       AND (@catid = 0 OR br.catid = 0 OR br.catid = @catid)
+     GROUP BY br.id, br.catid, br.name, br.slug, br.logo_url, pc.catname
+     ORDER BY product_count DESC, br.name ASC`,
+    { catid }
+  );
+  res.json({ status: 'true', brands });
+}));
+
 router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const { page, limit, offset } = parsePagination(req.query, 50, 500);
   const search = String(req.query.search || req.query.q || '').trim();
   const parent = String(req.query.parent || '').trim();
@@ -278,8 +331,16 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     conds.push('COALESCE(sp.isoutofstock, false) = false AND COALESCE(sp.stocknet, 1) > 0');
   }
   if (brand && brand.toLowerCase() !== 'all') {
-    conds.push('lower(COALESCE(sp.manufacturerdetails, \'\')) = lower(@brand)');
+    conds.push(`(
+      lower(COALESCE(NULLIF(br.name, ''), sp.manufacturerdetails, '')) = lower(@brand)
+      OR lower(COALESCE(br.slug, '')) = lower(@brand)
+    )`);
     params.brand = brand;
+  }
+  const brandid = parseInt(req.query.brandid || 0, 10) || 0;
+  if (brandid > 0) {
+    conds.push('mp.brandid = @brandid');
+    params.brandid = brandid;
   }
 
   let orderBy = 'sp.sprid DESC';
@@ -296,6 +357,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     LEFT JOIN dbo.tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
     LEFT JOIN dbo.product_subcategory sc ON sc.scatid = mp.subcategoryid
     LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+    LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
     LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
   `;
 
@@ -304,11 +366,15 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     db.query(
       DB,
       `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
-              mp.catid, mp.subcategoryid, pc.gmid, gm.groupname, pc.catname, sc.scatname,
-              mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
+              mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
+              pc.gmid, gm.groupname, pc.catname, sc.scatname,
+              mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-              sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
+              sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+              sp.specification, sp.replacementday, sp.cashondelivery,
+              pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
+              pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
        ${fromClause}
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -319,7 +385,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
 
   res.json({
     status: 'true',
-    products: rows.map(mapProductRow),
+    products: rows.map((r) => mapProductRow(r)),
     pagination: buildPagination(page, limit, total),
   });
 }));
@@ -369,23 +435,29 @@ router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(
 }));
 
 router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const sprid = parseInt(req.params.id, 10) || 0;
   if (!sprid) return res.status(400).json({ status: 'false', message: 'Invalid product id' });
 
   const row = await db.queryOne(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
-            mp.catid, mp.subcategoryid, pc.gmid, gm.groupname, pc.catname, sc.scatname,
-            mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
+            mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
+            pc.gmid, gm.groupname, pc.catname, sc.scatname,
+            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
+            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+            sp.specification, sp.replacementday, sp.cashondelivery,
+            pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
      LEFT JOIN dbo.tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
      LEFT JOIN dbo.product_subcategory sc ON sc.scatid = mp.subcategoryid
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
      WHERE sp.sprid = @sprid
        AND COALESCE(sp.isactive, true) = true
@@ -400,27 +472,46 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
   const variants = await db.query(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
-            mp.catid, mp.subcategoryid, pc.gmid, gm.groupname, pc.catname, sc.scatname,
-            mp.shotdescription, mp.fulldescription, mp.companyid AS pmid, pm.companyname,
+            mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
+            pc.gmid, gm.groupname, pc.catname, sc.scatname,
+            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails
+            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+            sp.specification, sp.replacementday, sp.cashondelivery,
+            pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
      LEFT JOIN dbo.tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
      LEFT JOIN dbo.product_subcategory sc ON sc.scatid = mp.subcategoryid
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
      WHERE sp.mprid = @mprid AND COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
      ORDER BY sp.sprid ASC`,
     { mprid: row.mprid }
   );
 
+  const allSprids = [...new Set([row.sprid, ...variants.map((v) => v.sprid)])];
+  const attrRows = allSprids.length > 0
+    ? await db.query(
+      DB,
+      'SELECT sprid, title, value FROM dbo.ims_masterproductattribute WHERE sprid = ANY(@sprids::bigint[]) ORDER BY position ASC, mpaid ASC',
+      { sprids: allSprids }
+    )
+    : [];
+  const attrsBySprid = {};
+  for (const a of attrRows) {
+    if (!attrsBySprid[a.sprid]) attrsBySprid[a.sprid] = [];
+    attrsBySprid[a.sprid].push(a);
+  }
+
   res.json({
     status: 'true',
-    product: mapProductRow(row),
-    variants: variants.map(mapProductRow),
+    product: mapProductRow(row, attrsBySprid[row.sprid] || []),
+    variants: variants.map((v) => mapProductRow(v, attrsBySprid[v.sprid] || [])),
   });
 }));
 
