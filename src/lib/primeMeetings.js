@@ -177,6 +177,8 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
       INSERT INTO dbo.commerza_prime_packages (code, name, description, price, duration_days, sort_order) VALUES
         ('PRIME-ANNUAL', 'Prime Seller Annual', 'Annual Prime Seller access with state-level meeting access.', 4999, 365, 1),
         ('PRIME-PLUS-ANNUAL', 'Prime Plus Annual', 'Annual Prime Plus access with meeting access across India.', 9999, 365, 2)

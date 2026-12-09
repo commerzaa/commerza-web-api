@@ -283,6 +283,35 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    -- Referral commission (src/lib/referralCommission.js): set when the package is created, then locked.
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+
+    -- One row per package purchase: the referral commission paid for it (src/lib/referralCommission.js).
+    CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (
+      id SERIAL PRIMARY KEY,
+      source VARCHAR(20) NOT NULL,              -- partner | town_franchise | prime_seller
+      purchase_id BIGINT NOT NULL,              -- subscription / franchise purchase / prime payment id
+      buyer_pmid BIGINT,
+      buyer_regno BIGINT,
+      package_id INTEGER,
+      package_name VARCHAR(160) NOT NULL DEFAULT '',
+      amount_paid NUMERIC(12,2) NOT NULL DEFAULT 0,
+      commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      commission_type VARCHAR(10),
+      commission_value NUMERIC(12,2),
+      commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      referrer_kind VARCHAR(10),                -- partner (shop referral code) | member (sponsor)
+      referrer_pmid BIGINT,
+      referrer_regno BIGINT,
+      status VARCHAR(20) NOT NULL,              -- credited | pending | failed | no_referrer | zero
+      note VARCHAR(300) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      credited_at TIMESTAMP,
+      CONSTRAINT uq_referral_commission_purchase UNIQUE (source, purchase_id)
+    );
+    ALTER TABLE dbo.commerza_referral_commissions
+      ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
 
     -- Package / business types: the Package Plans tabs (backoffice) and the signup pills (partners website).
     -- area says which package table holds a type's plans; types added by admins are always 'partner'
@@ -460,6 +489,9 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_started_at TIMESTAMP;
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    -- Referral commission basis fixed at purchase (list price, or the list-price difference for an upgrade);
+    -- used when the admin approves. NULL on older rows: the approval falls back to list_price.
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2);
     UPDATE dbo.commerza_partner_subscriptions s
     SET duration_days = COALESCE(s.duration_days, p.duration_days),
         bonus_days = COALESCE(s.bonus_days, p.bonus_days, 0),
@@ -583,6 +615,8 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_franchise_packages(id) ON DELETE SET NULL;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;

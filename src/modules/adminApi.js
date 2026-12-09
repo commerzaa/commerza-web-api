@@ -11,6 +11,7 @@ const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
+const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -371,7 +372,9 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
   } = req.body || {};
   const offer = resolveOfferChange(req.body || {}, price);
+  const commission = readReferralCommission(req.body);
   const validationErr = firstError([
+    commission.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkNumber(price, 'Package price', { required: true, min: 0, max: 10000000 }),
@@ -391,13 +394,14 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     `INSERT INTO commerza_packages (
        code, name, description, min_amount, max_amount, price, package_type,
        duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active
+       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
+       referral_commission_type, referral_commission_value
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @maxProducts, @local, @sr, @features::jsonb, @active
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue
      ) RETURNING *`,
     {
       code: String(code).toUpperCase().trim(),
@@ -416,6 +420,8 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
       sr: Boolean(shiprocketAllowed),
       features: JSON.stringify(Array.isArray(features) ? features : []),
       active: Boolean(isActive),
+      commType: commission.type,
+      commValue: commission.value,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -427,12 +433,14 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
   const b = req.body || {};
   const current = await db.queryOne(
     DB,
-    `SELECT price, offer_price,
+    `SELECT price, offer_price, referral_commission_type, referral_commission_value,
             (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
      FROM commerza_packages WHERE id = @id`,
     { id }
   );
   if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const commission = referralCommissionUpdate(current, b);
+  if (commission.error) return res.status(400).json({ status: 'false', message: commission.error });
   const regularPrice = b.price === undefined ? Number(current.price) : Number(b.price);
   const offer = resolveOfferChange(b, regularPrice);
   if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
@@ -465,13 +473,15 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          duration_days = COALESCE(@durationDays, duration_days),
          bonus_days = COALESCE(@bonusDays, bonus_days),
          offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
-         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
-         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          max_products = COALESCE(@maxProducts, max_products),
          local_delivery_allowed = COALESCE(@local, local_delivery_allowed),
          shiprocket_allowed = COALESCE(@sr, shiprocket_allowed),
          features_json = COALESCE(@features::jsonb, features_json),
-         is_active = COALESCE(@active, is_active)
+         is_active = COALESCE(@active, is_active),
+         referral_commission_type = COALESCE(referral_commission_type, @commType),
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @commValue ELSE referral_commission_value END
      WHERE id = @id
      RETURNING *`,
     {
@@ -493,6 +503,8 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
       sr: b.shiprocketAllowed !== undefined ? Boolean(b.shiprocketAllowed) : null,
       features: Array.isArray(b.features) ? JSON.stringify(b.features) : null,
       active: b.isActive !== undefined ? Boolean(b.isActive) : null,
+      commType: commission.type ?? null,
+      commValue: commission.value ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
@@ -615,7 +627,9 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
 
   const sub = await db.queryOne(
     DB,
-    `SELECT s.*, COALESCE(s.effective_days, s.duration_days, pkg.duration_days, 365) AS activation_days
+    `SELECT s.*, COALESCE(s.effective_days, s.duration_days, pkg.duration_days, 365) AS activation_days,
+            COALESCE(s.commission_base_amount, s.list_price, pkg.price, s.amount_expected, 0) AS commission_basis,
+            pkg.referral_commission_type, pkg.referral_commission_value
      FROM commerza_partner_subscriptions s
      LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
      WHERE s.id = @id`,
@@ -626,10 +640,16 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
     return res.status(409).json({ status: 'false', message: `This package payment is already ${sub.status}.` });
   }
 
-  await db.tx(DB, async (t) => {
+  // Top-Up Wallet purchases: the amount was already taken from the wallet and held, so it is not re-entered
+  // at approval, and a rejection refunds it to the wallet.
+  const paidFromWallet = sub.payment_method === 'topup_wallet';
+  let referralCommissionArgs = null;
+  const done = await db.tx(DB, async (t) => {
     if (action === 'approve') {
-      const amount = verifiedAmount !== undefined ? Number(verifiedAmount) : Number(sub.amount_paid || sub.amount_expected);
-      await t.query(
+      const amount = paidFromWallet || verifiedAmount === undefined
+        ? Number(sub.amount_paid || sub.amount_expected)
+        : Number(verifiedAmount);
+      const updated = await t.exec(
         `UPDATE commerza_partner_subscriptions
          SET status = 'approved',
              amount_paid = @amount,
@@ -638,9 +658,10 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
              starts_at = NOW(),
              expires_at = NOW() + (@days || ' days')::interval,
              updated_at = NOW()
-         WHERE id = @id`,
+         WHERE id = @id AND status = 'pending'`,
         { id, amount, remark: String(remark), admin: req.user.userName || 'admin', days: Number(sub.activation_days) }
       );
+      if (!updated) return false; // already reviewed by another request
       // Verify the partner shop & delivery settings so they can immediately add products
       await t.query(
         'UPDATE portal_master SET isverified = 1, active = true WHERE pmid = @pmid',
@@ -653,46 +674,64 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
         { pmid: sub.pmid }
       );
 
-      // Credit partner-to-partner referral commission (10% of verified package amount) if referred
-      const loginRow = await t.queryOne('SELECT intro_plid FROM portal_login WHERE pmid = @pmid LIMIT 1', { pmid: sub.pmid });
-      if (loginRow?.intro_plid) {
-        const referrer = await t.queryOne('SELECT pmid FROM portal_login WHERE plid = @plid LIMIT 1', { plid: loginRow.intro_plid });
-        if (referrer?.pmid && Number(referrer.pmid) !== Number(sub.pmid)) {
-          const alreadyCredited = await t.scalar(
-            "SELECT COUNT(*)::int FROM commerza_partner_wallet_tx WHERE pmid = @refPmid AND source_pmid = @srcPmid AND category = 'referral_bonus'",
-            { refPmid: referrer.pmid, srcPmid: sub.pmid }
-          );
-          if (!alreadyCredited) {
-            const bonus = Number((amount * 0.10).toFixed(2));
-            if (bonus > 0) {
-              await t.query(
-                `INSERT INTO commerza_partner_wallet_tx (pmid, tx_type, category, amount, source_pmid, description, status)
-                 VALUES (@refPmid, 'credit', 'referral_bonus', @bonus, @srcPmid, @desc, 'completed')`,
-                {
-                  refPmid: referrer.pmid,
-                  bonus,
-                  srcPmid: sub.pmid,
-                  desc: `10% referral bonus for ${sub.package_name} (Shop #${sub.pmid})`,
-                }
-              );
-            }
-          }
-        }
-      }
+      referralCommissionArgs = {
+        source: 'partner',
+        purchaseId: Number(sub.id),
+        buyerPmid: Number(sub.pmid),
+        package: {
+          id: Number(sub.package_id || 0),
+          name: sub.package_name,
+          referral_commission_type: sub.referral_commission_type,
+          referral_commission_value: sub.referral_commission_value,
+        },
+        amountPaid: amount,
+        commissionBaseAmount: Number(sub.commission_basis || 0),
+      };
+      if (amount > 0) await payReferralCommission(referralCommissionArgs, t);
     } else {
-      await t.query(
+      const updated = await t.exec(
         `UPDATE commerza_partner_subscriptions
          SET status = 'rejected',
              admin_remark = @remark,
              verified_by = @admin,
              updated_at = NOW()
-         WHERE id = @id`,
+         WHERE id = @id AND status = 'pending'`,
         { id, remark: String(remark || 'Payment verification failed'), admin: req.user.userName || 'admin' }
       );
+      if (!updated) return false;
+      const refund = Number(sub.amount_paid || 0);
+      if (paidFromWallet && refund > 0) {
+        await t.exec(
+          `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, status)
+           VALUES (@pmid, 'topup', 'credit', 'package_refund', @amount, @desc, 'completed')`,
+          { pmid: sub.pmid, amount: refund, desc: `Refund: ${sub.package_name} request rejected` }
+        );
+      }
     }
+    return true;
   });
+  if (!done) {
+    return res.status(409).json({ status: 'false', message: 'This package request was already reviewed.' });
+  }
 
-  res.json({ status: 'true', message: `Subscription ${action === 'approve' ? 'approved and shop unlocked' : 'rejected'}` });
+  let commissionNote = '';
+  if (action === 'approve' && referralCommissionArgs?.amountPaid > 0) {
+    await payReferralCommission(referralCommissionArgs);
+    const ledger = await db.queryOne(
+      DB,
+      "SELECT status FROM dbo.commerza_referral_commissions WHERE source = 'partner' AND purchase_id = @id",
+      { id }
+    );
+    if (['failed', 'pending'].includes(String(ledger?.status))) commissionNote = '. Referral commission needs admin attention';
+  }
+
+  const rejectNote = paidFromWallet && Number(sub.amount_paid || 0) > 0 ? ` and ₹${Number(sub.amount_paid)} refunded to the Top-Up Wallet` : '';
+  res.json({
+    status: 'true',
+    message: action === 'approve'
+      ? `Subscription approved and shop unlocked${commissionNote}`
+      : `Subscription rejected${rejectNote}`,
+  });
 }));
 
 router.get('/api/admin/renewals', ...guard, asyncHandler(async (_req, res) => {
@@ -2942,6 +2981,7 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
   const commissionRate = Number(b.commissionRate ?? 10);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
+  const referral = readReferralCommission(b);
   const error = firstError([
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
@@ -2952,22 +2992,25 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
     Number.isInteger(bonusDays) ? null : 'Bonus days must be a whole number',
     checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }),
     offer.error || null,
+    referral.error || null,
   ]);
   if (error) return res.status(400).json({ status: 'false', message: error });
   const row = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchise_packages
        (code, name, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-        features_json, commission_rate, quick_delivery_included, description, is_active)
+        features_json, commission_rate, quick_delivery_included, description, is_active,
+        referral_commission_type, referral_commission_value)
      VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @features::jsonb, @commission, @quick, @description, @active)
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue)
      RETURNING *`,
     {
       code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), commission: commissionRate,
       quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
+      refType: referral.type, refValue: referral.value,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -2987,12 +3030,14 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
   const commissionRate = b.commissionRate === undefined ? null : Number(b.commissionRate);
   const current = await db.queryOne(
     DB,
-    `SELECT price, offer_price,
+    `SELECT price, offer_price, referral_commission_type, referral_commission_value,
             (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
      FROM dbo.commerza_franchise_packages WHERE id = @id`,
     { id }
   );
   if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const referral = referralCommissionUpdate(current, b);
+  if (referral.error) return res.status(400).json({ status: 'false', message: referral.error });
   const regularPrice = price === null ? Number(current.price) : price;
   const offer = resolveOfferChange(b, regularPrice);
   if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
@@ -3021,12 +3066,14 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
          duration_days = COALESCE(@days, duration_days),
          bonus_days = COALESCE(@bonus, bonus_days),
          offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
-         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
-         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          features_json = COALESCE(@features::jsonb, features_json),
          commission_rate = COALESCE(@commission, commission_rate),
          quick_delivery_included = COALESCE(@quick, quick_delivery_included),
-         is_active = COALESCE(@active, is_active)
+         is_active = COALESCE(@active, is_active),
+         referral_commission_type = COALESCE(referral_commission_type, @refType),
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END
      WHERE id = @id RETURNING *`,
     {
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
@@ -3034,6 +3081,7 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
       features, commission: commissionRate,
       quick: b.quickDeliveryIncluded === undefined ? null : Boolean(b.quickDeliveryIncluded),
       active: b.isActive === undefined ? null : Boolean(b.isActive),
+      refType: referral.type ?? null, refValue: referral.value ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
@@ -3231,15 +3279,21 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   const id = parseInt(req.params.id, 10) || 0;
   const fr = await db.queryOne(
     DB,
-    `SELECT f.*,
-            COALESCE(
-              (SELECT purchase.effective_days FROM dbo.commerza_franchise_purchases purchase
-               WHERE purchase.franchise_id = f.id AND purchase.status = 'applied'
-               ORDER BY purchase.id DESC LIMIT 1),
-              p.duration_days + p.bonus_days, 365
-            ) AS activation_days
+    `SELECT f.*, purchase.id AS purchase_id,
+            COALESCE(purchase.effective_days, p.duration_days + p.bonus_days, 365) AS activation_days,
+            COALESCE(purchase.package_id, f.package_id) AS commission_package_id,
+            COALESCE(purchase.package_name, f.package_name, p.name) AS commission_package_name,
+            COALESCE(purchase.amount, f.package_amount, 0) AS commission_amount_paid,
+            COALESCE(purchase.list_price, p.price, purchase.amount, f.package_amount, 0) AS commission_base_amount,
+            p.referral_commission_type, p.referral_commission_value
      FROM dbo.commerza_franchises f
-     LEFT JOIN dbo.commerza_franchise_packages p ON p.id = f.package_id
+     LEFT JOIN LATERAL (
+       SELECT id, package_id, package_name, amount, list_price, effective_days
+       FROM dbo.commerza_franchise_purchases
+       WHERE franchise_id = f.id AND status IN ('applied', 'approved')
+       ORDER BY id DESC LIMIT 1
+     ) purchase ON TRUE
+     LEFT JOIN dbo.commerza_franchise_packages p ON p.id = COALESCE(purchase.package_id, f.package_id)
      WHERE f.id = @id`,
     { id }
   );
@@ -3266,11 +3320,36 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
     { id, primaryPin: uniquePins[0], days: Number(fr.activation_days || 365) }
   );
   await db.exec(DB, "UPDATE dbo.commerza_franchise_purchases SET status = 'approved' WHERE franchise_id = @id AND status = 'applied'", { id });
+  let commissionStatus = null;
+  if (fr.purchase_id) {
+    await payReferralCommission({
+      source: 'town_franchise',
+      purchaseId: Number(fr.purchase_id),
+      buyerRegno: Number(fr.member_regno || 0),
+      package: {
+        id: Number(fr.commission_package_id || 0),
+        name: fr.commission_package_name,
+        referral_commission_type: fr.referral_commission_type,
+        referral_commission_value: fr.referral_commission_value,
+      },
+      amountPaid: Number(fr.commission_amount_paid || 0),
+      commissionBaseAmount: Number(fr.commission_base_amount || 0),
+    });
+    const commission = await db.queryOne(
+      DB,
+      'SELECT status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId',
+      { source: 'town_franchise', purchaseId: Number(fr.purchase_id) }
+    );
+    commissionStatus = commission?.status || null;
+  }
   await savePincodes(id, uniquePins[0], uniquePins);
 
+  const commissionNeedsAttention = ['failed', 'pending'].includes(String(commissionStatus))
+    || (fr.referral_commission_type && Number(fr.referral_commission_value) > 0 && !commissionStatus);
   res.json({
     status: 'true',
-    message: `Town Franchise ${fr.code} approved & assigned pincode(s): ${uniquePins.join(', ')}`,
+    message: `Town Franchise ${fr.code} approved & assigned pincode(s): ${uniquePins.join(', ')}${commissionNeedsAttention ? '. Referral commission needs admin attention' : ''}`,
+    commissionStatus,
     pincodes: uniquePins,
   });
 }));

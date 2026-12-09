@@ -1,5 +1,5 @@
 -- =====================================================================================================
--- Package types, partner business types and Prime levels  (PostgreSQL, shopping DB, schema dbo)
+-- Package types, partner business types, Prime levels and package referral commission  (PostgreSQL, shopping DB, schema dbo)
 -- Safe to run more than once: every statement is IF NOT EXISTS / ON CONFLICT.
 -- The API creates the same objects on start-up:
 --   1, 2  commerza-web-api/src/lib/commerzaSchema.js  (ensureCommerzaSchema)
@@ -82,3 +82,50 @@ INSERT INTO dbo.commerza_prime_levels (code, label, hint, sort_order) VALUES
   ('PRIME',      'Prime Seller',      'Trade tables in your state',  1),
   ('PRIME_PLUS', 'Prime Plus Seller', 'Trade tables across India',   2)
 ON CONFLICT (code) DO NOTHING;
+
+-- -----------------------------------------------------------------------------------------------------
+-- 4. Referral commission on packages  (the old Manage Kits "Direct Income", as % or amount)
+--    Required when a package is created and locked afterwards (src/lib/referralCommission.js).
+--    referral_commission_type  : 'percent' (of regular list price) | 'amount' (fixed rupees)
+--    The calculated commission is capped at the amount actually collected, including offer purchases.
+--    NULL on packages created before this existed: they pay no commission until the admin sets it (once).
+--    Not the same as commerza_franchise_packages.commission_rate (the franchise's share of freight on orders).
+-- -----------------------------------------------------------------------------------------------------
+ALTER TABLE dbo.commerza_packages           ADD COLUMN IF NOT EXISTS referral_commission_type  VARCHAR(10);
+ALTER TABLE dbo.commerza_packages           ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_type  VARCHAR(10);
+ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+ALTER TABLE dbo.commerza_prime_packages     ADD COLUMN IF NOT EXISTS referral_commission_type  VARCHAR(10);
+ALTER TABLE dbo.commerza_prime_packages     ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+
+-- -----------------------------------------------------------------------------------------------------
+-- 5. Referral commission paid per purchase (one row per purchase; UNIQUE stops a double payment)
+--    Paid to: the shop that referred a partner (portal_login.intro_plid) -> commerza_partner_wallet_tx 'referral_bonus'
+--             otherwise the buyer's sponsor (affiliate member_master.introregno, else sponserid)
+--               -> member_performance.availablecommissionwallet + directincomes row (opid 'CMZ-PT|TF|PS-<purchase_id>')
+--    status : credited | pending | failed (see note) | no_referrer | zero
+-- -----------------------------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (
+  id                 SERIAL PRIMARY KEY,
+  source             VARCHAR(20)   NOT NULL,          -- partner | town_franchise | prime_seller
+  purchase_id        BIGINT        NOT NULL,          -- subscription / franchise purchase / prime payment id
+  buyer_pmid         BIGINT,
+  buyer_regno        BIGINT,
+  package_id         INTEGER,
+  package_name       VARCHAR(160)  NOT NULL DEFAULT '',
+  amount_paid        NUMERIC(12,2) NOT NULL DEFAULT 0,
+  commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+  commission_type    VARCHAR(10),
+  commission_value   NUMERIC(12,2),
+  commission_amount  NUMERIC(12,2) NOT NULL DEFAULT 0,
+  referrer_kind      VARCHAR(10),                     -- partner | member
+  referrer_pmid      BIGINT,
+  referrer_regno     BIGINT,
+  status             VARCHAR(20)   NOT NULL,
+  note               VARCHAR(300)  NOT NULL DEFAULT '',
+  created_at         TIMESTAMP     NOT NULL DEFAULT NOW(),
+  credited_at        TIMESTAMP,
+  CONSTRAINT uq_referral_commission_purchase UNIQUE (source, purchase_id)
+);
+ALTER TABLE dbo.commerza_referral_commissions
+  ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0;

@@ -11,6 +11,7 @@ const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require(
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { packageOfferProjection } = require('../lib/packageOffers');
+const { payReferralCommission } = require('../lib/referralCommission');
 const {
   getActivePrimeLevels, getPartnerPrimeApplication, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
 } = require('../lib/primeMeetings');
@@ -257,6 +258,19 @@ router.post('/api/partner/register', authLimiter, asyncHandler(async (req, res) 
   );
   if (existing) {
     return res.status(409).json({ status: 'false', message: 'A partner account with this email or phone already exists' });
+  }
+
+  // A referral code that matches no partner is refused here, so the account is never created without its
+  // referrer (the referrer would silently miss the package referral commission).
+  if (String(referralCode || '').trim()) {
+    const referrer = await db.queryOne(
+      DB,
+      'SELECT plid FROM portal_login WHERE upper(referalcode) = upper(@rc) LIMIT 1',
+      { rc: String(referralCode).trim() }
+    );
+    if (!referrer) {
+      return res.status(400).json({ status: 'false', message: 'Invalid referral code. Check the code or leave it blank.' });
+    }
   }
 
   const encPassword = Encryptword(password) || password;
@@ -1233,11 +1247,17 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
   const currentPlanPrice = subState.activeSubscription
     ? Number(subState.activeSubscription.amount_expected || subState.activeSubscription.amount_paid || 0)
     : 0;
+  const currentPlanListPrice = subState.activeSubscription
+    ? Number(subState.activeSubscription.list_price || subState.activeSubscription.amount_expected || subState.activeSubscription.amount_paid || 0)
+    : 0;
   const packagePrice = Number(pkg.current_price || 0);
   const isUpgrade = Boolean(subState.activeSubscription) && packagePrice > currentPlanPrice;
   const payable = subState.activeSubscription
     ? Math.max(0, Number((packagePrice - currentPlanPrice).toFixed(2)))
     : packagePrice;
+  const commissionBaseAmount = isUpgrade
+    ? Math.max(0, Number((Number(pkg.price || 0) - currentPlanListPrice).toFixed(2)))
+    : Number(pkg.price || 0);
 
   if (balances.topupBalance < payable) {
     const shortfall = Number((payable - balances.topupBalance).toFixed(2));
@@ -1248,7 +1268,31 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
     });
   }
 
-  const sub = await db.tx(DB, async (t) => {
+  if (subState.latestSubscription?.status === 'pending') {
+    return res.status(409).json({
+      status: 'false',
+      message: `Your ${subState.latestSubscription.package_name} request is waiting for admin approval. You can buy another plan once it is approved or rejected.`,
+    });
+  }
+
+  // The amount is taken from the Top-Up Wallet now and held. The request waits for admin approval: approval
+  // activates the plan and pays the referral commission; rejection refunds the amount to the Top-Up Wallet
+  // (PATCH /api/admin/subscriptions/:id/review).
+  const outcome = await db.tx(DB, async (t) => {
+    // One purchase at a time per partner, so two clicks cannot both pass the pending and balance checks.
+    await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `partner_pkg_purchase_${pmid}` });
+    const pending = await t.scalar(
+      "SELECT 1 FROM commerza_partner_subscriptions WHERE pmid = @pmid AND status = 'pending' LIMIT 1",
+      { pmid }
+    );
+    if (pending) return { error: 'You already have a package request waiting for admin approval.' };
+    const balance = Number(await t.scalar(
+      `SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(12,2)
+       FROM commerza_partner_wallet_tx WHERE pmid = @pmid AND wallet_type = 'topup'`,
+      { pmid }
+    ));
+    if (balance < payable) return { error: `Insufficient Top-Up Wallet balance (Payable: ₹${payable}, Balance: ₹${balance}).` };
+
     if (payable > 0) {
       await t.query(
         `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, status)
@@ -1257,8 +1301,8 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
           pmid,
           amt: payable,
           desc: isUpgrade
-            ? `Upgraded to ${pkg.name} (Plan ₹${packagePrice} - Previous ₹${currentPlanPrice})`
-            : `Purchased ${pkg.name}`,
+            ? `Upgrade to ${pkg.name} (Plan ₹${packagePrice} - Previous ₹${currentPlanPrice}), awaiting approval`
+            : `${pkg.name} purchase, awaiting approval`,
         }
       );
     }
@@ -1268,14 +1312,14 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
          pmid, package_id, package_name, duration_days, bonus_days, effective_days,
          max_products, local_delivery_allowed, shiprocket_allowed, features_json,
          list_price, offer_price, offer_started_at, offer_ends_at,
-         amount_expected, amount_paid,
-         payment_method, transaction_ref, notes, status, verified_by, starts_at, expires_at
+         amount_expected, amount_paid, commission_base_amount,
+         payment_method, transaction_ref, notes, status
        ) VALUES (
          @pmid, @pkgId, @pkgName, @days, @bonusDays, @effectiveDays,
          @maxProducts, @local, @sr, @features::jsonb,
          @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt,
-         @expected, @paid,
-         'topup_wallet', @ref, @notes, 'approved', 'wallet_auto', NOW(), NOW() + (@effectiveDays || ' days')::interval
+         @expected, @paid, @commissionBase,
+         'topup_wallet', @ref, @notes, 'pending'
        ) RETURNING *`,
       {
         pmid,
@@ -1294,51 +1338,20 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
         offerEndsAt: pkg.offer_active ? pkg.offer_ends_at : null,
         expected: packagePrice,
         paid: payable,
+        commissionBase: commissionBaseAmount,
         ref: `WALLET-${Date.now()}`,
-        notes: isUpgrade ? `Upgraded from ₹${currentPlanPrice} plan` : 'Purchased via Top-Up Wallet',
+        notes: isUpgrade ? `Upgrade from ₹${currentPlanPrice} plan via Top-Up Wallet` : 'Purchased via Top-Up Wallet',
       }
     );
-
-    await t.query('UPDATE portal_master SET isverified = 1, active = true WHERE pmid = @pmid', { pmid });
-    await t.query(
-      `INSERT INTO commerza_shop_delivery_settings (pmid, delivery_verified)
-       VALUES (@pmid, true)
-       ON CONFLICT (pmid) DO UPDATE SET delivery_verified = true, updated_at = NOW()`,
-      { pmid }
-    );
-
-    // Credit 10% referral bonus on actual payable amount if referred
-    if (payable > 0) {
-      const loginRow = await t.queryOne('SELECT intro_plid FROM portal_login WHERE pmid = @pmid LIMIT 1', { pmid });
-      if (loginRow?.intro_plid) {
-        const referrer = await t.queryOne('SELECT pmid FROM portal_login WHERE plid = @plid LIMIT 1', { plid: loginRow.intro_plid });
-        if (referrer?.pmid && Number(referrer.pmid) !== pmid) {
-          const bonus = Number((payable * 0.10).toFixed(2));
-          if (bonus > 0) {
-            await t.query(
-              `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, source_pmid, description, status)
-               VALUES (@refPmid, 'income', 'credit', 'referral_bonus', @bonus, @srcPmid, @desc, 'completed')`,
-              {
-                refPmid: referrer.pmid,
-                bonus,
-                srcPmid: pmid,
-                desc: `10% referral bonus for ${pkg.name} (Shop #${pmid})`,
-              }
-            );
-          }
-        }
-      }
-    }
-
-    return row;
+    return { row };
   });
+  if (outcome.error) return res.status(409).json({ status: 'false', message: outcome.error });
+  const sub = outcome.row;
 
   const nextBalances = await getWalletBalances(pmid);
   res.status(201).json({
     status: 'true',
-    message: isUpgrade
-      ? `Upgraded to ${pkg.name} for ₹${payable}! Remaining wallet balance: ₹${nextBalances.topupBalance}`
-      : `${pkg.name} activated! Remaining wallet balance: ₹${nextBalances.topupBalance}`,
+    message: `${isUpgrade ? 'Upgrade' : 'Purchase'} request for ${pkg.name} sent for admin approval. ₹${payable} is held from your Top-Up Wallet and refunded if the request is rejected. Remaining balance: ₹${nextBalances.topupBalance}`,
     subscription: sub,
     topupBalance: nextBalances.topupBalance,
   });
