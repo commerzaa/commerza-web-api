@@ -1336,6 +1336,12 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Group category not found' });
+  if (nextStyle) {
+    await db.exec(DB, 'UPDATE product_category SET card_style = @card_style WHERE gmid = @gmid', {
+      gmid,
+      card_style: nextStyle,
+    });
+  }
   res.json({ status: 'true', message: 'Group category updated' });
 }));
 

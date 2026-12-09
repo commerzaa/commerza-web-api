@@ -161,8 +161,12 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
     db.query(
       DB,
       `SELECT c.catid, c.catname, c.gmid, COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url,
-              COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style
+              CASE
+                WHEN LOWER(COALESCE(c.card_style, '')) = 'long' OR LOWER(COALESCE(gm.card_style, '')) = 'long' THEN 'long'
+                ELSE 'normal'
+              END AS card_style
        FROM dbo.product_category c
+       LEFT JOIN dbo.tbl_categorygroupmaster gm ON gm.gmid = c.gmid
        WHERE COALESCE(c.catactive, true) = true
        ORDER BY c.catid ASC`
     ),
