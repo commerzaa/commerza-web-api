@@ -212,13 +212,104 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
   const search = String(req.query.search || '').trim();
-  const where = search ? 'WHERE (name ILIKE @q OR code ILIKE @q OR package_type ILIKE @q)' : '';
-  const params = search ? { q: `%${search}%`, limit, offset } : { limit, offset };
+  const type = String(req.query.type || '').trim();
+  const conditions = [];
+  const params = { limit, offset };
+  if (search) { conditions.push('(name ILIKE @q OR code ILIKE @q OR package_type ILIKE @q)'); params.q = `%${search}%`; }
+  if (type) { conditions.push('lower(package_type) = lower(@type)'); params.type = type; }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const [total, packages] = await Promise.all([
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_packages ${where}`, params),
     db.query(DB, `SELECT p.*, ${packageOfferProjection('p')} FROM commerza_packages p ${where} ORDER BY p.sort_order ASC, p.id ASC LIMIT @limit OFFSET @offset`, params),
   ]);
   res.json({ status: 'true', packages, pagination: buildPagination(page, limit, total) });
+}));
+
+// ---- Package types (Package Plans tabs + partner signup pills) ------------------------------
+router.get('/api/admin/package-types', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const types = await db.query(
+    DB,
+    'SELECT id, name, area, is_active, is_system, sort_order FROM dbo.commerza_package_types ORDER BY sort_order, id'
+  );
+  res.json({ status: 'true', types });
+}));
+
+function packageTypeName(value) {
+  const name = String(value ?? '').trim().replace(/\s+/g, ' ');
+  const error = checkText(name, 'Type name', { required: true, min: 2, max: 60 });
+  return { name, error };
+}
+
+router.post('/api/admin/package-types', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { name, error } = packageTypeName(req.body?.name);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  const exists = await db.scalar(DB, 'SELECT 1 FROM dbo.commerza_package_types WHERE lower(name) = lower(@name)', { name });
+  if (exists) return res.status(409).json({ status: 'false', message: `"${name}" already exists` });
+  const type = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_package_types (name, area, is_active, sort_order)
+     VALUES (@name, 'partner', @active, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM dbo.commerza_package_types))
+     RETURNING id, name, area, is_active, is_system, sort_order`,
+    { name, active: req.body?.isActive !== false }
+  );
+  res.status(201).json({ status: 'true', type });
+}));
+
+router.put('/api/admin/package-types/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const b = req.body || {};
+  const result = await db.tx(DB, async (t) => {
+    const current = await t.queryOne('SELECT * FROM dbo.commerza_package_types WHERE id = @id FOR UPDATE', { id });
+    if (!current) return { code: 404, message: 'Type not found' };
+    let name = current.name;
+    if (b.name !== undefined) {
+      const parsed = packageTypeName(b.name);
+      if (parsed.error) return { code: 400, message: parsed.error };
+      if (parsed.name !== current.name) {
+        if (current.is_system) return { code: 400, message: `"${current.name}" is a built-in type and cannot be renamed` };
+        const clash = await t.scalar(
+          'SELECT 1 FROM dbo.commerza_package_types WHERE lower(name) = lower(@name) AND id <> @id', { name: parsed.name, id }
+        );
+        if (clash) return { code: 409, message: `"${parsed.name}" already exists` };
+        name = parsed.name;
+        // Plans of a partner type are linked by name: carry them over to the new name.
+        await t.exec('UPDATE commerza_packages SET package_type = @name WHERE lower(package_type) = lower(@old)', { name, old: current.name });
+      }
+    }
+    const type = await t.queryOne(
+      `UPDATE dbo.commerza_package_types
+       SET name = @name, is_active = COALESCE(@active, is_active), updated_at = NOW()
+       WHERE id = @id
+       RETURNING id, name, area, is_active, is_system, sort_order`,
+      { id, name, active: b.isActive === undefined ? null : Boolean(b.isActive) }
+    );
+    return { type };
+  });
+  if (!result.type) return res.status(result.code).json({ status: 'false', message: result.message });
+  res.json({ status: 'true', type: result.type });
+}));
+
+router.delete('/api/admin/package-types/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const result = await db.tx(DB, async (t) => {
+    const current = await t.queryOne('SELECT * FROM dbo.commerza_package_types WHERE id = @id FOR UPDATE', { id });
+    if (!current) return { code: 404, message: 'Type not found' };
+    if (current.is_system) return { code: 400, message: `"${current.name}" is a built-in type and cannot be deleted. Switch it to N to hide it.` };
+    const plans = Number(await t.scalar(
+      'SELECT COUNT(*)::int FROM commerza_packages WHERE lower(package_type) = lower(@name)', { name: current.name }
+    ));
+    if (plans > 0) {
+      return { code: 409, message: `"${current.name}" has ${plans} package${plans === 1 ? '' : 's'}. Delete them first, or switch the type to N to hide it.` };
+    }
+    await t.exec('DELETE FROM dbo.commerza_package_types WHERE id = @id', { id });
+    return { deleted: true };
+  });
+  if (!result.deleted) return res.status(result.code).json({ status: 'false', message: result.message });
+  res.json({ status: 'true', message: 'Type deleted' });
 }));
 
 router.get('/api/admin/offer-purchases', ...guard, asyncHandler(async (req, res) => {
