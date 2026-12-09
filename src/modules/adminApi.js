@@ -1205,12 +1205,13 @@ router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
     const [groups, categories, subcategories] = await Promise.all([
       db.query(
         DB,
-        'SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order FROM tbl_categorygroupmaster ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC'
+        "SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style FROM tbl_categorygroupmaster ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC"
       ),
       db.query(
         DB,
         `SELECT c.catid, c.catname, c.catdesc, COALESCE(c.catactive, true) AS active, c.gmid, g.groupname,
-                COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url
+                COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url,
+                COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style
          FROM product_category c
          LEFT JOIN tbl_categorygroupmaster g ON g.gmid = c.gmid
          ORDER BY c.catid ASC`
@@ -1299,28 +1300,31 @@ router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
 router.post('/api/admin/category-groups', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const groupname = String(req.body?.groupname || '').trim();
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
   if (!groupname) return res.status(400).json({ status: 'false', message: 'groupname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(gmid), 0) + 1 FROM tbl_categorygroupmaster');
   const nextOrder = await db.scalar(DB, 'SELECT COALESCE(MAX(nav_order), 0) + 1 FROM tbl_categorygroupmaster');
   await db.query(
     DB,
-    'INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order) VALUES (@gmid, @groupname, 1, true, @navOrder)',
-    { gmid: nextId, groupname, navOrder: nextOrder }
+    'INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order, card_style) VALUES (@gmid, @groupname, 1, true, @navOrder, @cardStyle)',
+    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle }
   );
-  res.status(201).json({ status: 'true', group: { gmid: Number(nextId), groupname, status: 1, show_in_nav: true, nav_order: Number(nextOrder) } });
+  res.status(201).json({ status: 'true', group: { gmid: Number(nextId), groupname, status: 1, show_in_nav: true, nav_order: Number(nextOrder), card_style: cardStyle } });
 }));
 
 router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const gmid = parseInt(req.params.gmid, 10);
-  const { groupname, status, show_in_nav, nav_order } = req.body || {};
+  const { groupname, status, show_in_nav, nav_order, card_style } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE tbl_categorygroupmaster
      SET groupname = COALESCE(@groupname, groupname),
          status = COALESCE(@status, status),
          show_in_nav = COALESCE(@show_in_nav, show_in_nav),
-         nav_order = COALESCE(@nav_order, nav_order)
+         nav_order = COALESCE(@nav_order, nav_order),
+         card_style = COALESCE(@card_style, card_style)
      WHERE gmid = @gmid`,
     {
       gmid,
@@ -1328,6 +1332,7 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
       status: status !== undefined ? Number(status) : null,
       show_in_nav: show_in_nav !== undefined ? Boolean(show_in_nav) : null,
       nav_order: nav_order !== undefined && nav_order !== '' ? Number(nav_order) : null,
+      card_style: nextStyle,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Group category not found' });
@@ -1345,32 +1350,36 @@ router.post('/api/admin/categories', ...guard, asyncHandler(async (req, res) => 
   await ensureCommerzaSchema();
   const catname = String(req.body?.catname || '').trim();
   const gmid = req.body?.gmid ? parseInt(req.body.gmid, 10) : null;
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
   if (!catname) return res.status(400).json({ status: 'false', message: 'catname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(catid), 0) + 1 FROM product_category');
   await db.query(
     DB,
-    'INSERT INTO product_category (catid, catname, catactive, gmid) VALUES (@catid, @catname, true, @gmid)',
-    { catid: nextId, catname, gmid }
+    'INSERT INTO product_category (catid, catname, catactive, gmid, card_style) VALUES (@catid, @catname, true, @gmid, @cardStyle)',
+    { catid: nextId, catname, gmid, cardStyle }
   );
-  res.status(201).json({ status: 'true', category: { catid: Number(nextId), catname, gmid, active: true } });
+  res.status(201).json({ status: 'true', category: { catid: Number(nextId), catname, gmid, card_style: cardStyle, active: true } });
 }));
 
 router.patch('/api/admin/categories/:catid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const catid = parseInt(req.params.catid, 10);
-  const { catname, active, gmid } = req.body || {};
+  const { catname, active, gmid, card_style } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE product_category
      SET catname = COALESCE(@catname, catname),
          catactive = COALESCE(@active, catactive),
-         gmid = COALESCE(@gmid, gmid)
+         gmid = COALESCE(@gmid, gmid),
+         card_style = COALESCE(@card_style, card_style)
      WHERE catid = @catid`,
     {
       catid,
       catname: catname ?? null,
       active: active !== undefined ? Boolean(active) : null,
       gmid: gmid !== undefined ? parseInt(gmid, 10) : null,
+      card_style: nextStyle,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Category not found' });

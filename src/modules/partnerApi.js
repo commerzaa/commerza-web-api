@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const jwt = require('jsonwebtoken');
 const db = require('../db');
 const config = require('../config');
 const { signToken, auth, optionalAuth, requireType } = require('../middleware/auth');
@@ -32,6 +33,22 @@ const router = express.Router();
 const DB = 'shopping';
 const guard = [auth, requireType('merchant')];
 router.use('/api/partner', portalMethodLimiter);
+
+// Live per-shop SSE subscribers (`pmid -> Set<express.Response>`) so new storefront
+// orders appear in the shop's Partner Portal immediately without waiting for a refresh.
+const shopOrderStreams = new Map();
+function emitShopOrderEvent(pmid, event, payload) {
+  const subs = shopOrderStreams.get(Number(pmid));
+  if (!subs || subs.size === 0) return;
+  const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of subs) {
+    try {
+      res.write(frame);
+    } catch {
+      subs.delete(res);
+    }
+  }
+}
 
 async function getPartnerSubscriptionState(pmid) {
   await ensureCommerzaSchema();
@@ -3003,13 +3020,18 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         items: JSON.stringify(storeQuote.items),
       }
     );
-    if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
-      await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
-    }
     if (row) {
       await routeOrderToTerritoryFranchise(row, storeQuote).catch((e) =>
         console.error('routeOrderToTerritoryFranchise:', e.message)
       );
+      emitShopOrderEvent(pmid, 'new_order', {
+        id: row.id,
+        orderNumber: row.order_number,
+        customerName: row.customer_name,
+        totalAmount: Number(row.total_amount || 0),
+        deliveryMethod: row.delivery_method,
+        createdAt: row.created_at,
+      });
     }
     createdOrders.push({
       ...row,
@@ -3106,6 +3128,50 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
 }));
 
 // ---- Orders & Fulfillment ------------------------------------------------------------------
+router.get('/api/partner/orders/stream', asyncHandler(async (req, res) => {
+  const rawToken = String(req.query.token || (req.headers.authorization || '').replace(/^Bearer\s+/i, '')).trim();
+  if (!rawToken) return res.status(401).json({ status: 'false', message: 'Missing auth token' });
+  let decoded;
+  try {
+    decoded = jwt.verify(rawToken, config.jwt.secret);
+  } catch {
+    return res.status(401).json({ status: 'false', message: 'Invalid or expired token' });
+  }
+  if (!decoded || decoded.userType !== 'merchant' || !decoded.pmid) {
+    return res.status(403).json({ status: 'false', message: 'Merchant access required' });
+  }
+  const pmid = Number(decoded.pmid);
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ pmid, connectedAt: new Date().toISOString() })}\n\n`);
+
+  if (!shopOrderStreams.has(pmid)) shopOrderStreams.set(pmid, new Set());
+  const subs = shopOrderStreams.get(pmid);
+  subs.add(res);
+
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    subs.delete(res);
+    if (subs.size === 0) shopOrderStreams.delete(pmid);
+  });
+}));
+
+router.get('/api/partner/orders/pending-count', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const pendingCount = Number(
+    await db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }) || 0
+  );
+  res.json({ status: 'true', pendingCount });
+}));
+
 router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -3124,7 +3190,10 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   }
 
   const params = { pmid, status, deliveryMethod, q: `%${search}%`, limit, offset };
-  const total = Number(await db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o WHERE ${where}`, params) || 0);
+  const [total, pendingCount] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o WHERE ${where}`, params),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }),
+  ]);
 
   const orders = await db.query(
     DB,
@@ -3147,7 +3216,166 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     orders,
-    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    pendingCount: Number(pendingCount || 0),
+    pagination: { page, limit, total: Number(total || 0), totalPages: Math.max(1, Math.ceil(Number(total || 0) / limit)) },
+  });
+}));
+
+router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const method = String(req.body?.deliveryMethod || '').trim().toLowerCase();
+  if (!['local', 'shiprocket'].includes(method)) {
+    return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
+  }
+
+  const existing = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (['cancelled', 'delivered'].includes(String(existing.fulfillment_status || '').toLowerCase())) {
+    return res.status(400).json({ status: 'false', message: `Cannot approve an order that is already ${existing.fulfillment_status}` });
+  }
+
+  let rider = null;
+  const deliveryUserId = req.body?.deliveryUserId ? parseInt(req.body.deliveryUserId, 10) : null;
+  if (method === 'local' && deliveryUserId) {
+    rider = await db.queryOne(
+      DB,
+      `SELECT id, full_name, phone, is_active
+       FROM commerza_partner_staff
+       WHERE id = @uid AND pmid = @pmid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
+      { uid: deliveryUserId, pmid }
+    );
+    if (!rider) return res.status(404).json({ status: 'false', message: 'Selected delivery boy not found for this shop' });
+    if (!rider.is_active) return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
+  }
+
+  const nextStatus = existing.fulfillment_status === 'pending' ? 'accepted' : existing.fulfillment_status;
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE commerza_orders
+     SET delivery_method = @method,
+         fulfillment_status = @nextStatus,
+         assigned_delivery_user_id = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @uid ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_delivery_user_id END END,
+         assigned_delivery_name = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderName ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_name END END,
+         assigned_delivery_phone = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderPhone ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_phone END END,
+         assigned_at = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN NOW() ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_at END END,
+         updated_at = NOW()
+     WHERE id = @id AND pmid = @pmid
+     RETURNING *`,
+    {
+      id,
+      pmid,
+      method,
+      nextStatus,
+      uid: rider ? rider.id : null,
+      riderName: rider ? rider.full_name : '',
+      riderPhone: rider ? (rider.phone || '') : '',
+    }
+  );
+
+  let shiprocketBooked = false;
+  let shiprocketWarning = '';
+  let awbCode = null;
+  let courierName = null;
+
+  if (method === 'local') {
+    if (!rider) {
+      await notifyNearbyDeliveryBoys(updated).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
+    }
+    orderEmails.notifyOrderStatus(id, updated.fulfillment_status, rider ? { riderName: rider.full_name, riderPhone: rider.phone || '', force: true } : {});
+  } else if (method === 'shiprocket') {
+    if (req.body?.bookShiprocket && shiprocket.isConfigured()) {
+      const settings = await db.queryOne(DB, 'SELECT * FROM commerza_shop_delivery_settings WHERE pmid = @pmid', { pmid });
+      const items = Array.isArray(updated.items_json) ? updated.items_json : [];
+      const srPayload = {
+        order_id: updated.order_number,
+        order_date: new Date(updated.created_at).toISOString().slice(0, 16).replace('T', ' '),
+        pickup_location: settings?.shiprocket_pickup_location || 'Primary',
+        billing_customer_name: updated.customer_name || 'Customer',
+        billing_last_name: '',
+        billing_address: updated.delivery_address || 'NA',
+        billing_city: 'City',
+        billing_pincode: updated.delivery_pincode || '110001',
+        billing_state: 'State',
+        billing_country: 'India',
+        billing_email: updated.customer_email || 'customer@commerzaa.com',
+        billing_phone: updated.customer_phone || '9999999999',
+        shipping_is_billing: true,
+        order_items: items.length
+          ? items.map((it) => ({
+            name: it.title || it.name || 'Product',
+            sku: it.sku || `SKU-${it.sprid || 1}`,
+            units: it.qty || it.quantity || 1,
+            selling_price: it.price || updated.total_amount,
+          }))
+          : [{ name: 'Marketplace Order', sku: updated.order_number, units: 1, selling_price: updated.total_amount }],
+        payment_method: updated.payment_status === 'paid' ? 'Prepaid' : 'COD',
+        sub_total: Number(updated.total_amount),
+        length: Number(req.body?.lengthCm || settings?.default_length_cm || 15),
+        breadth: Number(req.body?.breadthCm || settings?.default_breadth_cm || 15),
+        height: Number(req.body?.heightCm || settings?.default_height_cm || 10),
+        weight: Number(req.body?.weightKg || settings?.default_weight_kg || 0.5),
+      };
+      try {
+        const srRes = await shiprocket.createAdhocOrder(srPayload);
+        let awbData = null;
+        if (srRes.shipment_id) {
+          try { awbData = await shiprocket.assignAwb(srRes.shipment_id); } catch (_) { /* optional */ }
+        }
+        awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
+        courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
+        await db.query(
+          DB,
+          `INSERT INTO commerza_shipments (
+             order_id, pmid, provider, shiprocket_order_id, shiprocket_shipment_id,
+             awb_code, courier_name, tracking_url, status, raw_payload
+           ) VALUES (
+             @oid, @pmid, 'shiprocket', @srOid, @srSid, @awb, @courier, @trackUrl, @status, @raw::jsonb
+           )`,
+          {
+            oid: updated.id,
+            pmid,
+            srOid: srRes.order_id ? String(srRes.order_id) : null,
+            srSid: srRes.shipment_id ? String(srRes.shipment_id) : null,
+            awb: awbCode,
+            courier: courierName,
+            trackUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : null,
+            status: srRes.status || 'booked',
+            raw: JSON.stringify({ order: srRes, awb: awbData }),
+          }
+        );
+        await db.query(DB, `UPDATE commerza_orders SET fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`, { oid: updated.id });
+        shiprocketBooked = true;
+        orderEmails.notifyOrderStatus(id, 'shipped', {
+          awbCode,
+          courierName,
+          trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
+        });
+      } catch (srErr) {
+        shiprocketWarning = srErr?.message || 'Approved for courier dispatch, but Shiprocket booking failed.';
+        orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+      }
+    } else {
+      if (req.body?.bookShiprocket && !shiprocket.isConfigured()) {
+        shiprocketWarning = 'Order approved for Courier/Shiprocket, but Shiprocket API credentials are not configured in backend .env.';
+      }
+      orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+    }
+  }
+
+  emitShopOrderEvent(pmid, 'order_updated', { id: updated.id, fulfillmentStatus: updated.fulfillment_status, deliveryMethod: method });
+
+  res.json({
+    status: 'true',
+    message: method === 'local'
+      ? (rider ? `Order approved for Local Delivery (${rider.full_name})` : 'Order approved for Local Delivery & nearby riders notified')
+      : (shiprocketBooked ? `Order approved & Shiprocket booked${awbCode ? ` (AWB: ${awbCode})` : ''}` : 'Order approved for Courier / Shiprocket dispatch'),
+    order: updated,
+    shiprocketBooked,
+    shiprocketWarning,
+    awbCode,
+    courierName,
   });
 }));
 

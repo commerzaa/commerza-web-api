@@ -141,6 +141,7 @@ function mapProductRow(r, attrs = []) {
     description: String(r.fulldescription || r.shotdescription || ''),
     shortDescription: String(r.shotdescription || ''),
     brand: brandName,
+    cardStyle: String(r.card_style || 'normal').toLowerCase() === 'long' ? 'long' : 'normal',
     storeName: String(r.companyname || ''),
     shippingCharges: Number(r.shippingcharges || 0),
     offerStartAt: r.offer_start_at || null,
@@ -155,11 +156,12 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
   const [groups, cats, subs, counts] = await Promise.all([
     db.query(
       DB,
-      'SELECT gmid, groupname, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order FROM dbo.tbl_categorygroupmaster WHERE COALESCE(status, 1) = 1 ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC'
+      "SELECT gmid, groupname, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style FROM dbo.tbl_categorygroupmaster WHERE COALESCE(status, 1) = 1 ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC"
     ),
     db.query(
       DB,
-      `SELECT c.catid, c.catname, c.gmid, COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url
+      `SELECT c.catid, c.catname, c.gmid, COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url,
+              COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style
        FROM dbo.product_category c
        WHERE COALESCE(c.catactive, true) = true
        ORDER BY c.catid ASC`
@@ -368,6 +370,10 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
       `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
               mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
               pc.gmid, gm.groupname, pc.catname, sc.scatname,
+              CASE
+                WHEN LOWER(COALESCE(pc.card_style, '')) = 'long' OR LOWER(COALESCE(gm.card_style, '')) = 'long' THEN 'long'
+                ELSE 'normal'
+              END AS card_style,
               mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,

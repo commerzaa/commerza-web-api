@@ -165,6 +165,10 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS show_in_nav BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS nav_order INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
 
     UPDATE dbo.tbl_categorygroupmaster gm
     SET nav_order = ranked.rn
