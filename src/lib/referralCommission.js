@@ -70,8 +70,15 @@ const SOURCES = { partner: 'Partner package', town_franchise: 'Town Franchise pa
 /** Short source codes for directincomes.opid (varchar 30). */
 const OPID_CODES = { partner: 'PT', town_franchise: 'TF', prime_seller: 'PS' };
 
-/** Member regno behind a partner (pmid): portal_login.loginid -> affiliate member_master. 0 when none. */
+/**
+ * Member regno behind a partner (pmid). A member can have several shops (one per business type) and only the first
+ * one's login id is the affiliate id, so the shop link table is read first; then portal_login.loginid ->
+ * affiliate member_master (older shops). 0 when none.
+ */
 async function memberRegnoForPartner(pmid) {
+  const linked = await db.scalar('shopping', 'SELECT member_regno FROM dbo.commerza_partner_business_type WHERE pmid = @pmid', { pmid })
+    .catch(() => null);
+  if (Number(linked) > 0) return Number(linked);
   const pl = await db.queryOne('shopping', 'SELECT loginid, username FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid });
   const ids = [pl?.loginid, pl?.username].map((v) => String(v || '').trim()).filter(Boolean);
   if (!ids.length) return 0;

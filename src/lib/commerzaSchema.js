@@ -395,6 +395,8 @@ async function _runEnsureCommerzaSchema() {
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
     CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_package_types_name ON dbo.commerza_package_types (lower(name));
+    -- Partner panel menus for shops of this type (src/lib/partnerMenus.js). NULL = the type's defaults.
+    ALTER TABLE dbo.commerza_package_types ADD COLUMN IF NOT EXISTS menu_keys JSONB;
     INSERT INTO dbo.commerza_package_types (name, area, is_system, sort_order) VALUES
       ('Professional', 'partner', true, 1),
       ('Seller', 'partner', true, 2),
