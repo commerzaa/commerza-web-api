@@ -86,10 +86,7 @@ async function validate(email, username, password) {
     const validateEmail = validateemail ? validateemail.validationactive : 1;
     const validateEstatus = validateemail ? validateemail.status : 1;
 
-    if (validateEmail === 1 && validateEstatus === 1) {
-      if (email.trim() === '') {
-        return 'Email Id should not be empty.';
-      }
+    if (validateEmail === 1 && validateEstatus === 1 && email.trim() !== '') {
       const isEmail = /^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)$/.test(email.trim().toLowerCase());
       if (!isEmail) {
         return 'Invalid Email-Id.';
@@ -182,9 +179,9 @@ async function Registration(SponsorID, Email, password, currency, country, usern
       const introRow = SponsorID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
         : (adminRefCode
-            ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
-            : await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
-          || await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
+          ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
+          : await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
+        || await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
       const introRegno = introRow ? Number(introRow.regno) : 0;
       const parentRow = ParentID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@p) OR lower(username) = lower(@p) OR regno::text = @p LIMIT 1', { p: ParentID.trim() })

@@ -81,7 +81,7 @@ async function evaluateMemberEligibility(m) {
   try {
     kycRow = await db.queryOne(
       'affiliate',
-      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
       { r: Number(m.regno) }
     );
   } catch { kycRow = null; }

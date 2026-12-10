@@ -2637,7 +2637,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
-     LEFT JOIN public.tbl_member_kyc_details k ON k.regno = mm.regno
+     LEFT JOIN dbo.tbl_member_kyc_details k ON k.regno = mm.regno
      WHERE (
        mm.kycstatus = true
        OR COALESCE(mm.panno, '') <> ''
@@ -2732,12 +2732,12 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
 
     await t.exec('UPDATE dbo.member_master SET kycstatus = @approved WHERE regno = @regno', { approved, regno });
     const existingKyc = await t.queryOne(
-      'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1 FOR UPDATE',
+      'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1 FOR UPDATE',
       { regno }
     );
     if (existingKyc) {
       await t.exec(
-        `UPDATE public.tbl_member_kyc_details
+        `UPDATE dbo.tbl_member_kyc_details
          SET allstatus = @allst,
              photostatus = @allst,
              idfruntimgstatus = @allst,
@@ -2754,9 +2754,9 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
       );
     } else {
       await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: 'member-kyc-mkdid' });
-      const nextMkd = await t.scalar('SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details');
+      const nextMkd = await t.scalar('SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details');
       await t.exec(
-        `INSERT INTO public.tbl_member_kyc_details
+        `INSERT INTO dbo.tbl_member_kyc_details
            (mkdid, regno, idfruntimgno, pcidno, dob, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, photoremark, idfruntimgremark, panremark, bankremark, createdate, updateddate)
          VALUES
            (@mkdid, @regno, @idno, @pan, @dob, @allst, @allst, @allst, @allst, @allst, @remark, @remark, @remark, @remark, NOW(), NOW())`,
