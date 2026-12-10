@@ -9,6 +9,8 @@ const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const partnerMenus = require('../lib/partnerMenus');
+const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
@@ -311,6 +313,48 @@ router.delete('/api/admin/package-types/:id', ...guard, asyncHandler(async (req,
   });
   if (!result.deleted) return res.status(result.code).json({ status: 'false', message: result.message });
   res.json({ status: 'true', message: 'Type deleted' });
+}));
+
+// ---- Partner Menu Access: which partner-panel menus each shop type sees (src/lib/partnerMenus.js) ---------
+function menuAccessRow(t) {
+  return {
+    id: t.id,
+    name: t.name,
+    area: t.area,
+    is_active: t.is_active,
+    is_system: t.is_system,
+    isCustom: t.menu_keys != null,
+    menuKeys: partnerMenus.resolveMenuKeys(t),
+    defaultKeys: partnerMenus.defaultMenuKeys(t),
+  };
+}
+
+router.get('/api/admin/partner-menus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const types = await db.query(
+    DB,
+    'SELECT id, name, area, is_active, is_system, sort_order, menu_keys FROM dbo.commerza_package_types ORDER BY sort_order, id'
+  );
+  res.json({ status: 'true', groups: partnerMenus.menuCatalogue(), types: types.map(menuAccessRow) });
+}));
+
+// Body: { menuKeys: string[] } to set the menus, or { menuKeys: null } to go back to the type's defaults.
+router.put('/api/admin/package-types/:id/menus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const type = await db.queryOne(DB, 'SELECT id, name, area FROM dbo.commerza_package_types WHERE id = @id', { id });
+  if (!type) return res.status(404).json({ status: 'false', message: 'Type not found' });
+  const parsed = partnerMenus.menuKeysForStorage(type, req.body?.menuKeys === undefined ? undefined : req.body.menuKeys);
+  if (parsed.error) return res.status(400).json({ status: 'false', message: parsed.error });
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_package_types SET menu_keys = @menus::jsonb, updated_at = NOW()
+     WHERE id = @id
+     RETURNING id, name, area, is_active, is_system, sort_order, menu_keys`,
+    { id, menus: parsed.value == null ? null : JSON.stringify(parsed.value) }
+  );
+  clearPartnerMenuCache();
+  res.json({ status: 'true', type: menuAccessRow(row) });
 }));
 
 router.get('/api/admin/offer-purchases', ...guard, asyncHandler(async (req, res) => {
@@ -2379,9 +2423,9 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
   );
 
   const allMapped = rows.map((r) => {
-    const status = (r.kycstatus === true || r.allstatus === 1 || r.allstatus === true)
-      ? 'APPROVED'
-      : (r.allstatus === 2 || r.allstatus === 3 ? 'REJECTED' : 'PENDING');
+    // Approved = member_master.kycstatus (set by approve below and by online-KYC auto-approval); rejected = allstatus 3
+    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review.
+    const status = r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
     return {
       regno: Number(r.regno),
       loginid: r.loginid || r.username || `CG${r.regno}`,
@@ -2451,7 +2495,8 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
   }
 
   const approved = action === 'approve';
-  const allst = approved ? 1 : 3;
+  // tbl_member_kyc_details status codes (public.cmz_kyc_word, member dashboard): 0 PENDING, 1 INPROCESS, 2 APPROVED, 3 REJECTED.
+  const allst = approved ? 2 : 3;
   const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
   const updated = await db.tx('affiliate', async (t) => {
     const member = await t.queryOne(
@@ -2473,7 +2518,7 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
              idfruntimgstatus = @allst,
              panstatus = @allst,
              bankstatus = @allst,
-             allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
+             allapproveddate = CASE WHEN @allst = 2 THEN NOW() ELSE allapproveddate END,
              photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
              idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
              panremark = COALESCE(NULLIF(@remark, ''), panremark),

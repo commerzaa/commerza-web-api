@@ -470,9 +470,16 @@ async function getPrimeCategory(id) {
  */
 async function findPrimeSlotHolder(pincode, categoryId, exceptPmid = 0) {
   await ensurePrimeMeetingSchema();
+  await require('./businessPackages').ensureBusinessPackageSchema();
+  // A Prime Seller package bought in the Member Portal holds the slot while it waits for admin approval.
   return db.queryOne(DB,
-    `SELECT pmid, status FROM commerza_partner_prime
-     WHERE pincode = @pincode AND category_id = @cid AND status IN ('pending', 'approved') AND is_active = true AND pmid <> @pmid
+    `SELECT pmid, status FROM (
+       SELECT pmid, status FROM commerza_partner_prime
+       WHERE pincode = @pincode AND category_id = @cid AND status IN ('pending', 'approved') AND is_active = true AND pmid <> @pmid
+       UNION ALL
+       SELECT COALESCE(pmid, 0) AS pmid, 'pending' AS status FROM dbo.commerza_member_package_requests
+       WHERE area = 'prime_seller' AND prime_pincode = @pincode AND prime_category_id = @cid AND status IN ('paying', 'pending')
+     ) h
      ORDER BY (status = 'approved') DESC LIMIT 1`,
     { pincode, cid: Number(categoryId), pmid: Number(exceptPmid) || 0 });
 }
@@ -483,13 +490,19 @@ async function findPrimeSlotHolder(pincode, categoryId, exceptPmid = 0) {
  */
 async function primeCategoriesForPincode(pincode) {
   await ensurePrimeMeetingSchema();
+  await require('./businessPackages').ensureBusinessPackageSchema();
   const rows = await db.query(DB,
     `SELECT c.id, c.name, h.status AS taken_status
      FROM commerza_prime_categories c
      LEFT JOIN LATERAL (
-       SELECT p.status FROM commerza_partner_prime p
-       WHERE p.pincode = @pincode AND p.category_id = c.id AND p.status IN ('pending', 'approved') AND p.is_active = true
-       ORDER BY (p.status = 'approved') DESC LIMIT 1
+       SELECT x.status FROM (
+         SELECT p.status FROM commerza_partner_prime p
+         WHERE p.pincode = @pincode AND p.category_id = c.id AND p.status IN ('pending', 'approved') AND p.is_active = true
+         UNION ALL
+         SELECT 'pending' FROM dbo.commerza_member_package_requests r
+         WHERE r.area = 'prime_seller' AND r.prime_pincode = @pincode AND r.prime_category_id = c.id AND r.status IN ('paying', 'pending')
+       ) x
+       ORDER BY (x.status = 'approved') DESC LIMIT 1
      ) h ON true
      WHERE c.is_active = true
      ORDER BY c.sort_order, c.name`, { pincode });

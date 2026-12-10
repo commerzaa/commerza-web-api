@@ -11,10 +11,14 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const {
-  getActivePrimeLevels, getPartnerPrimeApplication, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
+  findAffiliateMember, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
+} = require('../lib/memberAccount');
+const {
+  getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
@@ -32,7 +36,8 @@ const orderEmails = require('../lib/orderEmails');
 
 const router = express.Router();
 const DB = 'shopping';
-const guard = [auth, requireType('merchant')];
+// partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
+const guard = [auth, requireType('merchant'), partnerMenuAccess];
 router.use('/api/partner', portalMethodLimiter);
 
 // Live per-shop SSE subscribers (`pmid -> Set<express.Response>`) so new storefront
@@ -415,79 +420,6 @@ function verifyActivationOtp(key, otp) {
   return entry.otp === String(otp).trim();
 }
 
-async function findAffiliateMember(identifier) {
-  const id = String(identifier || '').trim();
-  if (!id) return null;
-  return db.queryOne(
-    'affiliate',
-    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
-            mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
-            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
-     FROM dbo.member_master mm
-     WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
-        OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
-        OR mm.regno::text = @id
-        OR trim(COALESCE(mm.mobile, '')) = @id
-        OR lower(trim(COALESCE(mm.emailid, ''))) = lower(@id)
-     LIMIT 1`,
-    { id }
-  );
-}
-
-async function evaluateMemberEligibility(m) {
-  if (!m) {
-    return {
-      profilePercent: 0,
-      profileComplete: false,
-      missingProfileFields: ['Member account'],
-      kycComplete: false,
-      eligibleForPartner: false,
-    };
-  }
-  const checks = [
-    ['Full Name', Boolean(String(m.fname || '').trim())],
-    ['Mobile No.', Boolean(String(m.mobile || '').trim())],
-    ['Email ID', Boolean(String(m.emailid || '').trim())],
-    ['Address', Boolean(String(m.address || '').trim())],
-    ['City', Boolean(String(m.cityname || '').trim())],
-    ['State', Boolean(String(m.statename || '').trim())],
-    ['Pin Code', Boolean(String(m.pincode || '').trim())],
-    ['Date of Birth', Boolean(m.dob)],
-  ];
-  const filled = checks.filter(([, ok]) => ok).length;
-  const missingProfileFields = checks.filter(([, ok]) => !ok).map(([label]) => label);
-  const profilePercent = Math.round((filled / checks.length) * 100);
-  const profileComplete = filled === checks.length;
-
-  let kycRow = null;
-  try {
-    kycRow = await db.queryOne(
-      'affiliate',
-      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
-      { r: Number(m.regno) }
-    );
-  } catch { kycRow = null; }
-
-  const kycSubmitted = Boolean(
-    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
-    (kycRow && (kycRow.idfruntimgno || kycRow.pcidno || kycRow.bankname))
-  );
-  const kycComplete = Boolean(
-    m.kycstatus === true ||
-    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true))
-  );
-
-  return {
-    profilePercent,
-    profileComplete,
-    missingProfileFields,
-    kycSubmitted,
-    kycComplete,
-    kycPendingReview: Boolean(kycSubmitted && !kycComplete),
-    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
-  };
-}
-
 router.post('/api/partner/search-affiliates', asyncHandler(async (req, res) => {
   const q = String(req.body?.q || '').trim();
   if (q.length < 2) return res.json({ status: 'true', items: [] });
@@ -636,15 +568,6 @@ router.post('/api/partner/verify-activation-otp', authLimiter, asyncHandler(asyn
   res.json({ status: 'true', verified: true, message: 'Email OTP verified! You can now set your Password.' });
 }));
 
-/** Records the business type a partner signed up as (decides which packages they can see and buy). */
-function savePartnerBusinessType(t, pmid, businessType) {
-  return t.exec(
-    `INSERT INTO dbo.commerza_partner_business_type (pmid, business_type) VALUES (@pmid, @type)
-     ON CONFLICT (pmid) DO UPDATE SET business_type = EXCLUDED.business_type, updated_at = NOW()`,
-    { pmid: Number(pmid), type: businessType }
-  );
-}
-
 /**
  * Which packages a partner gets. isPrime: signed up as a Prime Seller, who gets only Prime Seller packages
  * (commerza_prime_packages), never partner packages. Otherwise packageType is the commerza_packages.package_type
@@ -653,9 +576,10 @@ function savePartnerBusinessType(t, pmid, businessType) {
 async function partnerPackageScope(pmid) {
   const row = await db.queryOne(
     DB,
-    `SELECT b.business_type, t.area
+    `SELECT COALESCE(t.name, b.business_type) AS business_type, t.area
      FROM dbo.commerza_partner_business_type b
-     LEFT JOIN dbo.commerza_package_types t ON lower(t.name) = lower(b.business_type)
+     LEFT JOIN dbo.commerza_package_types t
+       ON t.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(t.name) = lower(b.business_type))
      WHERE b.pmid = @pmid`,
     { pmid }
   );
@@ -664,13 +588,13 @@ async function partnerPackageScope(pmid) {
   return { packageType: row.business_type, isPrime };
 }
 
-// Active business types a partner can sign up as (admin: Package Plans → types). Town Franchise has its own portal.
+// Active business types a shop can register as (admin: Package Plans → types), Town Franchise included.
 async function signupBusinessTypes() {
   await ensureCommerzaSchema();
   return db.query(
     DB,
     `SELECT id, name, area FROM dbo.commerza_package_types
-     WHERE is_active = true AND area <> 'town_franchise'
+     WHERE is_active = true
      ORDER BY sort_order, id`
   );
 }
@@ -680,18 +604,29 @@ router.get('/api/partner/business-types', asyncHandler(async (req, res) => {
   res.json({ status: 'true', types, primeLevels });
 }));
 
+// Register Shop. A signed-up member (Affiliate ID mandatory) verifies their email OTP, picks the shop's business type and
+// sets a partner password (separate from the member password). The package itself is bought in the Member Portal
+// (/api/member/business-packages); the partner panel shows its status (not purchased / waiting for admin / active)
+// and opens the functionality only once admin approves it.
 router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const businessType = String(req.body?.businessType || 'Seller').trim();
   const affiliateId = String(req.body?.affiliateId || '').trim();
   const mobile = String(req.body?.mobile || '').trim();
   const email = String(req.body?.email || '').trim();
   const otp = String(req.body?.otp || '').trim();
   const password = String(req.body?.password || '');
   const confirmPassword = String(req.body?.confirmPassword || '');
+  const businessTypeIn = String(req.body?.businessType || '').trim();
 
-  if ((!affiliateId && !email && !mobile) || !otp || !password) {
-    return res.status(400).json({ status: 'false', message: 'Affiliate ID / Email, OTP and Password are required' });
+  if (!affiliateId) {
+    return res.status(400).json({ status: 'false', message: 'Enter your Member Affiliate ID. Register as a member first if you do not have one.' });
+  }
+  if (!otp || !password) {
+    return res.status(400).json({ status: 'false', message: 'OTP and Password are required' });
+  }
+  const type = (await signupBusinessTypes()).find((t) => t.name.toLowerCase() === businessTypeIn.toLowerCase());
+  if (!type) {
+    return res.status(400).json({ status: 'false', message: 'Select your business type' });
   }
   if (password.length < 6) {
     return res.status(400).json({ status: 'false', message: 'Password must be at least 6 characters' });
@@ -699,28 +634,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (confirmPassword && password !== confirmPassword) {
     return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
   }
-  const allowedTypes = (await signupBusinessTypes()).map((t) => t.name);
-  if (!allowedTypes.includes(businessType)) {
-    return res.status(400).json({ status: 'false', message: `Select ${allowedTypes.join(', ') || 'a business type'}` });
-  }
 
-  // Prime Seller: prime level, pincode and business category are mandatory. Only one partner per category in a
-  // pincode (pending or approved); the application then waits for admin approval before the Prime menu opens.
-  let prime = null;
-  if (businessType === 'Prime Seller') {
-    const levels = await getActivePrimeLevels();
-    const primeLevel = String(req.body?.primeLevel || levels[0]?.code || '').trim().toUpperCase();
-    if (!levels.some((l) => l.code === primeLevel)) {
-      return res.status(400).json({ status: 'false', message: `Select ${levels.map((l) => l.label).join(' or ') || 'a Prime level'}` });
-    }
-    const pin = await resolvePincode(req.body?.primePincode);
-    if (pin.error) return res.status(400).json({ status: 'false', message: pin.error });
-    const category = await getPrimeCategory(req.body?.primeCategoryId);
-    if (!category) return res.status(400).json({ status: 'false', message: 'Select your business category' });
-    prime = { primeLevel, ...pin, categoryId: Number(category.id), categoryName: category.name };
-  }
-
-  const m = await findAffiliateMember(affiliateId || email || mobile);
+  const m = await findAffiliateMember(affiliateId);
   if (!m) {
     return res.status(400).json({
       status: 'false',
@@ -730,162 +645,49 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
 
   const eligibility = await evaluateMemberEligibility(m);
   if (!eligibility.eligibleForPartner) {
-    const reasons = [];
-    if (!eligibility.profileComplete) {
-      reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
-    }
-    if (!eligibility.kycComplete) {
-      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
-    }
     return res.status(400).json({
       status: 'false',
       code: 'PROFILE_OR_KYC_INCOMPLETE',
       ...eligibility,
-      message: `Partner login cannot be created: ${reasons.join(' and ')}.`,
+      message: `Partner login cannot be created: ${eligibilityMessage(eligibility)}.`,
     });
   }
 
-  if (Number(m.kid || 0) > 0) {
-    const purchasedKit = await db.queryOne(
-      'affiliate',
-      'SELECT type, title FROM dbo.kit_master WHERE kid = @kid LIMIT 1',
-      { kid: Number(m.kid) }
-    ).catch(() => null);
-    const kitType = String(purchasedKit?.type || '').trim();
-    // A Prime Seller is a seller: a Seller member package qualifies.
-    const chosenKind = businessType === 'Prime Seller' ? 'seller' : businessType.toLowerCase();
-    if (['seller', 'professional', 'service'].includes(kitType.toLowerCase())
-      && kitType.toLowerCase() !== chosenKind) {
-      return res.status(400).json({
-        status: 'false',
-        code: 'PACKAGE_TYPE_MISMATCH',
-        purchasedPackageType: kitType,
-        message: `Your purchased Member Package (${purchasedKit?.title || kitType}) is a ${kitType} package. Please select '${kitType}' instead of '${businessType}'.`,
-      });
-    }
-  }
-
-  // Prime Seller: refuse before the OTP is used up when the pincode already has this category.
-  if (prime) {
-    const ownLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
-    const own = await db.queryOne(DB, 'SELECT pmid FROM portal_login WHERE lower(loginid) = lower(@login) LIMIT 1', { login: ownLogin });
-    const holder = await findPrimeSlotHolder(prime.pincode, prime.categoryId, Number(own?.pmid || 0));
-    if (holder) {
-      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: slotTakenMessage(holder, prime.categoryName, prime.pincode) });
-    }
-  }
-
-  const otpKeyLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  const otpValid = verifyActivationOtp(otpKeyLogin, otp) || (email && verifyActivationOtp(email, otp));
+  const loginId = memberLoginId(m);
+  const otpValid = verifyActivationOtp(loginId, otp) || (email && verifyActivationOtp(email, otp));
   if (!otpValid) {
     return res.status(400).json({ status: 'false', message: 'Invalid or expired OTP' });
   }
-  activationOtpStore.delete(otpKeyLogin.toLowerCase());
+  activationOtpStore.delete(loginId.toLowerCase());
   if (email) activationOtpStore.delete(email.toLowerCase());
 
   const encPw = Encryptword(password) || password;
-
-  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   const mEmail = email || String(m.emailid || '').trim();
   const mPhone = mobile || String(m.mobile || '').trim();
   const mName = [m.fname, m.lname].filter(Boolean).join(' ').trim() || loginId;
   const mAddress = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
   const mPincode = String(m.pincode || '').trim();
 
-  let account;
-  try {
-    account = await db.tx(DB, async (t) => {
-      const existing = await t.queryOne(
-        `SELECT pl.plid, pl.pmid
-         FROM portal_login pl
-         WHERE lower(pl.loginid) = lower(@login)
-            OR (@email <> '' AND lower(pl.emailid) = lower(@email))
-            OR (@phone <> '' AND pl.phone = @phone)
-         LIMIT 1`,
-        { login: loginId, email: mEmail, phone: mPhone }
-      );
-
-      if (existing) {
-        await t.query(
-          `UPDATE portal_login
-           SET loginid = @login, username = @login, password = @pw, phone = @phone, emailid = @email,
-               active = true, isactive = true, ismerchantpanelaccepted = 1
-           WHERE plid = @plid`,
-          { plid: existing.plid, login: loginId, pw: encPw, phone: mPhone, email: mEmail }
-        );
-        await t.query(
-          `UPDATE portal_master
-           SET isverified = 1, active = true, companydesc = @btype,
-               mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
-               comemailid = COALESCE(NULLIF(@email, ''), comemailid)
-           WHERE pmid = @pmid`,
-          { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
-        );
-        await savePartnerBusinessType(t, existing.pmid, businessType);
-        if (prime) await upsertPartnerPrime(t, Number(existing.pmid), prime);
-        return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
-      }
-
-      const nextPmid = await t.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master');
-      const nextPlid = await t.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login');
-      const refCode = `CMZ-P${nextPmid}`;
-
-      await t.query(
-        `INSERT INTO portal_master
-          (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
-         VALUES
-          (@pmid, @companyName, @phone, @address, @pincode, true, @areaName, @btype, @email, 1, NOW())`,
-        {
-          pmid: nextPmid,
-          companyName: mName,
-          phone: mPhone,
-          address: mAddress,
-          pincode: mPincode,
-          areaName: String(m.cityname || ''),
-          btype: businessType,
-          email: mEmail,
-        }
-      );
-      await savePartnerBusinessType(t, nextPmid, businessType);
-
-      await t.query(
-        `INSERT INTO portal_login
-          (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
-           referalcode, ismerchantpanelaccepted, doc)
-         VALUES
-          (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
-           @refCode, 1, NOW())`,
-        {
-          plid: nextPlid,
-          pmid: nextPmid,
-          login: loginId,
-          pw: encPw,
-          fname: String(m.fname || loginId),
-          lname: String(m.lname || ''),
-          phone: mPhone,
-          email: mEmail,
-          refCode,
-        }
-      );
-
-      await t.query(
-        `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
-         VALUES (@pmid, @pincode)
-         ON CONFLICT (pmid) DO NOTHING`,
-        { pmid: nextPmid, pincode: mPincode }
-      );
-
-      if (prime) await upsertPartnerPrime(t, Number(nextPmid), prime);
-
-      return { plid: Number(nextPlid), pmid: Number(nextPmid) };
-    });
-  } catch (e) {
-    // The slot was checked before the OTP step; the unique index catches another signup taking it meanwhile.
-    if (e && e.code === '23505' && /uq_prime_pincode_category/.test(String(e.constraint || e.message))) {
-      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: 'Another partner just took this category for this pincode. Choose another category.' });
-    }
-    throw e;
-  }
+  const account = await db.tx(DB, async (t) => {
+    // The member's shop for this business type (one per type; each has its own password).
+    const acct = await ensurePartnerAccount(m, t, type.name);
+    await t.query(
+      `UPDATE portal_login
+       SET password = @pw, phone = @phone, emailid = @email,
+           active = true, isactive = true, ismerchantpanelaccepted = 1
+       WHERE plid = @plid`,
+      { plid: acct.plid, pw: encPw, phone: mPhone, email: mEmail }
+    );
+    await t.query(
+      `UPDATE portal_master
+       SET isverified = 1, active = true,
+           mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
+           comemailid = COALESCE(NULLIF(@email, ''), comemailid)
+       WHERE pmid = @pmid`,
+      { pmid: acct.pmid, phone: mPhone, email: mEmail }
+    );
+    return acct;
+  });
 
   const session = await createSession({
     userType: 'merchant',
@@ -906,7 +708,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
 
   res.json({
     status: 'true',
-    message: 'Business account activated!',
+    message: `${type.name} shop registered! Sign in with your Affiliate ID and this partner password.`,
+    businessType: type.name,
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
@@ -924,8 +727,6 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       role: 'owner',
       isVerified: 1,
       canAddProducts: subState.canAddProducts,
-      businessType,
-      isPrime: Boolean(prime),
     },
     subscription: subState,
   });
@@ -999,6 +800,7 @@ router.post('/api/member/change-partner-password', auth, requireType('member'), 
   res.json({ status: 'true', message: 'Partner account password updated successfully.' });
 }));
 
+
 router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { email, loginId, password } = req.body || {};
@@ -1007,39 +809,42 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
     return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
   }
 
-  let user = await db.queryOne(
-    DB,
-    `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+  // A member can hold one shop per business type (same affiliate id, a password each): the chosen type picks the shop.
+  const businessType = String(req.body?.businessType || '').trim();
+  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
             pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
      FROM portal_login pl
      LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-     WHERE lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id
-     LIMIT 1`,
-    { id: identifier }
-  );
-
-  if (!user) {
-    // Member must have activated & verified their Partner Business Account via /merchant-signup
-    const member = await db.queryOne(
-      'affiliate',
-      `SELECT mm.regno, mm.loginid, mm.username, mm.active, mm.status, ml.password
-       FROM dbo.member_master mm
-       JOIN dbo.member_login ml ON ml.regno = mm.regno
-       WHERE lower(mm.loginid) = lower(@id)
-          OR lower(COALESCE(mm.username, '')) = lower(@id)
-          OR lower(COALESCE(mm.emailid, '')) = lower(@id)
-          OR mm.mobile = @id
-       LIMIT 1`,
-      { id: identifier }
-    );
-    if (member) {
+     WHERE ${where}
+     LIMIT 1`;
+  let user = null;
+  const typedMember = businessType ? await findAffiliateMember(identifier) : null;
+  if (typedMember) {
+    const shop = await findPartnerAccount(typedMember, null, businessType);
+    if (!shop || !shop.activated) {
       return res.status(403).json({
         status: 'false',
         code: 'PARTNER_NOT_ACTIVATED',
-        affiliateId: member.loginid || member.username,
-        message: 'Partner account is not activated yet. Please verify your Affiliate ID and OTP to activate.',
+        affiliateId: memberLoginId(typedMember),
+        businessType,
+        message: `No ${businessType} shop is registered for ${memberLoginId(typedMember)} yet. Use Register Shop and choose ${businessType}.`,
       });
     }
+    user = await db.queryOne(DB, userSql('pl.plid = @plid'), { plid: shop.plid });
+  } else {
+    user = await db.queryOne(
+      DB,
+      userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id'),
+      { id: identifier }
+    );
+  }
+
+  if (!user && await findAffiliateMember(identifier)) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'PARTNER_NOT_ACTIVATED',
+      message: 'No shop registered for this Affiliate ID yet. Use Register Shop to create your partner login.',
+    });
   }
 
   if (!user) {
@@ -1051,7 +856,7 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
       status: 'false',
       code: 'PARTNER_NOT_ACTIVATED',
       affiliateId: user.loginid,
-      message: 'Partner account is not verified yet. Please complete OTP verification to activate.',
+      message: 'Your shop is not registered yet. Use Register Shop (Affiliate ID + email OTP) to set your partner password.',
     });
   }
 

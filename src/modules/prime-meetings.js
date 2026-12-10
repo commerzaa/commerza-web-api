@@ -52,6 +52,7 @@ const { adminAccess } = require('../lib/adminAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { checkText, firstError } = require('../lib/validators');
 const P = require('../lib/primeMeetings');
+const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 
@@ -59,7 +60,7 @@ const router = express.Router();
 const DB = P.DB;
 
 const franchiseGuard = [auth, requireType('franchise')];
-const partnerGuard = [auth, requireType('merchant')];
+const partnerGuard = [auth, requireType('merchant'), partnerMenuAccess];
 const adminGuard = [auth, requireType('admin'), adminAccess];
 
 const bad = (res, message, code) => res.status(400).json({ status: 'false', message, ...(code ? { code } : {}) });

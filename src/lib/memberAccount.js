@@ -1,0 +1,338 @@
+'use strict';
+/**
+ * Member -> partner account helpers shared by the partner signup (partnerApi.js) and the member business packages
+ * (modules/business-packages.js).
+ *
+ * One member (affiliate member_master, the "CO…" affiliate id) can hold one partner shop per business type (Seller,
+ * Bulk Sellers, Prime Seller, ...), each a portal_master + portal_login with its own partner password, set at Register
+ * Shop (POST /api/partner/activate-merchant, email OTP). The first shop's login id is the affiliate id, later ones
+ * `AFFID-TYPE` (login ids are unique); dbo.commerza_partner_business_type links each shop to its member and type.
+ * The partner signs in with the affiliate id + business type + that shop's password. A shop may be created earlier,
+ * when admin approves a package of its type (account only, no password yet); it cannot be signed in to until
+ * Register Shop sets the password (isverified = 1).
+ */
+const crypto = require('crypto');
+const db = require('../db');
+const { Encryptword } = require('../utils/crypto');
+
+const DB = 'shopping';
+
+/** Member by affiliate id, username, regno, mobile or email. */
+async function findAffiliateMember(identifier) {
+  const id = String(identifier || '').trim();
+  if (!id) return null;
+  return db.queryOne(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
+            mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
+            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
+     FROM dbo.member_master mm
+     WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
+        OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
+        OR mm.regno::text = @id
+        OR trim(COALESCE(mm.mobile, '')) = @id
+        OR lower(trim(COALESCE(mm.emailid, ''))) = lower(@id)
+     LIMIT 1`,
+    { id }
+  );
+}
+
+/** Member by regno (the member token's plid). */
+async function findMemberByRegno(regno) {
+  const r = Number(regno);
+  if (!Number.isInteger(r) || r <= 0) return null;
+  return db.queryOne(
+    'affiliate',
+    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
+            mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
+            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
+     FROM dbo.member_master mm WHERE mm.regno = @r LIMIT 1`,
+    { r }
+  );
+}
+
+/** Profile completeness and KYC approval: both are needed before a member can buy a business package or get a partner login. */
+async function evaluateMemberEligibility(m) {
+  if (!m) {
+    return {
+      profilePercent: 0,
+      profileComplete: false,
+      missingProfileFields: ['Member account'],
+      kycComplete: false,
+      eligibleForPartner: false,
+    };
+  }
+  const checks = [
+    ['Full Name', Boolean(String(m.fname || '').trim())],
+    ['Mobile No.', Boolean(String(m.mobile || '').trim())],
+    ['Email ID', Boolean(String(m.emailid || '').trim())],
+    ['Address', Boolean(String(m.address || '').trim())],
+    ['City', Boolean(String(m.cityname || '').trim())],
+    ['State', Boolean(String(m.statename || '').trim())],
+    ['Pin Code', Boolean(String(m.pincode || '').trim())],
+    ['Date of Birth', Boolean(m.dob)],
+  ];
+  const filled = checks.filter(([, ok]) => ok).length;
+  const missingProfileFields = checks.filter(([, ok]) => !ok).map(([label]) => label);
+  const profilePercent = Math.round((filled / checks.length) * 100);
+  const profileComplete = filled === checks.length;
+
+  let kycRow = null;
+  try {
+    kycRow = await db.queryOne(
+      'affiliate',
+      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      { r: Number(m.regno) }
+    );
+  } catch { kycRow = null; }
+
+  const kycSubmitted = Boolean(
+    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
+    (kycRow && (kycRow.idfruntimgno || kycRow.pcidno || kycRow.bankname))
+  );
+  // Complete only once approved: member_master.kycstatus is set true by admin approval (PATCH /api/admin/member-kyc)
+  // and by online-KYC auto-approval, and false again when the member re-submits. allstatus 1 only means submitted
+  // (0 PENDING, 1 INPROCESS, 2 APPROVED, 3 REJECTED).
+  const kycComplete = m.kycstatus === true;
+
+  return {
+    profilePercent,
+    profileComplete,
+    missingProfileFields,
+    kycSubmitted,
+    kycComplete,
+    kycPendingReview: Boolean(kycSubmitted && !kycComplete),
+    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
+  };
+}
+
+/** One sentence saying why a member is not eligible (profile and/or KYC). */
+function eligibilityMessage(e) {
+  const reasons = [];
+  if (!e.profileComplete) {
+    reasons.push(`Profile is ${e.profilePercent}% complete (missing: ${(e.missingProfileFields || []).join(', ')})`);
+  }
+  if (!e.kycComplete) {
+    reasons.push(e.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
+  }
+  return reasons.join(' and ');
+}
+
+function memberLoginId(m) {
+  return String(m.loginid || m.username || `CO${m.regno}`).trim();
+}
+
+let shopSchemaReady = null;
+/** Links each shop to its member: one member can hold one shop per business type. */
+function ensureShopSchema() {
+  if (!shopSchemaReady) {
+    shopSchemaReady = db.exec(DB, `
+      CREATE TABLE IF NOT EXISTS dbo.commerza_partner_business_type (
+        pmid BIGINT PRIMARY KEY,
+        business_type VARCHAR(60) NOT NULL,
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE dbo.commerza_partner_business_type ADD COLUMN IF NOT EXISTS member_regno BIGINT;
+      -- The type by id (commerza_package_types.id): renaming a type in admin keeps every shop linked.
+      ALTER TABLE dbo.commerza_partner_business_type ADD COLUMN IF NOT EXISTS business_type_id INTEGER;
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_partner_business_type_type') THEN
+          ALTER TABLE dbo.commerza_partner_business_type
+            ADD CONSTRAINT fk_partner_business_type_type FOREIGN KEY (business_type_id)
+            REFERENCES dbo.commerza_package_types (id) ON DELETE SET NULL;
+        END IF;
+      END $$;
+      UPDATE dbo.commerza_partner_business_type b SET business_type_id = t.id
+      FROM dbo.commerza_package_types t
+      WHERE b.business_type_id IS NULL AND lower(t.name) = lower(b.business_type);
+      DROP INDEX IF EXISTS dbo.uq_partner_shop_member_type;
+      -- One shop per member per business type.
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_partner_shop_member_type_id
+        ON dbo.commerza_partner_business_type (member_regno, business_type_id)
+        WHERE member_regno IS NOT NULL AND business_type_id IS NOT NULL;
+    `).catch((e) => { shopSchemaReady = null; throw e; });
+  }
+  return shopSchemaReady;
+}
+
+const SHOP_COLUMNS = `pl.plid, pl.pmid, pl.loginid, pl.password, pl.active, pm.isverified, pm.companyname,
+                      COALESCE(tt.name, b.business_type) AS business_type, b.business_type_id`;
+const TYPE_JOIN = 'LEFT JOIN dbo.commerza_package_types tt ON tt.id = b.business_type_id';
+/** The type's id from its name (types are matched by id; the name is only the input). */
+const TYPE_ID_SQL = '(SELECT id FROM dbo.commerza_package_types WHERE lower(name) = lower(@type::text) ORDER BY id LIMIT 1)';
+const shopOut = (row) => (row ? {
+  plid: Number(row.plid), pmid: Number(row.pmid), loginId: row.loginid, activated: Number(row.isverified || 0) === 1,
+  companyName: row.companyname || '', businessType: row.business_type || null,
+  businessTypeId: row.business_type_id == null ? null : Number(row.business_type_id), password: row.password, active: row.active,
+} : null);
+
+/**
+ * The member's partner shop. With `businessType`: the shop registered for that type (one per type), else an older
+ * shop with no recorded type (the member's original account, login id = affiliate id), which can be adopted.
+ * Without `businessType`: any of the member's shops (the original account first).
+ */
+async function findPartnerAccount(m, runner = null, businessType = null) {
+  await ensureShopSchema();
+  const run = (sql, params) => (runner ? runner.queryOne(sql, params) : db.queryOne(DB, sql, params));
+  const params = { regno: Number(m.regno), login: memberLoginId(m), type: businessType || '' };
+  if (businessType) {
+    const typed = await run(
+      `SELECT ${SHOP_COLUMNS}
+       FROM dbo.commerza_partner_business_type b
+       JOIN portal_login pl ON pl.pmid = b.pmid
+       LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+       ${TYPE_JOIN}
+       WHERE (b.business_type_id = ${TYPE_ID_SQL} OR (b.business_type_id IS NULL AND lower(b.business_type) = lower(@type::text)))
+         AND (b.member_regno = @regno OR (b.member_regno IS NULL AND lower(pl.loginid) = lower(@login)))
+       ORDER BY pl.plid ASC LIMIT 1`,
+      params
+    );
+    if (typed) return shopOut(typed);
+    const untyped = await run(
+      `SELECT ${SHOP_COLUMNS}
+       FROM portal_login pl
+       LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+       LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+       ${TYPE_JOIN}
+       WHERE lower(pl.loginid) = lower(@login) AND b.pmid IS NULL
+       LIMIT 1`,
+      params
+    );
+    return untyped ? { ...shopOut(untyped), untyped: true } : null;
+  }
+  return shopOut(await run(
+    `SELECT ${SHOP_COLUMNS}
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     ${TYPE_JOIN}
+     WHERE lower(pl.loginid) = lower(@login) OR b.member_regno = @regno
+     ORDER BY (lower(pl.loginid) = lower(@login)) DESC, pl.plid ASC
+     LIMIT 1`,
+    params
+  ));
+}
+
+/** Every shop of a member: [{ pmid, businessType, activated }]. */
+async function memberShops(m) {
+  await ensureShopSchema();
+  const rows = await db.query(
+    DB,
+    `SELECT ${SHOP_COLUMNS}
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     ${TYPE_JOIN}
+     WHERE lower(pl.loginid) = lower(@login) OR b.member_regno = @regno
+     ORDER BY pl.plid`,
+    { regno: Number(m.regno), login: memberLoginId(m) }
+  );
+  return rows.map(shopOut).map(({ password, ...r }) => r);
+}
+
+/** A login id for a new shop: the affiliate id for the first one, `AFFID-TYPE` for the others (login ids are unique). */
+async function freeLoginId(tx, m, businessType) {
+  const base = memberLoginId(m);
+  const taken = async (id) => Boolean(await tx.queryOne('SELECT 1 AS x FROM portal_login WHERE lower(loginid) = lower(@id)', { id }));
+  if (!(await taken(base))) return base;
+  const slug = String(businessType || 'SHOP').toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 12) || 'SHOP';
+  let id = `${base}-${slug}`;
+  for (let n = 2; await taken(id); n += 1) id = `${base}-${slug}${n}`;
+  return id;
+}
+
+/**
+ * The member's shop for `businessType`, created when missing (inside `t`, a shopping-DB transaction, when given).
+ * An older shop with no recorded type is adopted for the type. A new shop cannot be signed in to yet: it has a random
+ * password and isverified = 0 until the member registers it (Register Shop: email OTP + its own partner password).
+ */
+async function ensurePartnerAccount(m, t = null, businessType = null) {
+  const run = async (tx) => {
+    await ensureShopSchema();
+    // Serialise account creation: pmid / plid are MAX + 1 in these legacy tables.
+    await tx.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: 'commerza_partner_account_create' });
+    const existing = await findPartnerAccount(m, tx, businessType);
+    if (existing) {
+      if (businessType) await linkShop(tx, existing.pmid, m, businessType);
+      return { ...existing, created: false };
+    }
+
+    const loginId = await freeLoginId(tx, m, businessType);
+    const name = [m.fname, m.lname].filter(Boolean).join(' ').trim() || loginId;
+    const email = String(m.emailid || '').trim();
+    const phone = String(m.mobile || '').trim();
+    const address = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
+    const pincode = String(m.pincode || '').trim();
+    // Random and never told to anyone (portal_login.password is varchar(100), so keep it short before encryption).
+    const secret = crypto.randomBytes(9).toString('hex');
+    const unusablePassword = Encryptword(secret) || secret;
+
+    const pmid = Number(await tx.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master'));
+    const plid = Number(await tx.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login'));
+    await tx.query(
+      `INSERT INTO portal_master
+        (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
+       VALUES
+        (@pmid, @name, @phone, @address, @pincode, true, @area, '', @email, 0, NOW())`,
+      { pmid, name, phone, address, pincode, area: String(m.cityname || ''), email }
+    );
+    await tx.query(
+      `INSERT INTO portal_login
+        (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
+         referalcode, ismerchantpanelaccepted, doc)
+       VALUES
+        (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
+         @refCode, 0, NOW())`,
+      {
+        plid, pmid, login: loginId, pw: unusablePassword,
+        fname: String(m.fname || loginId), lname: String(m.lname || ''),
+        phone, email, refCode: `CMZ-P${pmid}`,
+      }
+    );
+    await tx.query(
+      `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
+       VALUES (@pmid, @pincode)
+       ON CONFLICT (pmid) DO NOTHING`,
+      { pmid, pincode }
+    );
+    if (businessType) await linkShop(tx, pmid, m, businessType);
+    return { plid, pmid, loginId, activated: false, companyName: name, businessType, created: true };
+  };
+  return t ? run(t) : db.tx(DB, run);
+}
+
+/** Records a shop's business type (by id, name kept for reading) and member. */
+function linkShop(tx, pmid, m, businessType) {
+  return tx.exec(
+    `INSERT INTO dbo.commerza_partner_business_type (pmid, business_type, business_type_id, member_regno)
+     VALUES (@pmid, @type::text, ${TYPE_ID_SQL}, @regno)
+     ON CONFLICT (pmid) DO UPDATE SET business_type = EXCLUDED.business_type, business_type_id = EXCLUDED.business_type_id,
+       member_regno = EXCLUDED.member_regno, updated_at = NOW()`,
+    { pmid: Number(pmid), type: businessType, regno: Number(m.regno) }
+  );
+}
+
+/** Member regno behind a partner account (session memberRegno first, else portal_login -> member_master). 0 when none. */
+async function memberRegnoForPartner(pmid, sessionRegno = 0) {
+  if (Number(sessionRegno) > 0) return Number(sessionRegno);
+  await ensureShopSchema();
+  const linked = await db.scalar(DB, 'SELECT member_regno FROM dbo.commerza_partner_business_type WHERE pmid = @pmid', { pmid });
+  if (Number(linked) > 0) return Number(linked);
+  const pl = await db.queryOne(DB, 'SELECT loginid, username, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid });
+  if (!pl) return 0;
+  const m = await findAffiliateMember(pl.loginid || pl.username || '');
+  return Number(m?.regno || 0);
+}
+
+module.exports = {
+  findAffiliateMember,
+  findMemberByRegno,
+  evaluateMemberEligibility,
+  eligibilityMessage,
+  memberLoginId,
+  findPartnerAccount,
+  ensurePartnerAccount,
+  memberShops,
+  ensureShopSchema,
+  memberRegnoForPartner,
+};
