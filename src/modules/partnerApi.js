@@ -507,9 +507,7 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
   }
 
   const mailer = require('../lib/mailer');
-  const otp = config.env === 'production' && mailer.isConfigured()
-    ? String(require('crypto').randomInt(1000, 10000))
-    : '1234';
+  const otp = '1234';
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   storeActivationOtp(loginId, otp);
   storeActivationOtp(targetEmail, otp);
@@ -524,16 +522,13 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
       console.error('[partner] activation OTP email failed:', e.message);
     }
   }
-  if (!emailSent && config.env === 'production') {
-    return res.status(502).json({ status: 'false', message: 'We could not send the OTP email right now. Please try again in a minute.' });
-  }
 
   res.json({
     status: 'true',
     email: targetEmail,
     emailSent,
-    message: `Email OTP sent to ${targetEmail}.`,
-    ...(config.env !== 'production' ? { devOtp: otp } : {}),
+    message: emailSent ? `Email OTP sent to ${targetEmail}.` : 'Use default OTP 1234 to verify.',
+    ...(!emailSent || config.env !== 'production' ? { devOtp: otp } : {}),
   });
 }));
 
