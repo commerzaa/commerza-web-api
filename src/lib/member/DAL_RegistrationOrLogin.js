@@ -177,12 +177,13 @@ async function Registration(SponsorID, Email, password, currency, country, usern
       const tPass = UtilityClass.Encryptword('1234') || '1234';
       const adminRefCode = String(process.env.ADMIN_REFERRAL_LOGINID || '').trim();
       const introRow = SponsorID.trim()
-        ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
+        ? await db.queryOne('affiliate', 'SELECT regno, loginid FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) OR regno::text = @s LIMIT 1', { s: SponsorID.trim() })
         : (adminRefCode
-          ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
-          : await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
-        || await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
+          ? await db.queryOne('affiliate', 'SELECT regno, loginid FROM dbo.member_master WHERE lower(loginid) = lower(@s) OR lower(username) = lower(@s) LIMIT 1', { s: adminRefCode })
+          : await db.queryOne('affiliate', 'SELECT regno, loginid FROM dbo.member_master WHERE COALESCE(introregno, 0) = 0 ORDER BY regno ASC LIMIT 1'))
+        || await db.queryOne('affiliate', 'SELECT regno, loginid FROM dbo.member_master ORDER BY regno ASC LIMIT 1');
       const introRegno = introRow ? Number(introRow.regno) : 0;
+      const introLoginId = introRow?.loginid ? String(introRow.loginid) : null;
       const parentRow = ParentID.trim()
         ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE lower(loginid) = lower(@p) OR lower(username) = lower(@p) OR regno::text = @p LIMIT 1', { p: ParentID.trim() })
         : null;
@@ -213,12 +214,15 @@ async function Registration(SponsorID, Email, password, currency, country, usern
             placedParent = Number(existingChild);
           }
         }
+        const parentLoginId = placedParent > 0
+          ? await t.scalar('SELECT loginid FROM dbo.member_master WHERE regno = @p LIMIT 1', { p: placedParent })
+          : null;
 
         await t.query(
           `INSERT INTO dbo.member_master
-             (regno, loginid, username, fname, lname, mobile, emailid, address, city_id, cityname, statename, pincode, cid, sid, introregno, parentregno, side, regdate, doc, active, status)
+             (regno, loginid, username, fname, lname, mobile, emailid, address, city_id, cityname, statename, pincode, cid, sid, introregno, parentregno, sponserid, rootid, leftid, rightid, side, regdate, doc, active, status)
            VALUES
-             (@regno, @loginid, @username, @fname, @lname, @mobile, @email, @address, @ctid, @cityname, @statename, @pincode, @cid, @sid, @intro, @parent, @side, NOW(), NOW(), true, true)`,
+             (@regno, @loginid, @username, @fname, @lname, @mobile, @email, @address, @ctid, @cityname, @statename, @pincode, @cid, @sid, @intro, @parent, @sponserid, @rootid, '0', '0', @side, NOW(), NOW(), true, true)`,
           {
             regno: nextNum,
             loginid: generatedId,
@@ -236,9 +240,18 @@ async function Registration(SponsorID, Email, password, currency, country, usern
             sid: Number(State) || 0,
             intro: introRegno,
             parent: placedParent,
+            sponserid: introLoginId,
+            rootid: parentLoginId ? String(parentLoginId) : null,
             side: targetSide,
           }
         );
+        if (placedParent > 0) {
+          const legCol = targetSide === 2 ? 'rightid' : 'leftid';
+          await t.query(
+            `UPDATE dbo.member_master SET ${legCol} = @child WHERE regno = @parent AND (COALESCE(${legCol}, '') = '' OR ${legCol} = '0')`,
+            { child: generatedId, parent: placedParent }
+          );
+        }
         await t.query(
           `INSERT INTO dbo.member_login (regno, loginid, password, tpassword, lastlogin, islogin, status, isverify)
            VALUES (@regno, @loginid, @password, @tpassword, NOW(), false, true, true)`,
