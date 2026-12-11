@@ -77,7 +77,7 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', ip = '' }) {
     return { ok: false, message: `Please wait ${wait}s before requesting another OTP.` };
   }
 
-  const otp = String(crypto.randomInt(100000, 999999));
+  const otp = String(crypto.randomInt(1000, 9999));
   await db.query(
     DB,
     `INSERT INTO dbo.commerza_mobile_otps (mobile, purpose, otp_hash, expires_at, request_ip)
@@ -102,7 +102,7 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', ip = '' }) {
     }
     return {
       ok: true,
-      message: `We've sent a 6-digit OTP to +91 ${cleanMobile}.`,
+      message: `We've sent a 4-digit OTP to +91 ${cleanMobile}.`,
       expiresInMinutes: VALID_MINUTES,
     };
   }
@@ -112,7 +112,7 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', ip = '' }) {
     ok: true,
     message: DEV
       ? `SMS not configured in this environment — use the test OTP for +91 ${cleanMobile}.`
-      : `We've sent a 6-digit OTP to +91 ${cleanMobile}.`,
+      : `We've sent a 4-digit OTP to +91 ${cleanMobile}.`,
     expiresInMinutes: VALID_MINUTES,
     ...(DEV ? { Otp: otp } : {}),
   };
@@ -123,7 +123,7 @@ async function verifyMobileOtpFor({ mobile, otp, purpose = 'verify' }) {
   const code = str(otp);
   const p = PURPOSES.includes(str(purpose).toLowerCase()) ? str(purpose).toLowerCase() : 'verify';
   if (!cleanMobile) return { ok: false, message: 'Enter a valid 10-digit mobile number.' };
-  if (!/^\d{6}$/.test(code)) return { ok: false, message: 'Enter the 6-digit OTP.' };
+  if (!/^\d{4}$/.test(code)) return { ok: false, message: 'Enter the 4-digit OTP.' };
 
   await ensureTable();
   const row = await db.queryOne(

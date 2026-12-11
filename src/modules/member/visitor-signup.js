@@ -345,8 +345,7 @@ router.all(`${BASE}/SignUpNow{/:id}`, asyncHandler(async (req, res) => {
       const isCapthcaValid = await ValidateCaptcha(GoogleCaptcha);
       if (!isCapthcaValid) return res.json('Invalid Captcha.');
     }
-    if (isNull(username)) throw NRE();
-    if (username.length !== username.split(' ').join('').length) return res.json('Username must not contain space.');
+    if (username && username.length !== username.split(' ').join('').length) return res.json('Username must not contain space.');
     const ip_address = await GetIP.GetLocalIP(req);
     password = UtilityClass.Encryptword(password);
     const validate_Var = await DAL_RegistrationOrLogin.validate(email, username, password);
