@@ -58,10 +58,24 @@ const limiter = (max) => rateLimit({
   handler: (_req, res) => fail(res, 'Too many attempts. Please wait a few minutes and try again.', 429),
 });
 
-async function sendMobileOtpFor({ mobile, purpose = 'verify', ip = '' }) {
+async function mobileTakenMessage(account, cleanMobile) {
+  if (account === 'member') {
+    const used = await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE mobile = @m LIMIT 1', { m: cleanMobile });
+    return used ? 'This mobile number is already registered. Please use another number or sign in.' : null;
+  }
+  return null;
+}
+
+async function sendMobileOtpFor({ mobile, purpose = 'verify', account = '', ip = '' }) {
   const cleanMobile = sms.normaliseMobile(mobile);
   const p = PURPOSES.includes(str(purpose).toLowerCase()) ? str(purpose).toLowerCase() : 'verify';
+  const acct = str(account).toLowerCase();
   if (!cleanMobile) return { ok: false, message: 'Enter a valid 10-digit mobile number.' };
+
+  if (p === 'signup' && acct) {
+    const taken = await mobileTakenMessage(acct, cleanMobile);
+    if (taken) return { ok: false, code: 'MOBILE_TAKEN', message: taken };
+  }
 
   await ensureTable();
   const recent = await db.queryOne(
@@ -157,9 +171,10 @@ router.post('/api/SendMobileOTP', limiter(10), asyncHandler(async (req, res) => 
   const result = await sendMobileOtpFor({
     mobile: req.p.Mobile ?? req.p.MobileNo ?? req.p.mobile,
     purpose: req.p.Purpose ?? req.p.purpose,
+    account: req.p.Account ?? req.p.account,
     ip: req.ip,
   });
-  if (!result.ok) return fail(res, result.message);
+  if (!result.ok) return res.json({ status: 'false', message: result.message, ...(result.code ? { code: result.code } : {}) });
   return res.json({ status: 'true', message: result.message, expiresInMinutes: result.expiresInMinutes, ...(result.Otp ? { Otp: result.Otp } : {}) });
 }));
 
