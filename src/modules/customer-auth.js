@@ -51,6 +51,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const GetIP = require('../lib/GetIP');
 const mailer = require('../lib/mailer');
 const sms = require('../lib/sms');
+const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 
 const router = express.Router();
 // same call shape as the db.tx() helpers, bound to db_shopping
@@ -227,10 +228,13 @@ function customerResponse(c, session) {
     loginId: str(c.loginid),
     referralCode: str(c.referalcode),
     createdAt: c.doc ? new Date(c.doc).toISOString() : undefined,
+    walletBalance: Number(c.wallet_balance || 0),
   };
   if (!session) return { user };
   return { user, ...issueAccessToken(c, session.lsid), refreshToken: session.refreshToken };
 }
+const customerWalletBalance = async (clid) => Number(await shop.scalar(
+  'SELECT COALESCE(SUM(availablebalance), 0)::numeric(18,2) FROM dbo.tbl_customerwallet WHERE clid = @clid', { clid }) || 0);
 
 // public
 router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) => {
@@ -368,6 +372,7 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
       referralCode: result.customer.referalcode,
     });
   }
+  result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Account created successfully.', ...customerResponse(result.customer, result.session) });
 }));
 
@@ -390,6 +395,7 @@ router.post('/api/CustomerSignIn', verifyLimiter, asyncHandler(async (req, res) 
   });
 
   if (result.error) return fail(res, result.error);
+  result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Signed in successfully.', ...customerResponse(result.customer, result.session) });
 }));
 
@@ -473,7 +479,39 @@ async function loadCustomer(q, clid) {
 router.post('/api/CustomerProfile', customerAuth, asyncHandler(async (req, res) => {
   const customer = await loadCustomer(shop, clidOf(req));
   if (!customer || customer.active !== 1) return fail(res, 'Account not found or inactive. Please sign in again.', 401);
+  customer.wallet_balance = await customerWalletBalance(customer.clid);
   return res.json({ status: 'true', message: 'success', user: customerResponse(customer).user });
+}));
+
+// Public referral QR lookup. The signed payload is an opaque member identifier; return only
+// fields needed to confirm who will receive the referral, never credentials or private KYC data.
+router.get('/api/storefront/referrals/:code', asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const code = str(req.params.code);
+  const match = /^CMZ-M-(\d+)-([A-Za-z0-9_-]+)$/.exec(code);
+  if (!match || match[2].length !== 22) return fail(res, 'This Commerzaa referral QR is invalid.', 404);
+  const regno = Number(match[1]);
+  const expected = crypto.createHmac('sha256', config.jwt.secret).update(`member-referral:${regno}`).digest('base64url').slice(0, 22);
+  if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return fail(res, 'This Commerzaa referral QR is invalid.', 404);
+  const member = await db.queryOne('affiliate',
+    `SELECT regno, loginid, COALESCE(NULLIF(username, ''), loginid) AS username,
+            TRIM(CONCAT(COALESCE(fname, ''), ' ', COALESCE(lname, ''))) AS full_name
+       FROM dbo.member_master WHERE regno = @regno AND COALESCE(status, true) = true LIMIT 1`, { regno });
+  if (!member) return fail(res, 'This member referral is no longer available.', 404);
+  res.json({ status: 'true', referralCode: code, member: { id: Number(member.regno), loginId: member.loginid, name: member.full_name || member.username } });
+}));
+
+// Authenticated customer wallet view: pending and earned referral cashback are separated.
+router.post('/api/CustomerCashback', customerAuth, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  await ensureRefreshTable();
+  const clid = clidOf(req);
+  const bills = await shop.queryOne(
+    `SELECT COALESCE(SUM(cashback_amount) FILTER (WHERE status = 'pending'), 0)::numeric(12,2) AS pending,
+            COALESCE(SUM(cashback_amount) FILTER (WHERE status = 'approved'), 0)::numeric(12,2) AS credited
+       FROM dbo.commerza_member_bill_requests WHERE clid = @clid`, { clid });
+  const walletBalance = await shop.scalar('SELECT COALESCE(SUM(availablebalance), 0)::numeric(18,2) FROM dbo.tbl_customerwallet WHERE clid = @clid', { clid });
+  res.json({ status: 'true', cashback: { pending: Number(bills?.pending || 0), credited: Number(bills?.credited || 0), walletBalance: Number(walletBalance || 0) } });
 }));
 
 // auth (customer)
@@ -503,6 +541,7 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
     return customer ? { customer } : { error: 'Account not found or inactive. Please sign in again.' };
   });
   if (result.error) return res.json({ status: 'false', message: result.error, ...(result.errors ? { errors: result.errors } : {}) });
+  result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Profile updated.', user: customerResponse(result.customer).user });
 }));
 

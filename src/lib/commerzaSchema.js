@@ -48,6 +48,8 @@ async function ensureCommerzaSchema() {
       delivery_fee NUMERIC(10,2) NOT NULL DEFAULT 0,
       subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
       total_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      referral_member_regno BIGINT,
+      cashback_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
       payment_status VARCHAR(30) NOT NULL DEFAULT 'pending',
       fulfillment_status VARCHAR(40) NOT NULL DEFAULT 'pending',
       items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -113,6 +115,14 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS delivery_breakdown_json JSONB NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_clid BIGINT;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS referral_member_regno BIGINT;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS cashback_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(120);
+    ALTER TABLE dbo.tbl_customerlogin
+      ADD COLUMN IF NOT EXISTS referred_member_regno BIGINT;
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS last_emailed_status VARCHAR(40) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_orders
@@ -252,6 +262,53 @@ async function ensureCommerzaSchema() {
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_customer_cashback (
+      id SERIAL PRIMARY KEY,
+      clid BIGINT NOT NULL,
+      order_id INTEGER NOT NULL REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+      member_regno BIGINT NOT NULL,
+      amount NUMERIC(12,2) NOT NULL CHECK (amount >= 0),
+      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','credited','reversed')),
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      credited_at TIMESTAMP,
+      UNIQUE (order_id)
+    );
+    CREATE INDEX IF NOT EXISTS ix_commerza_customer_cashback_clid ON dbo.commerza_customer_cashback (clid, status);
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_member_referral_settings (
+      member_regno BIGINT PRIMARY KEY,
+      commission_type VARCHAR(10) NOT NULL DEFAULT 'percent' CHECK (commission_type IN ('percent','fixed')),
+      commission_percent NUMERIC(5,2) NOT NULL DEFAULT 5 CHECK (commission_percent >= 0 AND commission_percent <= 50),
+      commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (commission_amount >= 0),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE dbo.commerza_member_referral_settings ADD COLUMN IF NOT EXISTS commission_type VARCHAR(10) NOT NULL DEFAULT 'percent';
+    ALTER TABLE dbo.commerza_member_referral_settings ADD COLUMN IF NOT EXISTS commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_member_bill_requests (
+      id SERIAL PRIMARY KEY,
+      clid BIGINT NOT NULL,
+      member_regno BIGINT NOT NULL,
+      bill_date DATE NOT NULL,
+      bill_amount NUMERIC(12,2) NOT NULL CHECK (bill_amount > 0),
+      commission_type VARCHAR(10) NOT NULL DEFAULT 'percent' CHECK (commission_type IN ('percent','fixed')),
+      commission_percent NUMERIC(5,2) NOT NULL CHECK (commission_percent >= 0 AND commission_percent <= 50),
+      commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (commission_amount >= 0),
+      cashback_amount NUMERIC(12,2) NOT NULL CHECK (cashback_amount >= 0),
+      document_name VARCHAR(255) NOT NULL,
+      document_mime VARCHAR(100) NOT NULL,
+      document_data BYTEA NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+      decision_note VARCHAR(500) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      decided_at TIMESTAMP,
+      wallet_credited_at TIMESTAMP
+    );
+    ALTER TABLE dbo.commerza_member_bill_requests ADD COLUMN IF NOT EXISTS commission_type VARCHAR(10) NOT NULL DEFAULT 'percent';
+    ALTER TABLE dbo.commerza_member_bill_requests ADD COLUMN IF NOT EXISTS commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS ix_commerza_member_bill_requests_member ON dbo.commerza_member_bill_requests (member_regno, status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ix_commerza_member_bill_requests_customer ON dbo.commerza_member_bill_requests (clid, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_packages (
       id SERIAL PRIMARY KEY,

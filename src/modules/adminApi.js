@@ -1461,7 +1461,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
     return res.status(400).json({ status: 'false', message: 'Invalid order id or status' });
   }
   const result = await db.tx(DB, async (t) => {
-    const order = await t.queryOne('SELECT fulfillment_status AS st FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
+    const order = await t.queryOne('SELECT fulfillment_status AS st, payment_status, referral_member_regno FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
     if (!order) return [404, 'Order not found'];
     if (!(ORDER_NEXT[order.st] || []).includes(status)) return [409, `An order that is "${order.st}" cannot become "${status}"`];
     // Stock is not returned: placing an order does not deduct it. Refunds are paid manually, see /refund below.
@@ -1476,11 +1476,28 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
     return [200, 'Order status updated'];
   });
   if (result[0] === 200) {
+    if (status === 'delivered') await require('../lib/referralCashback').settleReferralCashback(id);
     if (status === 'out_for_delivery') await require('../lib/orderSms').sendDeliveryOtp(id);
     if (status === 'delivered') require('../lib/orderSms').notifyDelivered(id); // customer SMS
     require('../lib/orderEmails').notifyOrderStatus(id, status);
   }
   res.status(result[0]).json({ status: result[0] === 200 ? 'true' : 'false', message: result[1] });
+}));
+
+/** Admin verifies an external payment before recording it as settled. This endpoint does not charge a card or collect money. */
+router.patch('/api/admin/orders/:id/payment', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const reference = String(req.body?.reference || '').trim();
+  if (!Number.isInteger(id) || !reference || reference.length > 120) {
+    return res.status(400).json({ status: 'false', message: 'Enter the verified payment reference (up to 120 characters).' });
+  }
+  const updated = await db.exec(DB,
+    `UPDATE commerza_orders SET payment_status = 'paid', payment_reference = @reference, updated_at = NOW()
+      WHERE id = @id AND payment_status IN ('payment_pending', 'pending', 'cod_pending')`, { id, reference });
+  if (!updated) return res.status(409).json({ status: 'false', message: 'Order is missing or payment is already settled.' });
+  await require('../lib/referralCashback').settleReferralCashback(id);
+  res.json({ status: 'true', message: 'Verified payment recorded.' });
 }));
 
 /** Records a refund already paid outside the app; no money moves here. */

@@ -4,8 +4,11 @@ const express = require('express');
 const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { query, proc, scalar } = require('../db');
+const crypto = require('crypto');
+const config = require('../config');
 const { mapRows, netDate } = require('../utils/shape');
 const DataUtility = require('../lib/DataUtility');
+const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 
 const router = express.Router();
 
@@ -26,6 +29,26 @@ const RewardProps = ['ROWNUMBER', 'REWARDNAME', 'ACHVEDMATCHING', 'LEFTBUSINESS'
 const PackagePurchaseProps = ['SNO', 'TotalPayableAmount', 'AllPackageName', 'PuchaseDate', 'IsOrderCanceled', 'IsActive'];
 
 const mainMemberDate = ['DOB', 'REGDATE', 'DOC', 'NOMDOB'];
+
+// Signed QR payload; only the backend can map it to a member record.
+router.post('/api/member/referral-qr', auth, asyncHandler(async (req, res) => {
+  if (req.user?.userType !== 'member') return res.status(403).json({ status: 'false', message: 'Member login required' });
+  await ensureCommerzaSchema();
+  const regno = Number(req.user.plid);
+  const row = await query('affiliate', `SELECT regno, loginid, COALESCE(NULLIF(username, ''), loginid) AS username,
+      TRIM(CONCAT(COALESCE(fname, ''), ' ', COALESCE(lname, ''))) AS full_name, emailid, mobile
+    FROM dbo.member_master WHERE regno = @regno AND COALESCE(status, true) = true LIMIT 1`, { regno });
+  if (!row.length) return res.status(404).json({ status: 'false', message: 'Member profile not found' });
+  const secret = crypto.createHmac('sha256', config.jwt.secret).update(`member-referral:${regno}`).digest('base64url').slice(0, 22);
+  await require('../db').exec('shopping', 'INSERT INTO dbo.commerza_member_referral_settings (member_regno) VALUES (@regno) ON CONFLICT (member_regno) DO NOTHING', { regno });
+  const commission = await require('../db').queryOne('shopping', 'SELECT commission_type, commission_percent, commission_amount FROM dbo.commerza_member_referral_settings WHERE member_regno = @regno', { regno });
+  const qrCode = `CMZ-M-${regno}-${secret}`;
+  res.json({ status: 'true', qrCode, qrData: qrCode, signupUrl: `${req.protocol}://${req.get('host')}/member/signup/${encodeURIComponent(row[0].loginid)}`,
+    member: { id: regno, loginId: row[0].loginid, username: row[0].username, name: row[0].full_name, email: row[0].emailid, mobile: row[0].mobile },
+    commissionType: commission?.commission_type || 'percent',
+    commissionPercent: Number(commission?.commission_percent ?? 5),
+    commissionAmount: Number(commission?.commission_amount ?? 0) });
+}));
 
 // ---- Plain-SQL replacements for the dashboard procedures (see PORT-NOTE in the route) -----------------------------------
 

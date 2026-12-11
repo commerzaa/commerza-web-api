@@ -2741,6 +2741,7 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
 router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res) => {
   await ensureDispatchSchema();
   await orderEmails.ensureOrderEmailColumns();
+  await ensureCommerzaSchema();
   const b = req.body || {};
   const customerClid = req.user && req.user.userType === 'customer' && Number.isInteger(Number(req.user.clid))
     ? Number(req.user.clid)
@@ -2757,6 +2758,33 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   const pincode = String(b.pincode || '').trim();
   if (!customerName || !customerPhone || !address || !pincode) {
     return res.status(400).json({ status: 'false', message: 'customerName, phone, address, and pincode are required' });
+  }
+
+  let referralMemberRegno = null;
+  const referralCode = String(b.referralCode || '').trim();
+  if (referralCode) {
+    if (!customerClid) return res.status(401).json({ status: 'false', message: 'Sign in as a customer to use a member referral.' });
+    const match = /^CMZ-M-(\d+)-([A-Za-z0-9_-]+)$/.exec(referralCode);
+    if (!match || match[2].length !== 22) return res.status(400).json({ status: 'false', message: 'The member referral QR is invalid.' });
+    const expected = require('crypto').createHmac('sha256', config.jwt.secret).update(`member-referral:${Number(match[1])}`).digest('base64url').slice(0, 22);
+    const crypto = require('crypto');
+    if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return res.status(400).json({ status: 'false', message: 'The member referral QR is invalid.' });
+    const member = await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE regno = @regno AND COALESCE(status, true) = true LIMIT 1', { regno: Number(match[1]) });
+    if (!member) return res.status(404).json({ status: 'false', message: 'The referring member is not active.' });
+    referralMemberRegno = Number(member.regno);
+    const referralAttach = await db.tx(DB, async (t) => {
+      const customer = await t.queryOne('SELECT referred_member_regno FROM dbo.tbl_customerlogin WHERE clid = @clid FOR UPDATE', { clid: customerClid });
+      if (customer?.referred_member_regno && Number(customer.referred_member_regno) !== referralMemberRegno) return false;
+      if (!customer?.referred_member_regno) await t.exec('UPDATE dbo.tbl_customerlogin SET referred_member_regno = @regno WHERE clid = @clid', { regno: referralMemberRegno, clid: customerClid });
+      return true;
+    });
+    if (!referralAttach) return res.status(409).json({ status: 'false', message: 'This customer already has a different member referral attached.' });
+  }
+  // Keep the attribution on subsequent orders too, even if the app was closed and its in-cart
+  // referral code was cleared after a previous order.
+  if (customerClid && !referralMemberRegno) {
+    const customer = await db.queryOne(DB, 'SELECT referred_member_regno FROM dbo.tbl_customerlogin WHERE clid = @clid', { clid: customerClid });
+    if (customer?.referred_member_regno) referralMemberRegno = Number(customer.referred_member_regno);
   }
 
   // Group by store (pmid) and auto-route each store between local (per-km) and shiprocket (product shipping)
@@ -2796,12 +2824,12 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     const row = await db.queryOne(
       DB,
       `INSERT INTO commerza_orders (
-         order_number, pmid, customer_clid, customer_name, customer_phone, customer_email,
+         order_number, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
          subtotal, total_amount, payment_status, fulfillment_status, items_json
        ) VALUES (
-         @orderNumber, @pmid, @customerClid, @name, @phone, @email,
+         @orderNumber, @pmid, @customerClid, @referralMemberRegno, @cashbackAmount, @name, @phone, @email,
          @addr, @pin, @lat, @lng,
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb
@@ -2810,6 +2838,8 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         orderNumber,
         pmid,
         customerClid,
+        referralMemberRegno,
+        cashbackAmount: referralMemberRegno ? Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) : 0,
         name: customerName,
         phone: customerPhone,
         email: customerEmail,
@@ -2824,10 +2854,18 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         breakdown: JSON.stringify(breakdown),
         sub: shopSubtotal,
         total: totalAmount,
-        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
+        // The storefront does not receive verified gateway callbacks yet. Never mark an online
+        // payment as paid simply because the client selected UPI/card.
+        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
         items: JSON.stringify(storeQuote.items),
       }
     );
+    if (row && customerClid && referralMemberRegno) {
+      await db.exec(DB,
+        `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
+         VALUES (@clid, @orderId, @member, @amount, 'pending') ON CONFLICT (order_id) DO NOTHING`,
+        { clid: customerClid, orderId: row.id, member: referralMemberRegno, amount: Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) });
+    }
     if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
       await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
     }
@@ -3060,6 +3098,9 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     { id, pmid, method }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (status === 'delivered' && ['paid', 'cod_paid'].includes(String(updatedOrder.payment_status || '').toLowerCase())) {
+    await require('../lib/referralCashback').settleReferralCashback(id);
+  }
   if (method === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
   }
