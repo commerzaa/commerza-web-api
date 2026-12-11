@@ -212,6 +212,8 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   let joining;
   let side;
   try { Plid = toInt64(p.Plid); joining = toInt32(p.joining); side = toInt32(p.side); } catch (e) { return badRequest(res); }
+  const PayerRegNo = toInt32(req.user?.plid);
+  if (PayerRegNo <= 0) return res.status(401).json({ Message: 'Authentication required.' });
   const LoginID = str(p.LoginID);
   let TotalPayableAmount = str(p.TotalPayableAmount);
   const PaymentMode = str(p.PaymentMode);
@@ -248,7 +250,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
     if (PaymentMode === '12') {
       const c = await scalar('affiliate', 'select coalesce(INR,0) as coinrate from Tbl_Atc_INR_Ratio_Master limit 1');
       const coinrate = c == null ? 0 : Number(c);
-      const a = await scalar('affiliate', 'select coalesce(AvailableCoinWallet,0) as availblecoin from MEMBER_PERFORMANCE where Regno = @regno', { regno: Plid });
+      const a = await scalar('affiliate', 'select coalesce(AvailableCoinWallet,0) as availblecoin from MEMBER_PERFORMANCE where Regno = @regno', { regno: PayerRegNo });
       const availblecoin = a == null ? 0 : Number(a);
       if (coinrate === 0) throw new Error('Attempted to divide by zero.');
       if (availblecoin < ((toDecimal(TotalPayableAmount) * toDecimal(joining))) / coinrate) {
@@ -330,9 +332,15 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
     }
 
     if (PaymentMode === '14') {
-      const v = await scalar('affiliate', 'select coalesce(Available_Fund,0) as availbleewallet from MEMBER_PERFORMANCE where Regno = @regno', { regno: Plid });
+      const v = await scalar('affiliate', 'select coalesce(Available_Fund,0) as availbleewallet from MEMBER_PERFORMANCE where Regno = @regno', { regno: PayerRegNo });
       const availbleewallet = v == null ? 0 : Number(v);
       if (availbleewallet < (toDecimal(TotalPayableAmount) * toDecimal(joining))) {
+        return res.json('INSUFUND');
+      }
+    } else if (PaymentMode === '16') {
+      const v = await scalar('affiliate', 'select coalesce(AvailableCommissionWallet,0) from MEMBER_PERFORMANCE where Regno = @regno', { regno: PayerRegNo });
+      const availableCommissionWallet = v == null ? 0 : Number(v);
+      if (availableCommissionWallet < (toDecimal(TotalPayableAmount) * toDecimal(joining))) {
         return res.json('INSUFUND');
       }
     }
@@ -378,7 +386,6 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
   try {
     const loginid = String(LoginID);
     const AllImageName = '';
-    const PayerRegNo = toInt32(req.user?.plid) || Plid;
     Plid = RegNo;
 
     const memusername = memberusername.split('~');
@@ -400,7 +407,7 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
       if (WalletId == null) WalletId = '';
       if (memberofdirectincome == null) memberofdirectincome = '';
 
-      const spRow = await proc('affiliate', 'Usp_AllSubscriptionMaster', {
+      const subscriptionParams = {
         totalpayableamount: TotalPayableAmount,
         paymentmode: PaymentMode,
         modename: ModeName,
@@ -427,7 +434,37 @@ router.post('/api/PurchaseKitOrPackage', auth, asyncHandler(async (req, res) => 
         memberofdirectincome: isUpgrade ? '' : memberofdirectincome,
         sides: side,
         memberofparent,
-      });
+      };
+      // Select the bigint overload explicitly; the legacy text overload has different purchase behavior.
+      const spRow = await query('affiliate', `
+        SELECT * FROM dbo.usp_allsubscriptionmaster(
+          totalpayableamount => @totalpayableamount::text,
+          paymentmode => @paymentmode::text,
+          modename => @modename::text,
+          commentorremark => @commentorremark::text,
+          regno => @regno::bigint,
+          imagename => @imagename::text,
+          bankname => @bankname::text,
+          branchname => @branchname::text,
+          referencedate => @referencedate::text,
+          referencenumber => @referencenumber::text,
+          walletid => @walletid::text,
+          transactionpassword => @transactionpassword::text,
+          googleauthenticationcode => @googleauthenticationcode::text,
+          allpackageid => @allpackageid::text,
+          allpackagetype => @allpackagetype::text,
+          allpackageamount => @allpackageamount::text,
+          plid => @plid::bigint,
+          allpackagename => @allpackagename::text,
+          processingfee => @processingfee::text,
+          noofatccoin => @noofatccoin::text,
+          investmentinr => @investmentinr::numeric,
+          fromregno => @fromregno::integer,
+          incometype => @incometype::integer,
+          memberofdirectincome => @memberofdirectincome::text,
+          sides => @sides::integer,
+          memberofparent => @memberofparent::text
+        )`, subscriptionParams);
       const out1 = spRow[0] || {};
       // PORT-NOTE: ExecuteSqlCommand returned the affected-row count; here Output = 1 when the procedure returned a row, else 0.
       let Output = spRow.length > 0 ? 1 : 0;

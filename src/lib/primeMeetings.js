@@ -177,9 +177,24 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
       INSERT INTO dbo.commerza_prime_packages (code, name, description, price, duration_days, sort_order) VALUES
         ('PRIME-ANNUAL', 'Prime Seller Annual', 'Annual Prime Seller access with state-level meeting access.', 4999, 365, 1),
         ('PRIME-PLUS-ANNUAL', 'Prime Plus Annual', 'Annual Prime Plus access with meeting access across India.', 9999, 365, 2)
+      ON CONFLICT (code) DO NOTHING;
+      -- Prime levels offered at partner signup. The code decides meeting scope in prime-meetings.js
+      -- (PRIME = own state, PRIME_PLUS = all India), so rows are switched on/off, not re-coded.
+      CREATE TABLE IF NOT EXISTS dbo.commerza_prime_levels (
+        code VARCHAR(20) PRIMARY KEY,
+        label VARCHAR(80) NOT NULL,
+        hint VARCHAR(160) NOT NULL DEFAULT '',
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO dbo.commerza_prime_levels (code, label, hint, sort_order) VALUES
+        ('PRIME', 'Prime Seller', 'Trade tables in your state', 1),
+        ('PRIME_PLUS', 'Prime Plus Seller', 'Trade tables across India', 2)
       ON CONFLICT (code) DO NOTHING;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_prime_packages(id) ON DELETE SET NULL;
       ALTER TABLE dbo.commerza_partner_prime ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
@@ -455,9 +470,16 @@ async function getPrimeCategory(id) {
  */
 async function findPrimeSlotHolder(pincode, categoryId, exceptPmid = 0) {
   await ensurePrimeMeetingSchema();
+  await require('./businessPackages').ensureBusinessPackageSchema();
+  // A Prime Seller package bought in the Member Portal holds the slot while it waits for admin approval.
   return db.queryOne(DB,
-    `SELECT pmid, status FROM commerza_partner_prime
-     WHERE pincode = @pincode AND category_id = @cid AND status IN ('pending', 'approved') AND is_active = true AND pmid <> @pmid
+    `SELECT pmid, status FROM (
+       SELECT pmid, status FROM commerza_partner_prime
+       WHERE pincode = @pincode AND category_id = @cid AND status IN ('pending', 'approved') AND is_active = true AND pmid <> @pmid
+       UNION ALL
+       SELECT COALESCE(pmid, 0) AS pmid, 'pending' AS status FROM dbo.commerza_member_package_requests
+       WHERE area = 'prime_seller' AND prime_pincode = @pincode AND prime_category_id = @cid AND status IN ('paying', 'pending')
+     ) h
      ORDER BY (status = 'approved') DESC LIMIT 1`,
     { pincode, cid: Number(categoryId), pmid: Number(exceptPmid) || 0 });
 }
@@ -468,13 +490,19 @@ async function findPrimeSlotHolder(pincode, categoryId, exceptPmid = 0) {
  */
 async function primeCategoriesForPincode(pincode) {
   await ensurePrimeMeetingSchema();
+  await require('./businessPackages').ensureBusinessPackageSchema();
   const rows = await db.query(DB,
     `SELECT c.id, c.name, h.status AS taken_status
      FROM commerza_prime_categories c
      LEFT JOIN LATERAL (
-       SELECT p.status FROM commerza_partner_prime p
-       WHERE p.pincode = @pincode AND p.category_id = c.id AND p.status IN ('pending', 'approved') AND p.is_active = true
-       ORDER BY (p.status = 'approved') DESC LIMIT 1
+       SELECT x.status FROM (
+         SELECT p.status FROM commerza_partner_prime p
+         WHERE p.pincode = @pincode AND p.category_id = c.id AND p.status IN ('pending', 'approved') AND p.is_active = true
+         UNION ALL
+         SELECT 'pending' FROM dbo.commerza_member_package_requests r
+         WHERE r.area = 'prime_seller' AND r.prime_pincode = @pincode AND r.prime_category_id = c.id AND r.status IN ('paying', 'pending')
+       ) x
+       ORDER BY (x.status = 'approved') DESC LIMIT 1
      ) h ON true
      WHERE c.is_active = true
      ORDER BY c.sort_order, c.name`, { pincode });
@@ -672,7 +700,19 @@ async function sendAttendanceMails(attendanceId) {
   }
 }
 
+/** Active Prime levels for signup, in display order: [{ code, label, hint }]. */
+async function getActivePrimeLevels() {
+  await ensurePrimeMeetingSchema();
+  return db.query(
+    DB,
+    `SELECT code, label, hint FROM dbo.commerza_prime_levels
+     WHERE is_active = true AND code IN (${Object.keys(PRIME_LEVELS).map((c) => `'${c}'`).join(', ')})
+     ORDER BY sort_order, code`
+  );
+}
+
 module.exports = {
+  getActivePrimeLevels,
   DB,
   PRIME_LEVELS,
   ATTENDANCE_TYPES,

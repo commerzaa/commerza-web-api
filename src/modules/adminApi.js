@@ -1,6 +1,10 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const db = require('../db');
+const config = require('../config');
 const { signToken, auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
@@ -9,8 +13,11 @@ const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const partnerMenus = require('../lib/partnerMenus');
+const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
+const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -212,13 +219,146 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
   const search = String(req.query.search || '').trim();
-  const where = search ? 'WHERE (name ILIKE @q OR code ILIKE @q OR package_type ILIKE @q)' : '';
-  const params = search ? { q: `%${search}%`, limit, offset } : { limit, offset };
+  const type = String(req.query.type || '').trim();
+  const conditions = [];
+  const params = { limit, offset };
+  if (search) { conditions.push('(name ILIKE @q OR code ILIKE @q OR package_type ILIKE @q)'); params.q = `%${search}%`; }
+  if (type) { conditions.push('lower(package_type) = lower(@type)'); params.type = type; }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const [total, packages] = await Promise.all([
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_packages ${where}`, params),
     db.query(DB, `SELECT p.*, ${packageOfferProjection('p')} FROM commerza_packages p ${where} ORDER BY p.sort_order ASC, p.id ASC LIMIT @limit OFFSET @offset`, params),
   ]);
   res.json({ status: 'true', packages, pagination: buildPagination(page, limit, total) });
+}));
+
+// ---- Package types (Package Plans tabs + partner signup pills) ------------------------------
+router.get('/api/admin/package-types', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const types = await db.query(
+    DB,
+    'SELECT id, name, area, is_active, is_system, sort_order FROM dbo.commerza_package_types ORDER BY sort_order, id'
+  );
+  res.json({ status: 'true', types });
+}));
+
+function packageTypeName(value) {
+  const name = String(value ?? '').trim().replace(/\s+/g, ' ');
+  const error = checkText(name, 'Type name', { required: true, min: 2, max: 60 });
+  return { name, error };
+}
+
+router.post('/api/admin/package-types', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { name, error } = packageTypeName(req.body?.name);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  const exists = await db.scalar(DB, 'SELECT 1 FROM dbo.commerza_package_types WHERE lower(name) = lower(@name)', { name });
+  if (exists) return res.status(409).json({ status: 'false', message: `"${name}" already exists` });
+  const type = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_package_types (name, area, is_active, sort_order)
+     VALUES (@name, 'partner', @active, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM dbo.commerza_package_types))
+     RETURNING id, name, area, is_active, is_system, sort_order`,
+    { name, active: req.body?.isActive !== false }
+  );
+  res.status(201).json({ status: 'true', type });
+}));
+
+router.put('/api/admin/package-types/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const b = req.body || {};
+  const result = await db.tx(DB, async (t) => {
+    const current = await t.queryOne('SELECT * FROM dbo.commerza_package_types WHERE id = @id FOR UPDATE', { id });
+    if (!current) return { code: 404, message: 'Type not found' };
+    let name = current.name;
+    if (b.name !== undefined) {
+      const parsed = packageTypeName(b.name);
+      if (parsed.error) return { code: 400, message: parsed.error };
+      if (parsed.name !== current.name) {
+        if (current.is_system) return { code: 400, message: `"${current.name}" is a built-in type and cannot be renamed` };
+        const clash = await t.scalar(
+          'SELECT 1 FROM dbo.commerza_package_types WHERE lower(name) = lower(@name) AND id <> @id', { name: parsed.name, id }
+        );
+        if (clash) return { code: 409, message: `"${parsed.name}" already exists` };
+        name = parsed.name;
+        // Plans of a partner type are linked by name: carry them over to the new name.
+        await t.exec('UPDATE commerza_packages SET package_type = @name WHERE lower(package_type) = lower(@old)', { name, old: current.name });
+      }
+    }
+    const type = await t.queryOne(
+      `UPDATE dbo.commerza_package_types
+       SET name = @name, is_active = COALESCE(@active, is_active), updated_at = NOW()
+       WHERE id = @id
+       RETURNING id, name, area, is_active, is_system, sort_order`,
+      { id, name, active: b.isActive === undefined ? null : Boolean(b.isActive) }
+    );
+    return { type };
+  });
+  if (!result.type) return res.status(result.code).json({ status: 'false', message: result.message });
+  res.json({ status: 'true', type: result.type });
+}));
+
+router.delete('/api/admin/package-types/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const result = await db.tx(DB, async (t) => {
+    const current = await t.queryOne('SELECT * FROM dbo.commerza_package_types WHERE id = @id FOR UPDATE', { id });
+    if (!current) return { code: 404, message: 'Type not found' };
+    if (current.is_system) return { code: 400, message: `"${current.name}" is a built-in type and cannot be deleted. Switch it to N to hide it.` };
+    const plans = Number(await t.scalar(
+      'SELECT COUNT(*)::int FROM commerza_packages WHERE lower(package_type) = lower(@name)', { name: current.name }
+    ));
+    if (plans > 0) {
+      return { code: 409, message: `"${current.name}" has ${plans} package${plans === 1 ? '' : 's'}. Delete them first, or switch the type to N to hide it.` };
+    }
+    await t.exec('DELETE FROM dbo.commerza_package_types WHERE id = @id', { id });
+    return { deleted: true };
+  });
+  if (!result.deleted) return res.status(result.code).json({ status: 'false', message: result.message });
+  res.json({ status: 'true', message: 'Type deleted' });
+}));
+
+// ---- Partner Menu Access: which partner-panel menus each shop type sees (src/lib/partnerMenus.js) ---------
+function menuAccessRow(t) {
+  return {
+    id: t.id,
+    name: t.name,
+    area: t.area,
+    is_active: t.is_active,
+    is_system: t.is_system,
+    isCustom: t.menu_keys != null,
+    menuKeys: partnerMenus.resolveMenuKeys(t),
+    defaultKeys: partnerMenus.defaultMenuKeys(t),
+  };
+}
+
+router.get('/api/admin/partner-menus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const types = await db.query(
+    DB,
+    'SELECT id, name, area, is_active, is_system, sort_order, menu_keys FROM dbo.commerza_package_types ORDER BY sort_order, id'
+  );
+  res.json({ status: 'true', groups: partnerMenus.menuCatalogue(), types: types.map(menuAccessRow) });
+}));
+
+// Body: { menuKeys: string[] } to set the menus, or { menuKeys: null } to go back to the type's defaults.
+router.put('/api/admin/package-types/:id/menus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const type = await db.queryOne(DB, 'SELECT id, name, area FROM dbo.commerza_package_types WHERE id = @id', { id });
+  if (!type) return res.status(404).json({ status: 'false', message: 'Type not found' });
+  const parsed = partnerMenus.menuKeysForStorage(type, req.body?.menuKeys === undefined ? undefined : req.body.menuKeys);
+  if (parsed.error) return res.status(400).json({ status: 'false', message: parsed.error });
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_package_types SET menu_keys = @menus::jsonb, updated_at = NOW()
+     WHERE id = @id
+     RETURNING id, name, area, is_active, is_system, sort_order, menu_keys`,
+    { id, menus: parsed.value == null ? null : JSON.stringify(parsed.value) }
+  );
+  clearPartnerMenuCache();
+  res.json({ status: 'true', type: menuAccessRow(row) });
 }));
 
 router.get('/api/admin/offer-purchases', ...guard, asyncHandler(async (req, res) => {
@@ -280,7 +420,9 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
   } = req.body || {};
   const offer = resolveOfferChange(req.body || {}, price);
+  const commission = readReferralCommission(req.body);
   const validationErr = firstError([
+    commission.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkNumber(price, 'Package price', { required: true, min: 0, max: 10000000 }),
@@ -300,13 +442,14 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     `INSERT INTO commerza_packages (
        code, name, description, min_amount, max_amount, price, package_type,
        duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active
+       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
+       referral_commission_type, referral_commission_value
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @maxProducts, @local, @sr, @features::jsonb, @active
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue
      ) RETURNING *`,
     {
       code: String(code).toUpperCase().trim(),
@@ -325,6 +468,8 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
       sr: Boolean(shiprocketAllowed),
       features: JSON.stringify(Array.isArray(features) ? features : []),
       active: Boolean(isActive),
+      commType: commission.type,
+      commValue: commission.value,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -336,12 +481,14 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
   const b = req.body || {};
   const current = await db.queryOne(
     DB,
-    `SELECT price, offer_price,
+    `SELECT price, offer_price, referral_commission_type, referral_commission_value,
             (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
      FROM commerza_packages WHERE id = @id`,
     { id }
   );
   if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const commission = referralCommissionUpdate(current, b);
+  if (commission.error) return res.status(400).json({ status: 'false', message: commission.error });
   const regularPrice = b.price === undefined ? Number(current.price) : Number(b.price);
   const offer = resolveOfferChange(b, regularPrice);
   if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
@@ -374,13 +521,15 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          duration_days = COALESCE(@durationDays, duration_days),
          bonus_days = COALESCE(@bonusDays, bonus_days),
          offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
-         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
-         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          max_products = COALESCE(@maxProducts, max_products),
          local_delivery_allowed = COALESCE(@local, local_delivery_allowed),
          shiprocket_allowed = COALESCE(@sr, shiprocket_allowed),
          features_json = COALESCE(@features::jsonb, features_json),
-         is_active = COALESCE(@active, is_active)
+         is_active = COALESCE(@active, is_active),
+         referral_commission_type = COALESCE(referral_commission_type, @commType),
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @commValue ELSE referral_commission_value END
      WHERE id = @id
      RETURNING *`,
     {
@@ -402,6 +551,8 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
       sr: b.shiprocketAllowed !== undefined ? Boolean(b.shiprocketAllowed) : null,
       features: Array.isArray(b.features) ? JSON.stringify(b.features) : null,
       active: b.isActive !== undefined ? Boolean(b.isActive) : null,
+      commType: commission.type ?? null,
+      commValue: commission.value ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
@@ -524,7 +675,9 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
 
   const sub = await db.queryOne(
     DB,
-    `SELECT s.*, COALESCE(s.effective_days, s.duration_days, pkg.duration_days, 365) AS activation_days
+    `SELECT s.*, COALESCE(s.effective_days, s.duration_days, pkg.duration_days, 365) AS activation_days,
+            COALESCE(s.commission_base_amount, s.list_price, pkg.price, s.amount_expected, 0) AS commission_basis,
+            pkg.referral_commission_type, pkg.referral_commission_value
      FROM commerza_partner_subscriptions s
      LEFT JOIN commerza_packages pkg ON pkg.id = s.package_id
      WHERE s.id = @id`,
@@ -535,10 +688,16 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
     return res.status(409).json({ status: 'false', message: `This package payment is already ${sub.status}.` });
   }
 
-  await db.tx(DB, async (t) => {
+  // Top-Up Wallet purchases: the amount was already taken from the wallet and held, so it is not re-entered
+  // at approval, and a rejection refunds it to the wallet.
+  const paidFromWallet = sub.payment_method === 'topup_wallet';
+  let referralCommissionArgs = null;
+  const done = await db.tx(DB, async (t) => {
     if (action === 'approve') {
-      const amount = verifiedAmount !== undefined ? Number(verifiedAmount) : Number(sub.amount_paid || sub.amount_expected);
-      await t.query(
+      const amount = paidFromWallet || verifiedAmount === undefined
+        ? Number(sub.amount_paid || sub.amount_expected)
+        : Number(verifiedAmount);
+      const updated = await t.exec(
         `UPDATE commerza_partner_subscriptions
          SET status = 'approved',
              amount_paid = @amount,
@@ -547,9 +706,10 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
              starts_at = NOW(),
              expires_at = NOW() + (@days || ' days')::interval,
              updated_at = NOW()
-         WHERE id = @id`,
+         WHERE id = @id AND status = 'pending'`,
         { id, amount, remark: String(remark), admin: req.user.userName || 'admin', days: Number(sub.activation_days) }
       );
+      if (!updated) return false; // already reviewed by another request
       // Verify the partner shop & delivery settings so they can immediately add products
       await t.query(
         'UPDATE portal_master SET isverified = 1, active = true WHERE pmid = @pmid',
@@ -562,46 +722,64 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
         { pmid: sub.pmid }
       );
 
-      // Credit partner-to-partner referral commission (10% of verified package amount) if referred
-      const loginRow = await t.queryOne('SELECT intro_plid FROM portal_login WHERE pmid = @pmid LIMIT 1', { pmid: sub.pmid });
-      if (loginRow?.intro_plid) {
-        const referrer = await t.queryOne('SELECT pmid FROM portal_login WHERE plid = @plid LIMIT 1', { plid: loginRow.intro_plid });
-        if (referrer?.pmid && Number(referrer.pmid) !== Number(sub.pmid)) {
-          const alreadyCredited = await t.scalar(
-            "SELECT COUNT(*)::int FROM commerza_partner_wallet_tx WHERE pmid = @refPmid AND source_pmid = @srcPmid AND category = 'referral_bonus'",
-            { refPmid: referrer.pmid, srcPmid: sub.pmid }
-          );
-          if (!alreadyCredited) {
-            const bonus = Number((amount * 0.10).toFixed(2));
-            if (bonus > 0) {
-              await t.query(
-                `INSERT INTO commerza_partner_wallet_tx (pmid, tx_type, category, amount, source_pmid, description, status)
-                 VALUES (@refPmid, 'credit', 'referral_bonus', @bonus, @srcPmid, @desc, 'completed')`,
-                {
-                  refPmid: referrer.pmid,
-                  bonus,
-                  srcPmid: sub.pmid,
-                  desc: `10% referral bonus for ${sub.package_name} (Shop #${sub.pmid})`,
-                }
-              );
-            }
-          }
-        }
-      }
+      referralCommissionArgs = {
+        source: 'partner',
+        purchaseId: Number(sub.id),
+        buyerPmid: Number(sub.pmid),
+        package: {
+          id: Number(sub.package_id || 0),
+          name: sub.package_name,
+          referral_commission_type: sub.referral_commission_type,
+          referral_commission_value: sub.referral_commission_value,
+        },
+        amountPaid: amount,
+        commissionBaseAmount: Number(sub.commission_basis || 0),
+      };
+      if (amount > 0) await payReferralCommission(referralCommissionArgs, t);
     } else {
-      await t.query(
+      const updated = await t.exec(
         `UPDATE commerza_partner_subscriptions
          SET status = 'rejected',
              admin_remark = @remark,
              verified_by = @admin,
              updated_at = NOW()
-         WHERE id = @id`,
+         WHERE id = @id AND status = 'pending'`,
         { id, remark: String(remark || 'Payment verification failed'), admin: req.user.userName || 'admin' }
       );
+      if (!updated) return false;
+      const refund = Number(sub.amount_paid || 0);
+      if (paidFromWallet && refund > 0) {
+        await t.exec(
+          `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, status)
+           VALUES (@pmid, 'topup', 'credit', 'package_refund', @amount, @desc, 'completed')`,
+          { pmid: sub.pmid, amount: refund, desc: `Refund: ${sub.package_name} request rejected` }
+        );
+      }
     }
+    return true;
   });
+  if (!done) {
+    return res.status(409).json({ status: 'false', message: 'This package request was already reviewed.' });
+  }
 
-  res.json({ status: 'true', message: `Subscription ${action === 'approve' ? 'approved and shop unlocked' : 'rejected'}` });
+  let commissionNote = '';
+  if (action === 'approve' && referralCommissionArgs?.amountPaid > 0) {
+    await payReferralCommission(referralCommissionArgs);
+    const ledger = await db.queryOne(
+      DB,
+      "SELECT status FROM dbo.commerza_referral_commissions WHERE source = 'partner' AND purchase_id = @id",
+      { id }
+    );
+    if (['failed', 'pending'].includes(String(ledger?.status))) commissionNote = '. Referral commission needs admin attention';
+  }
+
+  const rejectNote = paidFromWallet && Number(sub.amount_paid || 0) > 0 ? ` and ₹${Number(sub.amount_paid)} refunded to the Top-Up Wallet` : '';
+  res.json({
+    status: 'true',
+    message: action === 'approve'
+      ? `Subscription approved and shop unlocked${commissionNote}`
+      : `Subscription rejected${rejectNote}`,
+  });
 }));
 
 router.get('/api/admin/renewals', ...guard, asyncHandler(async (_req, res) => {
@@ -1107,33 +1285,82 @@ router.put('/api/admin/shops/:pmid', ...guard, asyncHandler(async (req, res) => 
 }));
 
 // ---- Group Categories, Categories & Subcategories ------------------------------------------
+router.post('/api/admin/categories/upload-image', ...guard, asyncHandler(async (req, res) => {
+  const { dataUrl, fileName } = req.body || {};
+  const match = /^data:image\/([a-z0-9+.-]+);base64,([\s\S]+)$/i.exec(String(dataUrl || '').trim());
+  if (!match) {
+    return res.status(400).json({ status: 'false', message: 'Please select a valid image file (PNG, JPG, WEBP, SVG).' });
+  }
+  const rawExt = match[1].toLowerCase();
+  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.includes('svg') ? 'svg' : rawExt.replace(/[^a-z0-9]/gi, '') || 'png';
+  const dir = path.join(config.uploadDir, 'categories');
+  fs.mkdirSync(dir, { recursive: true });
+  const safeName = `cat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(dir, safeName), Buffer.from(match[2], 'base64'));
+  res.json({ status: 'true', url: `/uploads/categories/${safeName}`, fileName: fileName || safeName });
+}));
+
 router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const paginate = String(req.query.paginate || '') === 'true';
   if (!paginate) {
-    const [groups, categories, subcategories] = await Promise.all([
+    const [groups, categories, subcategories, subsubcategories] = await Promise.all([
       db.query(
         DB,
-        'SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav, COALESCE(nav_order, 0) AS nav_order FROM tbl_categorygroupmaster ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC'
+        `SELECT gmid, groupname, COALESCE(status, 1) AS status, COALESCE(show_in_nav, true) AS show_in_nav,
+                COALESCE(nav_order, 0) AS nav_order, COALESCE(NULLIF(card_style, ''), 'normal') AS card_style,
+                COALESCE(web_icon, '') AS web_icon, COALESCE(web_image, '') AS web_image,
+                COALESCE(app_icon, '') AS app_icon, COALESCE(app_image, '') AS app_image
+         FROM tbl_categorygroupmaster
+         ORDER BY COALESCE(nav_order, 0) ASC, gmid ASC`
       ),
       db.query(
         DB,
         `SELECT c.catid, c.catname, c.catdesc, COALESCE(c.catactive, true) AS active, c.gmid, g.groupname,
-                COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url
+                COALESCE(NULLIF(c.image_url, ''), c.catimgname, '') AS image_url,
+                COALESCE(NULLIF(c.card_style, ''), 'normal') AS card_style,
+                COALESCE(c.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(c.web_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS web_image,
+                COALESCE(c.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(c.app_image, ''), NULLIF(c.image_url, ''), c.catimgname, '') AS app_image
          FROM product_category c
          LEFT JOIN tbl_categorygroupmaster g ON g.gmid = c.gmid
          ORDER BY c.catid ASC`
       ),
       db.query(
         DB,
-        `SELECT sc.scatid, sc.scatname, sc.scatdesc, COALESCE(sc.scatactive, true) AS active, sc.catid, c.catname,
-                COALESCE(sc.image_url, '') AS image_url
+        `SELECT sc.scatid, sc.scatname, sc.scatdesc, COALESCE(sc.scatactive, true) AS active,
+                sc.catid, c.catname, c.gmid, g.groupname,
+                COALESCE(sc.image_url, '') AS image_url,
+                COALESCE(NULLIF(sc.card_style, ''), 'normal') AS card_style,
+                COALESCE(sc.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(sc.web_image, ''), sc.image_url, '') AS web_image,
+                COALESCE(sc.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(sc.app_image, ''), sc.image_url, '') AS app_image
          FROM product_subcategory sc
          LEFT JOIN product_category c ON c.catid = sc.catid
+         LEFT JOIN tbl_categorygroupmaster g ON g.gmid = c.gmid
          ORDER BY sc.scatid ASC`
       ),
+      db.query(
+        DB,
+        `SELECT ssc.subcatid, ssc.subcatname, ssc.catid, ssc.maincatid,
+                (COALESCE(ssc.status, 1) = 1) AS active,
+                COALESCE(ssc.sub_cat_imgname, '') AS image_url,
+                COALESCE(NULLIF(ssc.card_style, ''), 'normal') AS card_style,
+                COALESCE(ssc.web_icon, '') AS web_icon,
+                COALESCE(NULLIF(ssc.web_image, ''), ssc.sub_cat_imgname, '') AS web_image,
+                COALESCE(ssc.app_icon, '') AS app_icon,
+                COALESCE(NULLIF(ssc.app_image, ''), ssc.sub_cat_imgname, '') AS app_image,
+                c.catname, sc.scatname
+         FROM tbl_sub_category ssc
+         LEFT JOIN product_category c ON c.catid = ssc.catid
+         LEFT JOIN product_subcategory sc ON sc.scatid = ssc.maincatid
+         WHERE COALESCE(ssc.isdelete, 0) = 0
+         ORDER BY ssc.subcatid ASC`
+      ).catch(() => []),
     ]);
-    return res.json({ status: 'true', groups, categories, subcategories });
+    return res.json({ status: 'true', groups, categories, subcategories, subsubcategories });
   }
 
   const gPg = parsePagination({ page: req.query.groupPage, limit: req.query.groupLimit }, 25, 200);
@@ -1208,28 +1435,54 @@ router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
 router.post('/api/admin/category-groups', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const groupname = String(req.body?.groupname || '').trim();
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || '').trim();
   if (!groupname) return res.status(400).json({ status: 'false', message: 'groupname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(gmid), 0) + 1 FROM tbl_categorygroupmaster');
   const nextOrder = await db.scalar(DB, 'SELECT COALESCE(MAX(nav_order), 0) + 1 FROM tbl_categorygroupmaster');
   await db.query(
     DB,
-    'INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order) VALUES (@gmid, @groupname, 1, true, @navOrder)',
-    { gmid: nextId, groupname, navOrder: nextOrder }
+    `INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@gmid, @groupname, 1, true, @navOrder, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle, webIcon: webIcon || null, webImage: webImage || null, appIcon: appIcon || null, appImage: appImage || null }
   );
-  res.status(201).json({ status: 'true', group: { gmid: Number(nextId), groupname, status: 1, show_in_nav: true, nav_order: Number(nextOrder) } });
+  res.status(201).json({
+    status: 'true',
+    group: {
+      gmid: Number(nextId),
+      groupname,
+      status: 1,
+      show_in_nav: true,
+      nav_order: Number(nextOrder),
+      card_style: cardStyle,
+      web_icon: webIcon,
+      web_image: webImage,
+      app_icon: appIcon,
+      app_image: appImage,
+    },
+  });
 }));
 
 router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const gmid = parseInt(req.params.gmid, 10);
-  const { groupname, status, show_in_nav, nav_order } = req.body || {};
+  const { groupname, status, show_in_nav, nav_order, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE tbl_categorygroupmaster
      SET groupname = COALESCE(@groupname, groupname),
          status = COALESCE(@status, status),
          show_in_nav = COALESCE(@show_in_nav, show_in_nav),
-         nav_order = COALESCE(@nav_order, nav_order)
+         nav_order = COALESCE(@nav_order, nav_order),
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE gmid = @gmid`,
     {
       gmid,
@@ -1237,9 +1490,28 @@ router.patch('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (r
       status: status !== undefined ? Number(status) : null,
       show_in_nav: show_in_nav !== undefined ? Boolean(show_in_nav) : null,
       nav_order: nav_order !== undefined && nav_order !== '' ? Number(nav_order) : null,
+      card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Group category not found' });
+  if (nextStyle) {
+    await db.exec(DB, 'UPDATE product_category SET card_style = @card_style WHERE gmid = @gmid', {
+      gmid,
+      card_style: nextStyle,
+    });
+    await db.exec(
+      DB,
+      `UPDATE product_subcategory sc
+       SET card_style = @card_style
+       FROM product_category pc
+       WHERE sc.catid = pc.catid AND pc.gmid = @gmid`,
+      { gmid, card_style: nextStyle }
+    );
+  }
   res.json({ status: 'true', message: 'Group category updated' });
 }));
 
@@ -1254,35 +1526,74 @@ router.post('/api/admin/categories', ...guard, asyncHandler(async (req, res) => 
   await ensureCommerzaSchema();
   const catname = String(req.body?.catname || '').trim();
   const gmid = req.body?.gmid ? parseInt(req.body.gmid, 10) : null;
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
   if (!catname) return res.status(400).json({ status: 'false', message: 'catname is required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(catid), 0) + 1 FROM product_category');
   await db.query(
     DB,
-    'INSERT INTO product_category (catid, catname, catactive, gmid) VALUES (@catid, @catname, true, @gmid)',
-    { catid: nextId, catname, gmid }
+    `INSERT INTO product_category (catid, catname, catactive, gmid, image_url, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@catid, @catname, true, @gmid, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      catid: nextId,
+      catname,
+      gmid,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
   );
-  res.status(201).json({ status: 'true', category: { catid: Number(nextId), catname, gmid, active: true } });
+  res.status(201).json({
+    status: 'true',
+    category: { catid: Number(nextId), catname, gmid, image_url: imageUrl, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage, active: true },
+  });
 }));
 
 router.patch('/api/admin/categories/:catid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const catid = parseInt(req.params.catid, 10);
-  const { catname, active, gmid } = req.body || {};
+  const { catname, active, gmid, card_style, image_url, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE product_category
      SET catname = COALESCE(@catname, catname),
          catactive = COALESCE(@active, catactive),
-         gmid = COALESCE(@gmid, gmid)
+         gmid = COALESCE(@gmid, gmid),
+         card_style = COALESCE(@card_style, card_style),
+         image_url = COALESCE(@image_url, image_url),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE catid = @catid`,
     {
       catid,
       catname: catname ?? null,
       active: active !== undefined ? Boolean(active) : null,
-      gmid: gmid !== undefined ? parseInt(gmid, 10) : null,
+      gmid: gmid !== undefined ? (gmid ? parseInt(gmid, 10) : null) : null,
+      card_style: nextStyle,
+      image_url: image_url !== undefined ? String(image_url).trim() : null,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Category not found' });
+  if (nextStyle) {
+    await db.exec(DB, 'UPDATE product_subcategory SET card_style = @card_style WHERE catid = @catid', {
+      catid,
+      card_style: nextStyle,
+    });
+  }
   res.json({ status: 'true', message: 'Category updated' });
 }));
 
@@ -1290,39 +1601,142 @@ router.post('/api/admin/subcategories', ...guard, asyncHandler(async (req, res) 
   await ensureCommerzaSchema();
   const scatname = String(req.body?.scatname || '').trim();
   const catid = parseInt(req.body?.catid || 0, 10);
-  const imageUrl = String(req.body?.image_url || '').trim();
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
   if (!scatname || !catid) return res.status(400).json({ status: 'false', message: 'scatname and catid are required' });
   const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(scatid), 0) + 1 FROM product_subcategory');
   await db.query(
     DB,
-    'INSERT INTO product_subcategory (scatid, scatname, scatactive, catid, image_url) VALUES (@scatid, @scatname, true, @catid, @imageUrl)',
-    { scatid: nextId, scatname, catid, imageUrl }
+    `INSERT INTO product_subcategory (scatid, scatname, scatactive, catid, image_url, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@scatid, @scatname, true, @catid, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      scatid: nextId,
+      scatname,
+      catid,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
   );
-  res.status(201).json({ status: 'true', subcategory: { scatid: Number(nextId), scatname, catid, image_url: imageUrl, active: true } });
+  res.status(201).json({
+    status: 'true',
+    subcategory: { scatid: Number(nextId), scatname, catid, image_url: imageUrl, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage, active: true },
+  });
 }));
 
 router.patch('/api/admin/subcategories/:scatid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const scatid = parseInt(req.params.scatid, 10);
-  const { scatname, active, catid, image_url } = req.body || {};
+  const { scatname, active, catid, image_url, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
   const updated = await db.exec(
     DB,
     `UPDATE product_subcategory
      SET scatname = COALESCE(@scatname, scatname),
          scatactive = COALESCE(@active, scatactive),
          catid = COALESCE(@catid, catid),
-         image_url = COALESCE(@imageUrl, image_url)
+         image_url = COALESCE(@imageUrl, image_url),
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
      WHERE scatid = @scatid`,
     {
       scatid,
       scatname: scatname ?? null,
       active: active !== undefined ? Boolean(active) : null,
       catid: catid !== undefined ? parseInt(catid, 10) : null,
-      imageUrl: image_url ?? null,
+      imageUrl: image_url !== undefined ? String(image_url).trim() : null,
+      card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
     }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Subcategory not found' });
   res.json({ status: 'true', message: 'Subcategory updated' });
+}));
+
+router.post('/api/admin/subsubcategories', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const subcatname = String(req.body?.subcatname || '').trim();
+  const catid = parseInt(req.body?.catid || 0, 10);
+  const maincatid = parseInt(req.body?.maincatid || 0, 10);
+  const cardStyle = req.body?.card_style === 'long' ? 'long' : 'normal';
+  const imageUrl = String(req.body?.image_url || req.body?.web_image || '').trim();
+  const webIcon = String(req.body?.web_icon || '').trim();
+  const webImage = String(req.body?.web_image || imageUrl || '').trim();
+  const appIcon = String(req.body?.app_icon || '').trim();
+  const appImage = String(req.body?.app_image || imageUrl || '').trim();
+  if (!subcatname || !catid) return res.status(400).json({ status: 'false', message: 'subcatname and catid are required' });
+  const nextId = await db.scalar(DB, 'SELECT COALESCE(MAX(subcatid), 0) + 1 FROM tbl_sub_category');
+  await db.query(
+    DB,
+    `INSERT INTO tbl_sub_category (subcatid, catid, maincatid, subcatname, status, isdelete, sub_cat_imgname, card_style, web_icon, web_image, app_icon, app_image)
+     VALUES (@subcatid, @catid, @maincatid, @subcatname, 1, 0, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+    {
+      subcatid: nextId,
+      catid,
+      maincatid: maincatid || 0,
+      subcatname,
+      imageUrl: imageUrl || null,
+      cardStyle,
+      webIcon: webIcon || null,
+      webImage: webImage || null,
+      appIcon: appIcon || null,
+      appImage: appImage || null,
+    }
+  );
+  res.status(201).json({
+    status: 'true',
+    subsubcategory: { subcatid: Number(nextId), catid, maincatid, subcatname, active: true, card_style: cardStyle, web_icon: webIcon, web_image: webImage, app_icon: appIcon, app_image: appImage },
+  });
+}));
+
+router.patch('/api/admin/subsubcategories/:subcatid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const subcatid = parseInt(req.params.subcatid, 10);
+  const { subcatname, active, catid, maincatid, image_url, card_style, web_icon, web_image, app_icon, app_image } = req.body || {};
+  const nextStyle = card_style === 'long' ? 'long' : card_style === 'normal' ? 'normal' : null;
+  const updated = await db.exec(
+    DB,
+    `UPDATE tbl_sub_category
+     SET subcatname = COALESCE(@subcatname, subcatname),
+         status = COALESCE(@status, status),
+         catid = COALESCE(@catid, catid),
+         maincatid = COALESCE(@maincatid, maincatid),
+         sub_cat_imgname = COALESCE(@imageUrl, sub_cat_imgname),
+         card_style = COALESCE(@card_style, card_style),
+         web_icon = COALESCE(@web_icon, web_icon),
+         web_image = COALESCE(@web_image, web_image),
+         app_icon = COALESCE(@app_icon, app_icon),
+         app_image = COALESCE(@app_image, app_image)
+     WHERE subcatid = @subcatid`,
+    {
+      subcatid,
+      subcatname: subcatname ?? null,
+      status: active !== undefined ? (active ? 1 : 0) : null,
+      catid: catid !== undefined ? parseInt(catid, 10) : null,
+      maincatid: maincatid !== undefined ? parseInt(maincatid, 10) : null,
+      imageUrl: image_url !== undefined ? String(image_url).trim() : null,
+      card_style: nextStyle,
+      web_icon: web_icon !== undefined ? String(web_icon).trim() : null,
+      web_image: web_image !== undefined ? String(web_image).trim() : null,
+      app_icon: app_icon !== undefined ? String(app_icon).trim() : null,
+      app_image: app_image !== undefined ? String(app_image).trim() : null,
+    }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Sub-sub category not found' });
+  res.json({ status: 'true', message: 'Sub-sub category updated' });
 }));
 
 router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (req, res) => {
@@ -2240,7 +2654,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
-     LEFT JOIN public.tbl_member_kyc_details k ON k.regno = mm.regno
+     LEFT JOIN dbo.tbl_member_kyc_details k ON k.regno = mm.regno
      WHERE (
        mm.kycstatus = true
        OR COALESCE(mm.panno, '') <> ''
@@ -2251,9 +2665,9 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
   );
 
   const allMapped = rows.map((r) => {
-    const status = (r.kycstatus === true || r.allstatus === 1 || r.allstatus === true)
-      ? 'APPROVED'
-      : (r.allstatus === 2 || r.allstatus === 3 ? 'REJECTED' : 'PENDING');
+    // Approved = member_master.kycstatus (set by approve below and by online-KYC auto-approval); rejected = allstatus 3
+    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review.
+    const status = r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
     return {
       regno: Number(r.regno),
       loginid: r.loginid || r.username || `CG${r.regno}`,
@@ -2323,7 +2737,8 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
   }
 
   const approved = action === 'approve';
-  const allst = approved ? 1 : 3;
+  // tbl_member_kyc_details status codes (public.cmz_kyc_word, member dashboard): 0 PENDING, 1 INPROCESS, 2 APPROVED, 3 REJECTED.
+  const allst = approved ? 2 : 3;
   const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
   const updated = await db.tx('affiliate', async (t) => {
     const member = await t.queryOne(
@@ -2334,18 +2749,18 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
 
     await t.exec('UPDATE dbo.member_master SET kycstatus = @approved WHERE regno = @regno', { approved, regno });
     const existingKyc = await t.queryOne(
-      'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1 FOR UPDATE',
+      'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1 FOR UPDATE',
       { regno }
     );
     if (existingKyc) {
       await t.exec(
-        `UPDATE public.tbl_member_kyc_details
+        `UPDATE dbo.tbl_member_kyc_details
          SET allstatus = @allst,
              photostatus = @allst,
              idfruntimgstatus = @allst,
              panstatus = @allst,
              bankstatus = @allst,
-             allapproveddate = CASE WHEN @allst = 1 THEN NOW() ELSE allapproveddate END,
+             allapproveddate = CASE WHEN @allst = 2 THEN NOW() ELSE allapproveddate END,
              photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
              idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
              panremark = COALESCE(NULLIF(@remark, ''), panremark),
@@ -2356,9 +2771,9 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
       );
     } else {
       await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: 'member-kyc-mkdid' });
-      const nextMkd = await t.scalar('SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details');
+      const nextMkd = await t.scalar('SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details');
       await t.exec(
-        `INSERT INTO public.tbl_member_kyc_details
+        `INSERT INTO dbo.tbl_member_kyc_details
            (mkdid, regno, idfruntimgno, pcidno, dob, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, photoremark, idfruntimgremark, panremark, bankremark, createdate, updateddate)
          VALUES
            (@mkdid, @regno, @idno, @pan, @dob, @allst, @allst, @allst, @allst, @allst, @remark, @remark, @remark, @remark, NOW(), NOW())`,
@@ -2868,6 +3283,7 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
   const commissionRate = Number(b.commissionRate ?? 10);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
+  const referral = readReferralCommission(b);
   const error = firstError([
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
@@ -2878,22 +3294,25 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
     Number.isInteger(bonusDays) ? null : 'Bonus days must be a whole number',
     checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }),
     offer.error || null,
+    referral.error || null,
   ]);
   if (error) return res.status(400).json({ status: 'false', message: error });
   const row = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_franchise_packages
        (code, name, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-        features_json, commission_rate, quick_delivery_included, description, is_active)
+        features_json, commission_rate, quick_delivery_included, description, is_active,
+        referral_commission_type, referral_commission_value)
      VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @features::jsonb, @commission, @quick, @description, @active)
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue)
      RETURNING *`,
     {
       code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), commission: commissionRate,
       quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
+      refType: referral.type, refValue: referral.value,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -2913,12 +3332,14 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
   const commissionRate = b.commissionRate === undefined ? null : Number(b.commissionRate);
   const current = await db.queryOne(
     DB,
-    `SELECT price, offer_price,
+    `SELECT price, offer_price, referral_commission_type, referral_commission_value,
             (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
      FROM dbo.commerza_franchise_packages WHERE id = @id`,
     { id }
   );
   if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const referral = referralCommissionUpdate(current, b);
+  if (referral.error) return res.status(400).json({ status: 'false', message: referral.error });
   const regularPrice = price === null ? Number(current.price) : price;
   const offer = resolveOfferChange(b, regularPrice);
   if (offer.error) return res.status(400).json({ status: 'false', message: offer.error });
@@ -2947,12 +3368,14 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
          duration_days = COALESCE(@days, duration_days),
          bonus_days = COALESCE(@bonus, bonus_days),
          offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
-         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
-         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          features_json = COALESCE(@features::jsonb, features_json),
          commission_rate = COALESCE(@commission, commission_rate),
          quick_delivery_included = COALESCE(@quick, quick_delivery_included),
-         is_active = COALESCE(@active, is_active)
+         is_active = COALESCE(@active, is_active),
+         referral_commission_type = COALESCE(referral_commission_type, @refType),
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END
      WHERE id = @id RETURNING *`,
     {
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
@@ -2960,6 +3383,7 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
       features, commission: commissionRate,
       quick: b.quickDeliveryIncluded === undefined ? null : Boolean(b.quickDeliveryIncluded),
       active: b.isActive === undefined ? null : Boolean(b.isActive),
+      refType: referral.type ?? null, refValue: referral.value ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
@@ -3157,15 +3581,21 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
   const id = parseInt(req.params.id, 10) || 0;
   const fr = await db.queryOne(
     DB,
-    `SELECT f.*,
-            COALESCE(
-              (SELECT purchase.effective_days FROM dbo.commerza_franchise_purchases purchase
-               WHERE purchase.franchise_id = f.id AND purchase.status = 'applied'
-               ORDER BY purchase.id DESC LIMIT 1),
-              p.duration_days + p.bonus_days, 365
-            ) AS activation_days
+    `SELECT f.*, purchase.id AS purchase_id,
+            COALESCE(purchase.effective_days, p.duration_days + p.bonus_days, 365) AS activation_days,
+            COALESCE(purchase.package_id, f.package_id) AS commission_package_id,
+            COALESCE(purchase.package_name, f.package_name, p.name) AS commission_package_name,
+            COALESCE(purchase.amount, f.package_amount, 0) AS commission_amount_paid,
+            COALESCE(purchase.list_price, p.price, purchase.amount, f.package_amount, 0) AS commission_base_amount,
+            p.referral_commission_type, p.referral_commission_value
      FROM dbo.commerza_franchises f
-     LEFT JOIN dbo.commerza_franchise_packages p ON p.id = f.package_id
+     LEFT JOIN LATERAL (
+       SELECT id, package_id, package_name, amount, list_price, effective_days
+       FROM dbo.commerza_franchise_purchases
+       WHERE franchise_id = f.id AND status IN ('applied', 'approved')
+       ORDER BY id DESC LIMIT 1
+     ) purchase ON TRUE
+     LEFT JOIN dbo.commerza_franchise_packages p ON p.id = COALESCE(purchase.package_id, f.package_id)
      WHERE f.id = @id`,
     { id }
   );
@@ -3192,11 +3622,36 @@ router.post('/api/admin/franchises/:id/approve', ...guard, asyncHandler(async (r
     { id, primaryPin: uniquePins[0], days: Number(fr.activation_days || 365) }
   );
   await db.exec(DB, "UPDATE dbo.commerza_franchise_purchases SET status = 'approved' WHERE franchise_id = @id AND status = 'applied'", { id });
+  let commissionStatus = null;
+  if (fr.purchase_id) {
+    await payReferralCommission({
+      source: 'town_franchise',
+      purchaseId: Number(fr.purchase_id),
+      buyerRegno: Number(fr.member_regno || 0),
+      package: {
+        id: Number(fr.commission_package_id || 0),
+        name: fr.commission_package_name,
+        referral_commission_type: fr.referral_commission_type,
+        referral_commission_value: fr.referral_commission_value,
+      },
+      amountPaid: Number(fr.commission_amount_paid || 0),
+      commissionBaseAmount: Number(fr.commission_base_amount || 0),
+    });
+    const commission = await db.queryOne(
+      DB,
+      'SELECT status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId',
+      { source: 'town_franchise', purchaseId: Number(fr.purchase_id) }
+    );
+    commissionStatus = commission?.status || null;
+  }
   await savePincodes(id, uniquePins[0], uniquePins);
 
+  const commissionNeedsAttention = ['failed', 'pending'].includes(String(commissionStatus))
+    || (fr.referral_commission_type && Number(fr.referral_commission_value) > 0 && !commissionStatus);
   res.json({
     status: 'true',
-    message: `Town Franchise ${fr.code} approved & assigned pincode(s): ${uniquePins.join(', ')}`,
+    message: `Town Franchise ${fr.code} approved & assigned pincode(s): ${uniquePins.join(', ')}${commissionNeedsAttention ? '. Referral commission needs admin attention' : ''}`,
+    commissionStatus,
     pincodes: uniquePins,
   });
 }));

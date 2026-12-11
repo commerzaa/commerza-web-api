@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const jwt = require('jsonwebtoken');
 const db = require('../db');
 const config = require('../config');
 const { signToken, auth, optionalAuth, requireType } = require('../middleware/auth');
@@ -10,9 +11,14 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
+const { payReferralCommission } = require('../lib/referralCommission');
 const {
-  PRIME_LEVELS, ensurePrimeMeetingSchema, upsertPartnerPrime, resolvePincode, getPrimeCategory, findPrimeSlotHolder, slotTakenMessage,
+  findAffiliateMember, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
+} = require('../lib/memberAccount');
+const {
+  getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
@@ -30,8 +36,25 @@ const orderEmails = require('../lib/orderEmails');
 
 const router = express.Router();
 const DB = 'shopping';
-const guard = [auth, requireType('merchant')];
+// partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
+const guard = [auth, requireType('merchant'), partnerMenuAccess];
 router.use('/api/partner', portalMethodLimiter);
+
+// Live per-shop SSE subscribers (`pmid -> Set<express.Response>`) so new storefront
+// orders appear in the shop's Partner Portal immediately without waiting for a refresh.
+const shopOrderStreams = new Map();
+function emitShopOrderEvent(pmid, event, payload) {
+  const subs = shopOrderStreams.get(Number(pmid));
+  if (!subs || subs.size === 0) return;
+  const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of subs) {
+    try {
+      res.write(frame);
+    } catch {
+      subs.delete(res);
+    }
+  }
+}
 
 async function getPartnerSubscriptionState(pmid) {
   await ensureCommerzaSchema();
@@ -141,7 +164,7 @@ async function getPartnerSubscriptionState(pmid) {
     if (mmKyc) {
       const kycRow = await db.queryOne(
         'affiliate',
-        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
         { r: Number(mmKyc.regno) }
       ).catch(() => null);
       const allSt = Number(kycRow?.allstatus || 0);
@@ -257,6 +280,19 @@ router.post('/api/partner/register', authLimiter, asyncHandler(async (req, res) 
   );
   if (existing) {
     return res.status(409).json({ status: 'false', message: 'A partner account with this email or phone already exists' });
+  }
+
+  // A referral code that matches no partner is refused here, so the account is never created without its
+  // referrer (the referrer would silently miss the package referral commission).
+  if (String(referralCode || '').trim()) {
+    const referrer = await db.queryOne(
+      DB,
+      'SELECT plid FROM portal_login WHERE upper(referalcode) = upper(@rc) LIMIT 1',
+      { rc: String(referralCode).trim() }
+    );
+    if (!referrer) {
+      return res.status(400).json({ status: 'false', message: 'Invalid referral code. Check the code or leave it blank.' });
+    }
   }
 
   const encPassword = Encryptword(password) || password;
@@ -382,79 +418,6 @@ function verifyActivationOtp(key, otp) {
     return false;
   }
   return entry.otp === String(otp).trim();
-}
-
-async function findAffiliateMember(identifier) {
-  const id = String(identifier || '').trim();
-  if (!id) return null;
-  return db.queryOne(
-    'affiliate',
-    `SELECT mm.regno, mm.loginid, mm.username, mm.fname, mm.lname, mm.mobile, mm.emailid,
-            mm.pincode, mm.address, mm.cityname, mm.statename, mm.dob, mm.panno,
-            mm.kycstatus, mm.kycidtype, mm.kycidnumber, mm.kid, mm.active, mm.status
-     FROM dbo.member_master mm
-     WHERE lower(trim(COALESCE(mm.loginid, ''))) = lower(@id)
-        OR lower(trim(COALESCE(mm.username, ''))) = lower(@id)
-        OR mm.regno::text = @id
-        OR trim(COALESCE(mm.mobile, '')) = @id
-        OR lower(trim(COALESCE(mm.emailid, ''))) = lower(@id)
-     LIMIT 1`,
-    { id }
-  );
-}
-
-async function evaluateMemberEligibility(m) {
-  if (!m) {
-    return {
-      profilePercent: 0,
-      profileComplete: false,
-      missingProfileFields: ['Member account'],
-      kycComplete: false,
-      eligibleForPartner: false,
-    };
-  }
-  const checks = [
-    ['Full Name', Boolean(String(m.fname || '').trim())],
-    ['Mobile No.', Boolean(String(m.mobile || '').trim())],
-    ['Email ID', Boolean(String(m.emailid || '').trim())],
-    ['Address', Boolean(String(m.address || '').trim())],
-    ['City', Boolean(String(m.cityname || '').trim())],
-    ['State', Boolean(String(m.statename || '').trim())],
-    ['Pin Code', Boolean(String(m.pincode || '').trim())],
-    ['Date of Birth', Boolean(m.dob)],
-  ];
-  const filled = checks.filter(([, ok]) => ok).length;
-  const missingProfileFields = checks.filter(([, ok]) => !ok).map(([label]) => label);
-  const profilePercent = Math.round((filled / checks.length) * 100);
-  const profileComplete = filled === checks.length;
-
-  let kycRow = null;
-  try {
-    kycRow = await db.queryOne(
-      'affiliate',
-      'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
-      { r: Number(m.regno) }
-    );
-  } catch { kycRow = null; }
-
-  const kycSubmitted = Boolean(
-    (String(m.panno || '').trim() && String(m.kycidnumber || '').trim()) ||
-    (kycRow && (kycRow.idfruntimgno || kycRow.pcidno || kycRow.bankname))
-  );
-  const kycComplete = Boolean(
-    m.kycstatus === true ||
-    (kycRow && (kycRow.allstatus === 1 || kycRow.allstatus === true))
-  );
-
-  return {
-    profilePercent,
-    profileComplete,
-    missingProfileFields,
-    kycSubmitted,
-    kycComplete,
-    kycPendingReview: Boolean(kycSubmitted && !kycComplete),
-    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
-  };
 }
 
 router.post('/api/partner/search-affiliates', asyncHandler(async (req, res) => {
@@ -605,18 +568,65 @@ router.post('/api/partner/verify-activation-otp', authLimiter, asyncHandler(asyn
   res.json({ status: 'true', verified: true, message: 'Email OTP verified! You can now set your Password.' });
 }));
 
+/**
+ * Which packages a partner gets. isPrime: signed up as a Prime Seller, who gets only Prime Seller packages
+ * (commerza_prime_packages), never partner packages. Otherwise packageType is the commerza_packages.package_type
+ * they may buy; null when no type is recorded (accounts from before types were recorded): they see every package.
+ */
+async function partnerPackageScope(pmid) {
+  const row = await db.queryOne(
+    DB,
+    `SELECT COALESCE(t.name, b.business_type) AS business_type, t.area
+     FROM dbo.commerza_partner_business_type b
+     LEFT JOIN dbo.commerza_package_types t
+       ON t.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(t.name) = lower(b.business_type))
+     WHERE b.pmid = @pmid`,
+    { pmid }
+  );
+  if (!row) return { packageType: null, isPrime: false };
+  const isPrime = row.area === 'prime_seller';
+  return { packageType: row.business_type, isPrime };
+}
+
+// Active business types a shop can register as (admin: Package Plans → types), Town Franchise included.
+async function signupBusinessTypes() {
+  await ensureCommerzaSchema();
+  return db.query(
+    DB,
+    `SELECT id, name, area FROM dbo.commerza_package_types
+     WHERE is_active = true
+     ORDER BY sort_order, id`
+  );
+}
+
+router.get('/api/partner/business-types', asyncHandler(async (req, res) => {
+  const [types, primeLevels] = await Promise.all([signupBusinessTypes(), getActivePrimeLevels()]);
+  res.json({ status: 'true', types, primeLevels });
+}));
+
+// Register Shop. A signed-up member (Affiliate ID mandatory) verifies their email OTP, picks the shop's business type and
+// sets a partner password (separate from the member password). The package itself is bought in the Member Portal
+// (/api/member/business-packages); the partner panel shows its status (not purchased / waiting for admin / active)
+// and opens the functionality only once admin approves it.
 router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const businessType = String(req.body?.businessType || 'Seller').trim();
   const affiliateId = String(req.body?.affiliateId || '').trim();
   const mobile = String(req.body?.mobile || '').trim();
   const email = String(req.body?.email || '').trim();
   const otp = String(req.body?.otp || '').trim();
   const password = String(req.body?.password || '');
   const confirmPassword = String(req.body?.confirmPassword || '');
+  const businessTypeIn = String(req.body?.businessType || '').trim();
 
-  if ((!affiliateId && !email && !mobile) || !otp || !password) {
-    return res.status(400).json({ status: 'false', message: 'Affiliate ID / Email, OTP and Password are required' });
+  if (!affiliateId) {
+    return res.status(400).json({ status: 'false', message: 'Enter your Member Affiliate ID. Register as a member first if you do not have one.' });
+  }
+  if (!otp || !password) {
+    return res.status(400).json({ status: 'false', message: 'OTP and Password are required' });
+  }
+  const type = (await signupBusinessTypes()).find((t) => t.name.toLowerCase() === businessTypeIn.toLowerCase());
+  if (!type) {
+    return res.status(400).json({ status: 'false', message: 'Select your business type' });
   }
   if (password.length < 6) {
     return res.status(400).json({ status: 'false', message: 'Password must be at least 6 characters' });
@@ -624,27 +634,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (confirmPassword && password !== confirmPassword) {
     return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
   }
-  if (!['Professional', 'Seller', 'Service', 'Prime Seller'].includes(businessType)) {
-    return res.status(400).json({ status: 'false', message: 'Select Professional, Seller, Service or Prime Seller' });
-  }
 
-  // Prime Seller: prime level, pincode and business category are mandatory. Only one partner per category in a
-  // pincode (pending or approved); the application then waits for admin approval before the Prime menu opens.
-  let prime = null;
-  if (businessType === 'Prime Seller') {
-    const primeLevel = String(req.body?.primeLevel || 'PRIME').trim().toUpperCase();
-    if (!PRIME_LEVELS[primeLevel]) {
-      return res.status(400).json({ status: 'false', message: 'Select Prime Seller or Prime Plus Seller' });
-    }
-    await ensurePrimeMeetingSchema();
-    const pin = await resolvePincode(req.body?.primePincode);
-    if (pin.error) return res.status(400).json({ status: 'false', message: pin.error });
-    const category = await getPrimeCategory(req.body?.primeCategoryId);
-    if (!category) return res.status(400).json({ status: 'false', message: 'Select your business category' });
-    prime = { primeLevel, ...pin, categoryId: Number(category.id), categoryName: category.name };
-  }
-
-  const m = await findAffiliateMember(affiliateId || email || mobile);
+  const m = await findAffiliateMember(affiliateId);
   if (!m) {
     return res.status(400).json({
       status: 'false',
@@ -654,160 +645,49 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
 
   const eligibility = await evaluateMemberEligibility(m);
   if (!eligibility.eligibleForPartner) {
-    const reasons = [];
-    if (!eligibility.profileComplete) {
-      reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
-    }
-    if (!eligibility.kycComplete) {
-      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
-    }
     return res.status(400).json({
       status: 'false',
       code: 'PROFILE_OR_KYC_INCOMPLETE',
       ...eligibility,
-      message: `Partner login cannot be created: ${reasons.join(' and ')}.`,
+      message: `Partner login cannot be created: ${eligibilityMessage(eligibility)}.`,
     });
   }
 
-  if (Number(m.kid || 0) > 0) {
-    const purchasedKit = await db.queryOne(
-      'affiliate',
-      'SELECT type, title FROM dbo.kit_master WHERE kid = @kid LIMIT 1',
-      { kid: Number(m.kid) }
-    ).catch(() => null);
-    const kitType = String(purchasedKit?.type || '').trim();
-    // A Prime Seller is a seller: a Seller member package qualifies.
-    const chosenKind = businessType === 'Prime Seller' ? 'seller' : businessType.toLowerCase();
-    if (['seller', 'professional', 'service'].includes(kitType.toLowerCase())
-      && kitType.toLowerCase() !== chosenKind) {
-      return res.status(400).json({
-        status: 'false',
-        code: 'PACKAGE_TYPE_MISMATCH',
-        purchasedPackageType: kitType,
-        message: `Your purchased Member Package (${purchasedKit?.title || kitType}) is a ${kitType} package. Please select '${kitType}' instead of '${businessType}'.`,
-      });
-    }
-  }
-
-  // Prime Seller: refuse before the OTP is used up when the pincode already has this category.
-  if (prime) {
-    const ownLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
-    const own = await db.queryOne(DB, 'SELECT pmid FROM portal_login WHERE lower(loginid) = lower(@login) LIMIT 1', { login: ownLogin });
-    const holder = await findPrimeSlotHolder(prime.pincode, prime.categoryId, Number(own?.pmid || 0));
-    if (holder) {
-      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: slotTakenMessage(holder, prime.categoryName, prime.pincode) });
-    }
-  }
-
-  const otpKeyLogin = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  const otpValid = verifyActivationOtp(otpKeyLogin, otp) || (email && verifyActivationOtp(email, otp));
+  const loginId = memberLoginId(m);
+  const otpValid = verifyActivationOtp(loginId, otp) || (email && verifyActivationOtp(email, otp));
   if (!otpValid) {
     return res.status(400).json({ status: 'false', message: 'Invalid or expired OTP' });
   }
-  activationOtpStore.delete(otpKeyLogin.toLowerCase());
+  activationOtpStore.delete(loginId.toLowerCase());
   if (email) activationOtpStore.delete(email.toLowerCase());
 
   const encPw = Encryptword(password) || password;
-
-  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   const mEmail = email || String(m.emailid || '').trim();
   const mPhone = mobile || String(m.mobile || '').trim();
   const mName = [m.fname, m.lname].filter(Boolean).join(' ').trim() || loginId;
   const mAddress = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
   const mPincode = String(m.pincode || '').trim();
 
-  let account;
-  try {
-    account = await db.tx(DB, async (t) => {
-      const existing = await t.queryOne(
-        `SELECT pl.plid, pl.pmid
-         FROM portal_login pl
-         WHERE lower(pl.loginid) = lower(@login)
-            OR (@email <> '' AND lower(pl.emailid) = lower(@email))
-            OR (@phone <> '' AND pl.phone = @phone)
-         LIMIT 1`,
-        { login: loginId, email: mEmail, phone: mPhone }
-      );
-
-      if (existing) {
-        await t.query(
-          `UPDATE portal_login
-           SET loginid = @login, username = @login, password = @pw, phone = @phone, emailid = @email,
-               active = true, isactive = true, ismerchantpanelaccepted = 1
-           WHERE plid = @plid`,
-          { plid: existing.plid, login: loginId, pw: encPw, phone: mPhone, email: mEmail }
-        );
-        await t.query(
-          `UPDATE portal_master
-           SET isverified = 1, active = true, companydesc = @btype,
-               mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
-               comemailid = COALESCE(NULLIF(@email, ''), comemailid)
-           WHERE pmid = @pmid`,
-          { pmid: existing.pmid, btype: businessType, phone: mPhone, email: mEmail }
-        );
-        if (prime) await upsertPartnerPrime(t, Number(existing.pmid), prime);
-        return { plid: Number(existing.plid), pmid: Number(existing.pmid) };
-      }
-
-      const nextPmid = await t.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master');
-      const nextPlid = await t.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login');
-      const refCode = `CMZ-P${nextPmid}`;
-
-      await t.query(
-        `INSERT INTO portal_master
-          (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
-         VALUES
-          (@pmid, @companyName, @phone, @address, @pincode, true, @areaName, @btype, @email, 1, NOW())`,
-        {
-          pmid: nextPmid,
-          companyName: mName,
-          phone: mPhone,
-          address: mAddress,
-          pincode: mPincode,
-          areaName: String(m.cityname || ''),
-          btype: businessType,
-          email: mEmail,
-        }
-      );
-
-      await t.query(
-        `INSERT INTO portal_login
-          (plid, pmid, loginid, password, active, isactive, username, fname, lname, phone, emailid,
-           referalcode, ismerchantpanelaccepted, doc)
-         VALUES
-          (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
-           @refCode, 1, NOW())`,
-        {
-          plid: nextPlid,
-          pmid: nextPmid,
-          login: loginId,
-          pw: encPw,
-          fname: String(m.fname || loginId),
-          lname: String(m.lname || ''),
-          phone: mPhone,
-          email: mEmail,
-          refCode,
-        }
-      );
-
-      await t.query(
-        `INSERT INTO commerza_shop_delivery_settings (pmid, local_pincodes)
-         VALUES (@pmid, @pincode)
-         ON CONFLICT (pmid) DO NOTHING`,
-        { pmid: nextPmid, pincode: mPincode }
-      );
-
-      if (prime) await upsertPartnerPrime(t, Number(nextPmid), prime);
-
-      return { plid: Number(nextPlid), pmid: Number(nextPmid) };
-    });
-  } catch (e) {
-    // The slot was checked before the OTP step; the unique index catches another signup taking it meanwhile.
-    if (e && e.code === '23505' && /uq_prime_pincode_category/.test(String(e.constraint || e.message))) {
-      return res.status(409).json({ status: 'false', code: 'PRIME_SLOT_TAKEN', message: 'Another partner just took this category for this pincode. Choose another category.' });
-    }
-    throw e;
-  }
+  const account = await db.tx(DB, async (t) => {
+    // The member's shop for this business type (one per type; each has its own password).
+    const acct = await ensurePartnerAccount(m, t, type.name);
+    await t.query(
+      `UPDATE portal_login
+       SET password = @pw, phone = @phone, emailid = @email,
+           active = true, isactive = true, ismerchantpanelaccepted = 1
+       WHERE plid = @plid`,
+      { plid: acct.plid, pw: encPw, phone: mPhone, email: mEmail }
+    );
+    await t.query(
+      `UPDATE portal_master
+       SET isverified = 1, active = true,
+           mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
+           comemailid = COALESCE(NULLIF(@email, ''), comemailid)
+       WHERE pmid = @pmid`,
+      { pmid: acct.pmid, phone: mPhone, email: mEmail }
+    );
+    return acct;
+  });
 
   const session = await createSession({
     userType: 'merchant',
@@ -828,7 +708,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
 
   res.json({
     status: 'true',
-    message: 'Business account activated!',
+    message: `${type.name} shop registered! Sign in with your Affiliate ID and this partner password.`,
+    businessType: type.name,
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
@@ -846,8 +727,6 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       role: 'owner',
       isVerified: 1,
       canAddProducts: subState.canAddProducts,
-      businessType,
-      isPrime: Boolean(prime),
     },
     subscription: subState,
   });
@@ -921,6 +800,7 @@ router.post('/api/member/change-partner-password', auth, requireType('member'), 
   res.json({ status: 'true', message: 'Partner account password updated successfully.' });
 }));
 
+
 router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { email, loginId, password } = req.body || {};
@@ -929,39 +809,42 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
     return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
   }
 
-  let user = await db.queryOne(
-    DB,
-    `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+  // A member can hold one shop per business type (same affiliate id, a password each): the chosen type picks the shop.
+  const businessType = String(req.body?.businessType || '').trim();
+  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
             pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
      FROM portal_login pl
      LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-     WHERE lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id
-     LIMIT 1`,
-    { id: identifier }
-  );
-
-  if (!user) {
-    // Member must have activated & verified their Partner Business Account via /merchant-signup
-    const member = await db.queryOne(
-      'affiliate',
-      `SELECT mm.regno, mm.loginid, mm.username, mm.active, mm.status, ml.password
-       FROM dbo.member_master mm
-       JOIN dbo.member_login ml ON ml.regno = mm.regno
-       WHERE lower(mm.loginid) = lower(@id)
-          OR lower(COALESCE(mm.username, '')) = lower(@id)
-          OR lower(COALESCE(mm.emailid, '')) = lower(@id)
-          OR mm.mobile = @id
-       LIMIT 1`,
-      { id: identifier }
-    );
-    if (member) {
+     WHERE ${where}
+     LIMIT 1`;
+  let user = null;
+  const typedMember = businessType ? await findAffiliateMember(identifier) : null;
+  if (typedMember) {
+    const shop = await findPartnerAccount(typedMember, null, businessType);
+    if (!shop || !shop.activated) {
       return res.status(403).json({
         status: 'false',
         code: 'PARTNER_NOT_ACTIVATED',
-        affiliateId: member.loginid || member.username,
-        message: 'Partner account is not activated yet. Please verify your Affiliate ID and OTP to activate.',
+        affiliateId: memberLoginId(typedMember),
+        businessType,
+        message: `No ${businessType} shop is registered for ${memberLoginId(typedMember)} yet. Use Register Shop and choose ${businessType}.`,
       });
     }
+    user = await db.queryOne(DB, userSql('pl.plid = @plid'), { plid: shop.plid });
+  } else {
+    user = await db.queryOne(
+      DB,
+      userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id'),
+      { id: identifier }
+    );
+  }
+
+  if (!user && await findAffiliateMember(identifier)) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'PARTNER_NOT_ACTIVATED',
+      message: 'No shop registered for this Affiliate ID yet. Use Register Shop to create your partner login.',
+    });
   }
 
   if (!user) {
@@ -973,7 +856,7 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
       status: 'false',
       code: 'PARTNER_NOT_ACTIVATED',
       affiliateId: user.loginid,
-      message: 'Partner account is not verified yet. Please complete OTP verification to activate.',
+      message: 'Your shop is not registered yet. Use Register Shop (Affiliate ID + email OTP) to set your partner password.',
     });
   }
 
@@ -1106,9 +989,23 @@ async function getWalletBalances(pmid) {
 router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
+  const { packageType, isPrime } = await partnerPackageScope(pmid);
+  // Prime Seller packages are paid through admin approval (not the wallet), so they are listed to view only.
+  const primeApplication = await getPartnerPrimeApplication(pmid);
+  const showPrime = isPrime || Boolean(primeApplication);
+  const primePackages = showPrime
+    ? await db.query(
+      DB,
+      `SELECT p.id, p.code, p.name, p.description, p.price, p.offer_price, p.offer_ends_at, p.duration_days, p.bonus_days, p.features_json,
+              ${packageOfferProjection('p')}
+       FROM dbo.commerza_prime_packages p WHERE p.is_active = true ORDER BY p.sort_order, p.id`
+    )
+    : [];
   const [packages, subState, balances] = await Promise.all([
-    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')}
-                  FROM commerza_packages p WHERE p.is_active = true ORDER BY p.sort_order ASC, p.id ASC`),
+    showPrime ? [] : db.query(DB, `SELECT p.*, ${packageOfferProjection('p')}
+                  FROM commerza_packages p
+                  WHERE p.is_active = true AND (@type::text IS NULL OR lower(p.package_type) = lower(@type))
+                  ORDER BY p.sort_order ASC, p.id ASC`, { type: packageType }),
     getPartnerSubscriptionState(pmid),
     getWalletBalances(pmid),
   ]);
@@ -1127,7 +1024,15 @@ router.get('/api/partner/packages', ...guard, asyncHandler(async (req, res) => {
     return { ...pkg, price, regular_price: regularPrice, isCurrent, isUpgrade, currentPlanPrice, payableAmount };
   });
 
-  res.json({ status: 'true', packages: enriched, topupBalance: balances.topupBalance, currentPlanPrice });
+  res.json({
+    status: 'true',
+    packages: enriched,
+    packageType,
+    isPrimeSeller: showPrime,
+    primePackages,
+    primeApplication,
+    topupBalance: balances.topupBalance, currentPlanPrice
+  });
 }));
 
 router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler(async (req, res) => {
@@ -1145,6 +1050,13 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
     { id: parseInt(packageId, 10) }
   );
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const { packageType, isPrime } = await partnerPackageScope(pmid);
+  if (isPrime || await getPartnerPrimeApplication(pmid)) {
+    return res.status(400).json({ status: 'false', message: 'Prime Sellers use Prime Seller packages, which Commerza activates when your payment is recorded.' });
+  }
+  if (packageType && String(pkg.package_type || '').toLowerCase() !== packageType.toLowerCase()) {
+    return res.status(400).json({ status: 'false', message: `This package is for ${pkg.package_type} partners. Choose a ${packageType} package.` });
+  }
 
   const [subState, balances] = await Promise.all([
     getPartnerSubscriptionState(pmid),
@@ -1158,11 +1070,17 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
   const currentPlanPrice = subState.activeSubscription
     ? Number(subState.activeSubscription.amount_expected || subState.activeSubscription.amount_paid || 0)
     : 0;
+  const currentPlanListPrice = subState.activeSubscription
+    ? Number(subState.activeSubscription.list_price || subState.activeSubscription.amount_expected || subState.activeSubscription.amount_paid || 0)
+    : 0;
   const packagePrice = Number(pkg.current_price || 0);
   const isUpgrade = Boolean(subState.activeSubscription) && packagePrice > currentPlanPrice;
   const payable = subState.activeSubscription
     ? Math.max(0, Number((packagePrice - currentPlanPrice).toFixed(2)))
     : packagePrice;
+  const commissionBaseAmount = isUpgrade
+    ? Math.max(0, Number((Number(pkg.price || 0) - currentPlanListPrice).toFixed(2)))
+    : Number(pkg.price || 0);
 
   if (balances.topupBalance < payable) {
     const shortfall = Number((payable - balances.topupBalance).toFixed(2));
@@ -1173,7 +1091,31 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
     });
   }
 
-  const sub = await db.tx(DB, async (t) => {
+  if (subState.latestSubscription?.status === 'pending') {
+    return res.status(409).json({
+      status: 'false',
+      message: `Your ${subState.latestSubscription.package_name} request is waiting for admin approval. You can buy another plan once it is approved or rejected.`,
+    });
+  }
+
+  // The amount is taken from the Top-Up Wallet now and held. The request waits for admin approval: approval
+  // activates the plan and pays the referral commission; rejection refunds the amount to the Top-Up Wallet
+  // (PATCH /api/admin/subscriptions/:id/review).
+  const outcome = await db.tx(DB, async (t) => {
+    // One purchase at a time per partner, so two clicks cannot both pass the pending and balance checks.
+    await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `partner_pkg_purchase_${pmid}` });
+    const pending = await t.scalar(
+      "SELECT 1 FROM commerza_partner_subscriptions WHERE pmid = @pmid AND status = 'pending' LIMIT 1",
+      { pmid }
+    );
+    if (pending) return { error: 'You already have a package request waiting for admin approval.' };
+    const balance = Number(await t.scalar(
+      `SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(12,2)
+       FROM commerza_partner_wallet_tx WHERE pmid = @pmid AND wallet_type = 'topup'`,
+      { pmid }
+    ));
+    if (balance < payable) return { error: `Insufficient Top-Up Wallet balance (Payable: ₹${payable}, Balance: ₹${balance}).` };
+
     if (payable > 0) {
       await t.query(
         `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, status)
@@ -1182,8 +1124,8 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
           pmid,
           amt: payable,
           desc: isUpgrade
-            ? `Upgraded to ${pkg.name} (Plan ₹${packagePrice} - Previous ₹${currentPlanPrice})`
-            : `Purchased ${pkg.name}`,
+            ? `Upgrade to ${pkg.name} (Plan ₹${packagePrice} - Previous ₹${currentPlanPrice}), awaiting approval`
+            : `${pkg.name} purchase, awaiting approval`,
         }
       );
     }
@@ -1193,14 +1135,14 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
          pmid, package_id, package_name, duration_days, bonus_days, effective_days,
          max_products, local_delivery_allowed, shiprocket_allowed, features_json,
          list_price, offer_price, offer_started_at, offer_ends_at,
-         amount_expected, amount_paid,
-         payment_method, transaction_ref, notes, status, verified_by, starts_at, expires_at
+         amount_expected, amount_paid, commission_base_amount,
+         payment_method, transaction_ref, notes, status
        ) VALUES (
          @pmid, @pkgId, @pkgName, @days, @bonusDays, @effectiveDays,
          @maxProducts, @local, @sr, @features::jsonb,
          @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt,
-         @expected, @paid,
-         'topup_wallet', @ref, @notes, 'approved', 'wallet_auto', NOW(), NOW() + (@effectiveDays || ' days')::interval
+         @expected, @paid, @commissionBase,
+         'topup_wallet', @ref, @notes, 'pending'
        ) RETURNING *`,
       {
         pmid,
@@ -1219,51 +1161,20 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
         offerEndsAt: pkg.offer_active ? pkg.offer_ends_at : null,
         expected: packagePrice,
         paid: payable,
+        commissionBase: commissionBaseAmount,
         ref: `WALLET-${Date.now()}`,
-        notes: isUpgrade ? `Upgraded from ₹${currentPlanPrice} plan` : 'Purchased via Top-Up Wallet',
+        notes: isUpgrade ? `Upgrade from ₹${currentPlanPrice} plan via Top-Up Wallet` : 'Purchased via Top-Up Wallet',
       }
     );
-
-    await t.query('UPDATE portal_master SET isverified = 1, active = true WHERE pmid = @pmid', { pmid });
-    await t.query(
-      `INSERT INTO commerza_shop_delivery_settings (pmid, delivery_verified)
-       VALUES (@pmid, true)
-       ON CONFLICT (pmid) DO UPDATE SET delivery_verified = true, updated_at = NOW()`,
-      { pmid }
-    );
-
-    // Credit 10% referral bonus on actual payable amount if referred
-    if (payable > 0) {
-      const loginRow = await t.queryOne('SELECT intro_plid FROM portal_login WHERE pmid = @pmid LIMIT 1', { pmid });
-      if (loginRow?.intro_plid) {
-        const referrer = await t.queryOne('SELECT pmid FROM portal_login WHERE plid = @plid LIMIT 1', { plid: loginRow.intro_plid });
-        if (referrer?.pmid && Number(referrer.pmid) !== pmid) {
-          const bonus = Number((payable * 0.10).toFixed(2));
-          if (bonus > 0) {
-            await t.query(
-              `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, source_pmid, description, status)
-               VALUES (@refPmid, 'income', 'credit', 'referral_bonus', @bonus, @srcPmid, @desc, 'completed')`,
-              {
-                refPmid: referrer.pmid,
-                bonus,
-                srcPmid: pmid,
-                desc: `10% referral bonus for ${pkg.name} (Shop #${pmid})`,
-              }
-            );
-          }
-        }
-      }
-    }
-
-    return row;
+    return { row };
   });
+  if (outcome.error) return res.status(409).json({ status: 'false', message: outcome.error });
+  const sub = outcome.row;
 
   const nextBalances = await getWalletBalances(pmid);
   res.status(201).json({
     status: 'true',
-    message: isUpgrade
-      ? `Upgraded to ${pkg.name} for ₹${payable}! Remaining wallet balance: ₹${nextBalances.topupBalance}`
-      : `${pkg.name} activated! Remaining wallet balance: ₹${nextBalances.topupBalance}`,
+    message: `${isUpgrade ? 'Upgrade' : 'Purchase'} request for ${pkg.name} sent for admin approval. ₹${payable} is held from your Top-Up Wallet and refunded if the request is rejected. Remaining balance: ₹${nextBalances.topupBalance}`,
     subscription: sub,
     topupBalance: nextBalances.topupBalance,
   });
@@ -1614,7 +1525,7 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     db.queryOne(DB, 'SELECT * FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1', { pmid }).catch(() => null),
   ]);
   const kycRow = mm
-    ? await db.queryOne('affiliate', 'SELECT * FROM public.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
+    ? await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
     : null;
 
   const allSt = Number(kycRow?.allstatus || 0);
@@ -1630,17 +1541,17 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     status: 'true',
     linkedMember: mm
       ? {
-          regno: Number(mm.regno),
-          loginid: mm.loginid || `CG${mm.regno}`,
-          fullname: [mm.fname, mm.lname].filter(Boolean).join(' ').trim(),
-          mobile: mm.mobile || '',
-          emailid: mm.emailid || '',
-          address: mm.address || '',
-          cityname: mm.cityname || '',
-          statename: mm.statename || '',
-          pincode: mm.pincode || '',
-          dob: mm.dob || null,
-        }
+        regno: Number(mm.regno),
+        loginid: mm.loginid || `CG${mm.regno}`,
+        fullname: [mm.fname, mm.lname].filter(Boolean).join(' ').trim(),
+        mobile: mm.mobile || '',
+        emailid: mm.emailid || '',
+        address: mm.address || '',
+        cityname: mm.cityname || '',
+        statename: mm.statename || '',
+        pincode: mm.pincode || '',
+        dob: mm.dob || null,
+      }
       : null,
     kyc: {
       kyc_status: kycStatus,
@@ -1713,11 +1624,11 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       }
     );
 
-    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM public.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
+    const existingKyc = await db.queryOne('affiliate', 'SELECT mkdid FROM dbo.tbl_member_kyc_details WHERE regno = @regno LIMIT 1', { regno }).catch(() => null);
     if (existingKyc) {
       await db.exec(
         'affiliate',
-        `UPDATE public.tbl_member_kyc_details
+        `UPDATE dbo.tbl_member_kyc_details
          SET idfruntimgtype = 2,
              idfruntimgno = @passportNo,
              pcidtype = 1,
@@ -1759,10 +1670,10 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
         }
       );
     } else {
-      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM public.tbl_member_kyc_details').catch(() => 1);
+      const nextMkd = await db.scalar('affiliate', 'SELECT COALESCE(MAX(mkdid), 0) + 1 FROM dbo.tbl_member_kyc_details').catch(() => 1);
       await db.exec(
         'affiliate',
-        `INSERT INTO public.tbl_member_kyc_details
+        `INSERT INTO dbo.tbl_member_kyc_details
            (mkdid, regno, idfruntimgtype, idfruntimgno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, fruntimg, backimg, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
          VALUES
            (@mkdid, @regno, 2, @passportNo, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @fruntimg, @backimg, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,
@@ -1973,13 +1884,23 @@ async function getCatalogMetaForCategory(catid) {
 
   const defaultSizeCode = (sizes.find((s) => s.is_default) || sizes[0])?.code || '';
 
-  const attributes = await db.query(
-    DB,
-    `SELECT * FROM commerza_category_attributes
-     WHERE is_active = true AND (catid = 0 OR catid = @cid)
-     ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, sort_order ASC, id ASC`,
-    { cid }
-  );
+  const [attributes, brands] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT * FROM commerza_category_attributes
+       WHERE is_active = true AND (catid = 0 OR catid = @cid)
+       ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, sort_order ASC, id ASC`,
+      { cid }
+    ),
+    db.query(
+      DB,
+      `SELECT id, catid, name, slug, logo_url
+       FROM dbo.commerza_brands
+       WHERE is_active = true AND (catid = 0 OR catid = @cid)
+       ORDER BY CASE WHEN catid = @cid THEN 0 ELSE 1 END, name ASC`,
+      { cid }
+    ),
+  ]);
 
   return {
     units,
@@ -1987,6 +1908,7 @@ async function getCatalogMetaForCategory(catid) {
     sizes,
     defaultSizeCode,
     attributes,
+    brands,
     restrictedToCategory: mappedUnits.length > 0,
     sizesRestrictedToCategory: mappedSizes.length > 0,
   };
@@ -2028,6 +1950,47 @@ router.get('/api/partner/catalog-meta', ...guard, asyncHandler(async (req, res) 
   const catid = parseInt(req.query.catid || 0, 10) || 0;
   const meta = await getCatalogMetaForCategory(catid);
   res.json({ status: 'true', catid, ...meta });
+}));
+
+router.get('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.query.catid || 0, 10) || 0;
+  const brands = await db.query(
+    DB,
+    `SELECT id, catid, name, slug, logo_url
+     FROM dbo.commerza_brands
+     WHERE is_active = true AND (@catid = 0 OR catid = 0 OR catid = @catid)
+     ORDER BY CASE WHEN catid = @catid THEN 0 ELSE 1 END, name ASC`,
+    { catid }
+  );
+  res.json({ status: 'true', brands });
+}));
+
+router.post('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.body?.catid || 0, 10) || 0;
+  const name = String(req.body?.name || '').trim();
+  const logoUrl = String(req.body?.logoUrl || '').trim();
+  if (!name || name.length < 2) {
+    return res.status(400).json({ status: 'false', message: 'Brand name (min 2 chars) is required' });
+  }
+  const existing = await db.queryOne(
+    DB,
+    'SELECT id, catid, name, slug, logo_url FROM dbo.commerza_brands WHERE catid = @catid AND lower(name) = lower(@name) LIMIT 1',
+    { catid, name }
+  );
+  if (existing) {
+    return res.json({ status: 'true', brand: existing, message: 'Brand already exists under this category' });
+  }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const brand = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_brands (catid, name, slug, logo_url)
+     VALUES (@catid, @name, @slug, @logoUrl)
+     RETURNING id, catid, name, slug, logo_url`,
+    { catid, name, slug, logoUrl }
+  );
+  res.status(201).json({ status: 'true', brand, message: `Added brand "${name}"` });
 }));
 
 router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
@@ -2099,7 +2062,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   const products = await db.query(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode,
-            mp.catid, mp.subcategoryid, pc.gmid, gm.groupname, pc.catname, sc.scatname,
+            mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname, pc.gmid, gm.groupname, pc.catname, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures,
             mp.minorderqty, mp.maxorderqty, mp.createddate, mp.modifydate,
             sp.qty, sp.unit, sp.color, sp.color_hex, sp.size, sp.stockin, sp.stockout, sp.stocknet,
@@ -2114,12 +2077,22 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(NULLIF(sp.hsn, ''), pm_meta.hsn_code) AS hsn_code,
             COALESCE(pm_meta.discount_type, 'percentage') AS discount_type,
             COALESCE(pm_meta.discount_value, sp.discountpercentage, 0) AS discount_value,
+            COALESCE(pm_meta.manufacture_date, '') AS manufacture_date,
+            COALESCE(pm_meta.expiry_date, '') AS expiry_date,
+            COALESCE(pm_meta.batch_no, '') AS batch_no,
+            COALESCE(pm_meta.shelf_life, '') AS shelf_life,
+            COALESCE(pm_meta.country_of_origin, '') AS country_of_origin,
+            COALESCE(pm_meta.warranty_period, '') AS warranty_period,
+            COALESCE(pm_meta.model_name, '') AS model_name,
+            COALESCE(pm_meta.model_number, '') AS model_number,
+            COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
      LEFT JOIN tbl_categorygroupmaster gm ON gm.gmid = pc.gmid
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
      WHERE ${where}
      ORDER BY mp.mprid DESC, sp.sprid DESC
@@ -2229,8 +2202,11 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   );
 
   await t.query(
-    `INSERT INTO commerza_product_meta (sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value)
-     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal)`,
+    `INSERT INTO commerza_product_meta (
+       sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
+       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box
+     )
+     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box)`,
     {
       sprid: nextSprid,
       pmid,
@@ -2241,6 +2217,15 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       hsn: String(v.hsnCode || ''),
       dType: discountType,
       dVal: discountValue,
+      mfgDate: String(v.manufactureDate || ''),
+      expDate: String(v.expiryDate || ''),
+      batchNo: String(v.batchNo || ''),
+      shelfLife: String(v.shelfLife || ''),
+      origin: String(v.countryOfOrigin || ''),
+      warranty: String(v.warrantyPeriod || ''),
+      modelName: String(v.modelName || ''),
+      modelNo: String(v.modelNumber || ''),
+      box: String(v.whatsInBox || ''),
     }
   );
 
@@ -2293,6 +2278,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
     const productCode = b.productCode || `CMZ-${pmid}-${nextMprid}`;
     const catid = parseInt(b.catid || 1, 10);
     const subcatid = parseInt(b.subcatid || 0, 10);
+    const brandid = parseInt(b.brandid || 0, 10) || 0;
 
     await t.query(
       `INSERT INTO ims_masterproduct (
@@ -2300,7 +2286,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
          shotdescription, fulldescription, minorderqty, maxorderqty, paymode,
          companyid, branchid, createddate, modifydate, catid, keyfeatures
        ) VALUES (
-         @mprid, @productCode, @catid, @subcatid, 0, @title,
+         @mprid, @productCode, @catid, @subcatid, @brandid, @title,
          @shortDesc, @fullDesc, @minQty, @maxQty, 'ALL',
          @pmid, @plid, NOW(), NOW(), @catid, @keyFeatures
        )`,
@@ -2309,6 +2295,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
         productCode,
         catid,
         subcatid,
+        brandid,
         title: String(b.productTitle).trim(),
         shortDesc: String(b.shortDescription || ''),
         fullDesc: String(b.fullDescription || ''),
@@ -2408,6 +2395,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
            catid = COALESCE(@catid, catid),
            maincategoryid = COALESCE(@catid, maincategoryid),
            subcategoryid = COALESCE(@subcatid, subcategoryid),
+           brandid = COALESCE(@brandid, brandid),
            shotdescription = COALESCE(@shortDesc, shotdescription),
            fulldescription = COALESCE(@fullDesc, fulldescription),
            keyfeatures = COALESCE(@keyFeatures, keyfeatures),
@@ -2418,6 +2406,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         title: b.productTitle ?? null,
         catid: b.catid !== undefined ? parseInt(b.catid, 10) : null,
         subcatid: b.subcatid !== undefined ? parseInt(b.subcatid, 10) : null,
+        brandid: b.brandid !== undefined ? (parseInt(b.brandid, 10) || 0) : null,
         shortDesc: b.shortDescription ?? null,
         fullDesc: b.fullDescription ?? null,
         keyFeatures: b.keyFeatures ?? null,
@@ -2494,13 +2483,26 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     }
 
     await t.query(
-      `INSERT INTO commerza_product_meta (sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark, updated_at)
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', NOW())
+      `INSERT INTO commerza_product_meta (
+         sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
+         manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
+         updated_at
+       )
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box, NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
          breadth_cm = COALESCE(@br, commerza_product_meta.breadth_cm),
          height_cm = COALESCE(@h, commerza_product_meta.height_cm),
+         manufacture_date = COALESCE(@mfgDate, commerza_product_meta.manufacture_date),
+         expiry_date = COALESCE(@expDate, commerza_product_meta.expiry_date),
+         batch_no = COALESCE(@batchNo, commerza_product_meta.batch_no),
+         shelf_life = COALESCE(@shelfLife, commerza_product_meta.shelf_life),
+         country_of_origin = COALESCE(@origin, commerza_product_meta.country_of_origin),
+         warranty_period = COALESCE(@warranty, commerza_product_meta.warranty_period),
+         model_name = COALESCE(@modelName, commerza_product_meta.model_name),
+         model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
+         whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
          reject_remark = '',
          updated_at = NOW()`,
@@ -2512,6 +2514,15 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         br: b.breadthCm !== undefined ? Number(b.breadthCm) : 15,
         h: b.heightCm !== undefined ? Number(b.heightCm) : 10,
         hsn: b.hsnCode ?? '',
+        mfgDate: b.manufactureDate ?? '',
+        expDate: b.expiryDate ?? '',
+        batchNo: b.batchNo ?? '',
+        shelfLife: b.shelfLife ?? '',
+        origin: b.countryOfOrigin ?? '',
+        warranty: b.warrantyPeriod ?? '',
+        modelName: b.modelName ?? '',
+        modelNo: b.modelNumber ?? '',
+        box: b.whatsInBox ?? '',
       }
     );
   });
@@ -2662,21 +2673,21 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
 
   const targetRows = scope === 'product'
     ? await db.query(
-        DB,
-        `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      DB,
+      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
          WHERE mp.mprid = @mprid AND mp.companyid = @pmid`,
-        { mprid: parseInt(mprid, 10) || 0, pmid }
-      )
+      { mprid: parseInt(mprid, 10) || 0, pmid }
+    )
     : await db.query(
-        DB,
-        `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      DB,
+      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
          WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
-        { sprid: parseInt(sprid, 10) || 0, pmid }
-      );
+      { sprid: parseInt(sprid, 10) || 0, pmid }
+    );
 
   if (targetRows.length === 0) {
     return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
@@ -2715,23 +2726,23 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
 
   const updated = scope === 'product'
     ? await db.exec(
-        DB,
-        `UPDATE ims_subproduct sp
+      DB,
+      `UPDATE ims_subproduct sp
          SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
              offer_start_at = NULL, offer_end_at = NULL
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND mp.mprid = @mprid AND mp.companyid = @pmid`,
-        { mprid: parseInt(mprid, 10) || 0, pmid }
-      )
+      { mprid: parseInt(mprid, 10) || 0, pmid }
+    )
     : await db.exec(
-        DB,
-        `UPDATE ims_subproduct sp
+      DB,
+      `UPDATE ims_subproduct sp
          SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
              offer_start_at = NULL, offer_end_at = NULL
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
-        { sprid: parseInt(sprid, 10) || 0, pmid }
-      );
+      { sprid: parseInt(sprid, 10) || 0, pmid }
+    );
 
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
   res.json({ status: 'true', message: 'Special offer removed' });
@@ -2873,6 +2884,14 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       await routeOrderToTerritoryFranchise(row, storeQuote).catch((e) =>
         console.error('routeOrderToTerritoryFranchise:', e.message)
       );
+      emitShopOrderEvent(pmid, 'new_order', {
+        id: row.id,
+        orderNumber: row.order_number,
+        customerName: row.customer_name,
+        totalAmount: Number(row.total_amount || 0),
+        deliveryMethod: row.delivery_method,
+        createdAt: row.created_at,
+      });
     }
     createdOrders.push({
       ...row,
@@ -2969,6 +2988,50 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
 }));
 
 // ---- Orders & Fulfillment ------------------------------------------------------------------
+router.get('/api/partner/orders/stream', asyncHandler(async (req, res) => {
+  const rawToken = String(req.query.token || (req.headers.authorization || '').replace(/^Bearer\s+/i, '')).trim();
+  if (!rawToken) return res.status(401).json({ status: 'false', message: 'Missing auth token' });
+  let decoded;
+  try {
+    decoded = jwt.verify(rawToken, config.jwt.secret);
+  } catch {
+    return res.status(401).json({ status: 'false', message: 'Invalid or expired token' });
+  }
+  if (!decoded || decoded.userType !== 'merchant' || !decoded.pmid) {
+    return res.status(403).json({ status: 'false', message: 'Merchant access required' });
+  }
+  const pmid = Number(decoded.pmid);
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ pmid, connectedAt: new Date().toISOString() })}\n\n`);
+
+  if (!shopOrderStreams.has(pmid)) shopOrderStreams.set(pmid, new Set());
+  const subs = shopOrderStreams.get(pmid);
+  subs.add(res);
+
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    subs.delete(res);
+    if (subs.size === 0) shopOrderStreams.delete(pmid);
+  });
+}));
+
+router.get('/api/partner/orders/pending-count', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const pendingCount = Number(
+    await db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }) || 0
+  );
+  res.json({ status: 'true', pendingCount });
+}));
+
 router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -2987,7 +3050,10 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   }
 
   const params = { pmid, status, deliveryMethod, q: `%${search}%`, limit, offset };
-  const total = Number(await db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o WHERE ${where}`, params) || 0);
+  const [total, pendingCount] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o WHERE ${where}`, params),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }),
+  ]);
 
   const orders = await db.query(
     DB,
@@ -3010,7 +3076,166 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     orders,
-    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    pendingCount: Number(pendingCount || 0),
+    pagination: { page, limit, total: Number(total || 0), totalPages: Math.max(1, Math.ceil(Number(total || 0) / limit)) },
+  });
+}));
+
+router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const method = String(req.body?.deliveryMethod || '').trim().toLowerCase();
+  if (!['local', 'shiprocket'].includes(method)) {
+    return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
+  }
+
+  const existing = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (['cancelled', 'delivered'].includes(String(existing.fulfillment_status || '').toLowerCase())) {
+    return res.status(400).json({ status: 'false', message: `Cannot approve an order that is already ${existing.fulfillment_status}` });
+  }
+
+  let rider = null;
+  const deliveryUserId = req.body?.deliveryUserId ? parseInt(req.body.deliveryUserId, 10) : null;
+  if (method === 'local' && deliveryUserId) {
+    rider = await db.queryOne(
+      DB,
+      `SELECT id, full_name, phone, is_active
+       FROM commerza_partner_staff
+       WHERE id = @uid AND pmid = @pmid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
+      { uid: deliveryUserId, pmid }
+    );
+    if (!rider) return res.status(404).json({ status: 'false', message: 'Selected delivery boy not found for this shop' });
+    if (!rider.is_active) return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
+  }
+
+  const nextStatus = existing.fulfillment_status === 'pending' ? 'accepted' : existing.fulfillment_status;
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE commerza_orders
+     SET delivery_method = @method,
+         fulfillment_status = @nextStatus,
+         assigned_delivery_user_id = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @uid ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_delivery_user_id END END,
+         assigned_delivery_name = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderName ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_name END END,
+         assigned_delivery_phone = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderPhone ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_phone END END,
+         assigned_at = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN NOW() ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_at END END,
+         updated_at = NOW()
+     WHERE id = @id AND pmid = @pmid
+     RETURNING *`,
+    {
+      id,
+      pmid,
+      method,
+      nextStatus,
+      uid: rider ? rider.id : null,
+      riderName: rider ? rider.full_name : '',
+      riderPhone: rider ? (rider.phone || '') : '',
+    }
+  );
+
+  let shiprocketBooked = false;
+  let shiprocketWarning = '';
+  let awbCode = null;
+  let courierName = null;
+
+  if (method === 'local') {
+    if (!rider) {
+      await notifyNearbyDeliveryBoys(updated).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
+    }
+    orderEmails.notifyOrderStatus(id, updated.fulfillment_status, rider ? { riderName: rider.full_name, riderPhone: rider.phone || '', force: true } : {});
+  } else if (method === 'shiprocket') {
+    if (req.body?.bookShiprocket && shiprocket.isConfigured()) {
+      const settings = await db.queryOne(DB, 'SELECT * FROM commerza_shop_delivery_settings WHERE pmid = @pmid', { pmid });
+      const items = Array.isArray(updated.items_json) ? updated.items_json : [];
+      const srPayload = {
+        order_id: updated.order_number,
+        order_date: new Date(updated.created_at).toISOString().slice(0, 16).replace('T', ' '),
+        pickup_location: settings?.shiprocket_pickup_location || 'Primary',
+        billing_customer_name: updated.customer_name || 'Customer',
+        billing_last_name: '',
+        billing_address: updated.delivery_address || 'NA',
+        billing_city: 'City',
+        billing_pincode: updated.delivery_pincode || '110001',
+        billing_state: 'State',
+        billing_country: 'India',
+        billing_email: updated.customer_email || 'customer@commerzaa.com',
+        billing_phone: updated.customer_phone || '9999999999',
+        shipping_is_billing: true,
+        order_items: items.length
+          ? items.map((it) => ({
+            name: it.title || it.name || 'Product',
+            sku: it.sku || `SKU-${it.sprid || 1}`,
+            units: it.qty || it.quantity || 1,
+            selling_price: it.price || updated.total_amount,
+          }))
+          : [{ name: 'Marketplace Order', sku: updated.order_number, units: 1, selling_price: updated.total_amount }],
+        payment_method: updated.payment_status === 'paid' ? 'Prepaid' : 'COD',
+        sub_total: Number(updated.total_amount),
+        length: Number(req.body?.lengthCm || settings?.default_length_cm || 15),
+        breadth: Number(req.body?.breadthCm || settings?.default_breadth_cm || 15),
+        height: Number(req.body?.heightCm || settings?.default_height_cm || 10),
+        weight: Number(req.body?.weightKg || settings?.default_weight_kg || 0.5),
+      };
+      try {
+        const srRes = await shiprocket.createAdhocOrder(srPayload);
+        let awbData = null;
+        if (srRes.shipment_id) {
+          try { awbData = await shiprocket.assignAwb(srRes.shipment_id); } catch (_) { /* optional */ }
+        }
+        awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
+        courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
+        await db.query(
+          DB,
+          `INSERT INTO commerza_shipments (
+             order_id, pmid, provider, shiprocket_order_id, shiprocket_shipment_id,
+             awb_code, courier_name, tracking_url, status, raw_payload
+           ) VALUES (
+             @oid, @pmid, 'shiprocket', @srOid, @srSid, @awb, @courier, @trackUrl, @status, @raw::jsonb
+           )`,
+          {
+            oid: updated.id,
+            pmid,
+            srOid: srRes.order_id ? String(srRes.order_id) : null,
+            srSid: srRes.shipment_id ? String(srRes.shipment_id) : null,
+            awb: awbCode,
+            courier: courierName,
+            trackUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : null,
+            status: srRes.status || 'booked',
+            raw: JSON.stringify({ order: srRes, awb: awbData }),
+          }
+        );
+        await db.query(DB, `UPDATE commerza_orders SET fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`, { oid: updated.id });
+        shiprocketBooked = true;
+        orderEmails.notifyOrderStatus(id, 'shipped', {
+          awbCode,
+          courierName,
+          trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
+        });
+      } catch (srErr) {
+        shiprocketWarning = srErr?.message || 'Approved for courier dispatch, but Shiprocket booking failed.';
+        orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+      }
+    } else {
+      if (req.body?.bookShiprocket && !shiprocket.isConfigured()) {
+        shiprocketWarning = 'Order approved for Courier/Shiprocket, but Shiprocket API credentials are not configured in backend .env.';
+      }
+      orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+    }
+  }
+
+  emitShopOrderEvent(pmid, 'order_updated', { id: updated.id, fulfillmentStatus: updated.fulfillment_status, deliveryMethod: method });
+
+  res.json({
+    status: 'true',
+    message: method === 'local'
+      ? (rider ? `Order approved for Local Delivery (${rider.full_name})` : 'Order approved for Local Delivery & nearby riders notified')
+      : (shiprocketBooked ? `Order approved & Shiprocket booked${awbCode ? ` (AWB: ${awbCode})` : ''}` : 'Order approved for Courier / Shiprocket dispatch'),
+    order: updated,
+    shiprocketBooked,
+    shiprocketWarning,
+    awbCode,
+    courierName,
   });
 }));
 
@@ -3102,7 +3327,7 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     await require('../lib/referralCashback').settleReferralCashback(id);
   }
   if (method === 'local') {
-    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
   orderEmails.notifyOrderStatus(id, updatedOrder.fulfillment_status);
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
@@ -3127,7 +3352,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
   orderEmails.notifyOrderStatus(id, status);
   if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
-    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => {});
+    await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
   res.json({ status: 'true', message: 'Order status updated', statusValue: status });
 }));

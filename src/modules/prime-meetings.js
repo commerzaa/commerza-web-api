@@ -52,13 +52,15 @@ const { adminAccess } = require('../lib/adminAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { checkText, firstError } = require('../lib/validators');
 const P = require('../lib/primeMeetings');
+const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
+const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 
 const router = express.Router();
 const DB = P.DB;
 
 const franchiseGuard = [auth, requireType('franchise')];
-const partnerGuard = [auth, requireType('merchant')];
+const partnerGuard = [auth, requireType('merchant'), partnerMenuAccess];
 const adminGuard = [auth, requireType('admin'), adminAccess];
 
 const bad = (res, message, code) => res.status(400).json({ status: 'false', message, ...(code ? { code } : {}) });
@@ -860,16 +862,17 @@ async function approveWithPayment(kind, req, res, row, { pincode = null, accessI
     if (!primePackage) { bad(res, 'Select an active Prime Seller package'); return null; }
   }
   const by = adminName(req);
+  let paymentId = null;
   try {
     await db.tx(DB, async (t) => {
-      await t.query(
+      const payment = await t.queryOne(
         `INSERT INTO commerza_prime_payments (
            pmid, amount, payment_mode, reference_no, paid_on, notes, collected_by, purpose, access_id, pincode, package_id,
            list_price, offer_price, offer_started_at, offer_ends_at
          ) VALUES (
            @pmid, @amount, @mode, @referenceNo, @paidOn::date, @notes, @by, @purpose, @accessId, @pincode, @packageId,
            @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt
-         )`,
+         ) RETURNING id`,
         {
           pmid: row.pmid, by, purpose: REVIEWS[kind].purpose, accessId, pincode, packageId: primePackage?.id || null,
           listPrice: primePackage ? Number(primePackage.price) : null,
@@ -878,13 +881,14 @@ async function approveWithPayment(kind, req, res, row, { pincode = null, accessI
           offerEndsAt: primePackage?.offer_active ? primePackage.offer_ends_at : null,
           ...values,
         });
+      paymentId = payment.id;
       await t.query(setReviewSql(kind), { status: 'approved', reason: '', by, key: row[REVIEWS[kind].key] });
       if (kind === 'registration') {
         await t.query(
           `UPDATE commerza_partner_prime
            SET package_id = @packageId, starts_at = NOW(), bonus_days = @bonusDays,
                effective_days = @effectiveDays, features_json = @features::jsonb,
-               expires_at = NOW() + (@effectiveDays || ' days')::interval
+               expires_at = NOW() + (@effectiveDays::int * INTERVAL '1 day')
            WHERE pmid = @pmid`,
           {
             pmid: row.pmid,
@@ -899,6 +903,13 @@ async function approveWithPayment(kind, req, res, row, { pincode = null, accessI
   } catch (e) {
     if (e && e.code === '23505') { res.status(409).json({ status: 'false', message: 'Another partner holds this category in this pincode.' }); return null; }
     throw e;
+  }
+  if (primePackage && paymentId) {
+    // Referral commission uses the regular package price, capped at the amount collected.
+    await payReferralCommission({
+      source: 'prime_seller', purchaseId: paymentId, buyerPmid: Number(row.pmid), package: primePackage,
+      amountPaid: values.amount, commissionBaseAmount: Number(primePackage.price || 0),
+    });
   }
   return values.amount;
 }
@@ -937,7 +948,9 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
   const sortOrder = Number(b.sortOrder ?? 0);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
+  const referral = readReferralCommission(b);
   const error = firstError([
+    referral.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkText(description, 'Description', { required: false, max: 500 }),
@@ -950,17 +963,18 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
   const row = await db.queryOne(DB,
     `INSERT INTO commerza_prime_packages (
        code, name, description, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-       features_json, sort_order, is_active
+       features_json, sort_order, is_active, referral_commission_type, referral_commission_value
      ) VALUES (
        @code, @name, @description, @price, @days, @bonus, @offerPrice,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END,
-       CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @features::jsonb, @sort, @active
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
+       CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
+       @features::jsonb, @sort, @active, @refType, @refValue
      ) RETURNING *`,
     {
       code, name, description, price, days: durationDays, bonus: bonusDays,
       offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), sort: Number.isInteger(sortOrder) ? sortOrder : 0, active: b.isActive !== false,
+      refType: referral.type, refValue: referral.value,
     });
   res.status(201).json({ status: 'true', pkg: row });
 }));
@@ -980,12 +994,14 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
   const sortOrder = b.sortOrder === undefined ? null : Number(b.sortOrder);
   const current = await db.queryOne(
     DB,
-    `SELECT price, offer_price,
+    `SELECT price, offer_price, referral_commission_type, referral_commission_value,
             (offer_price IS NOT NULL AND offer_starts_at <= NOW() AND offer_ends_at > NOW()) AS offer_active
      FROM commerza_prime_packages WHERE id = @id`,
     { id }
   );
   if (!current) return res.status(404).json({ status: 'false', message: 'Package not found' });
+  const referral = referralCommissionUpdate(current, b);
+  if (referral.error) return bad(res, referral.error);
   const regularPrice = price === null ? Number(current.price) : price;
   const offer = resolveOfferChange(b, regularPrice);
   if (offer.error) return bad(res, offer.error);
@@ -1010,15 +1026,18 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
          description = COALESCE(@description, description), price = COALESCE(@price, price),
          duration_days = COALESCE(@days, duration_days), bonus_days = COALESCE(@bonus, bonus_days),
          offer_price = CASE WHEN @offerChanged THEN @offerPrice ELSE offer_price END,
-         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
-         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
+         offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
+         offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          features_json = COALESCE(@features::jsonb, features_json), sort_order = COALESCE(@sort, sort_order),
-         is_active = COALESCE(@active, is_active), updated_at = NOW()
+         is_active = COALESCE(@active, is_active), updated_at = NOW(),
+         referral_commission_type = COALESCE(referral_commission_type, @refType),
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END
      WHERE id = @id RETURNING *`,
     {
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
       offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features, sort: Number.isInteger(sortOrder) ? sortOrder : null, active: b.isActive === undefined ? null : Boolean(b.isActive),
+      refType: referral.type ?? null, refValue: referral.value ?? null,
     });
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
   res.json({ status: 'true', pkg: row });
@@ -1172,15 +1191,15 @@ router.post('/api/admin/prime-sellers/:id/renew', ...adminGuard, asyncHandler(as
     )
     : null;
   if (!plan) return bad(res, 'Select an active Prime Seller package');
-  await db.tx(DB, async (t) => {
-    await t.query(
+  const paymentId = await db.tx(DB, async (t) => {
+    const payment = await t.queryOne(
       `INSERT INTO commerza_prime_payments (
          pmid, amount, payment_mode, reference_no, paid_on, notes, collected_by, purpose, package_id,
          list_price, offer_price, offer_started_at, offer_ends_at
        ) VALUES (
          @pmid, @amount, @mode, @referenceNo, @paidOn::date, @notes, @by, 'registration', @packageId,
          @listPrice, @offerPrice, @offerStartedAt, @offerEndsAt
-       )`,
+       ) RETURNING id`,
       {
         pmid, ...values, by: adminName(req), packageId,
         listPrice: Number(plan.price),
@@ -1193,7 +1212,7 @@ router.post('/api/admin/prime-sellers/:id/renew', ...adminGuard, asyncHandler(as
       `UPDATE commerza_partner_prime
        SET package_id = @packageId, starts_at = COALESCE(starts_at, NOW()),
            bonus_days = @bonusDays, effective_days = @effectiveDays, features_json = @features::jsonb,
-           expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@effectiveDays || ' days')::interval, is_active = true
+           expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + (@effectiveDays::int * INTERVAL '1 day'), is_active = true
        WHERE pmid = @pmid`,
       {
         pmid, packageId, bonusDays: Number(plan.bonus_days || 0),
@@ -1201,6 +1220,11 @@ router.post('/api/admin/prime-sellers/:id/renew', ...adminGuard, asyncHandler(as
         features: JSON.stringify(plan.features_json || []),
       }
     );
+    return payment.id;
+  });
+  await payReferralCommission({
+    source: 'prime_seller', purchaseId: paymentId, buyerPmid: pmid, package: plan,
+    amountPaid: values.amount, commissionBaseAmount: Number(plan.price || 0),
   });
   res.json({ status: 'true', message: `${plan.name} renewed through ${Number(plan.duration_days) + Number(plan.bonus_days || 0)} days.` });
 }));

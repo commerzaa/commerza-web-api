@@ -218,13 +218,39 @@ async function recordLogin(t, clid, ip) {
 }
 
 /** Pass the session from recordLogin() to issue tokens; profile responses only use `.user`. */
+const GENDER_TO_CODE = { male: 1, female: 2, other: 3, prefer_not_to_say: 4 };
+const CODE_TO_GENDER = { 1: 'male', 2: 'female', 3: 'other', 4: 'prefer_not_to_say' };
+const ALLOWED_TITLES = new Set(['Mr.', 'Ms.', 'Mrs.', 'Dr.']);
+
+function validateDob(dob) {
+  if (!dob) return undefined;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) return 'Please enter a valid date of birth.';
+  const [y, m, d] = dob.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return 'Please enter a valid calendar date.';
+  }
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  if (dt.getTime() > todayUtc) return 'Date of birth cannot be in the future.';
+  if (now.getUTCFullYear() - y > 120) return 'Please enter a valid year of birth.';
+  return undefined;
+}
+
 function customerResponse(c, session) {
   const name = [str(c.fname), str(c.lname)].filter(Boolean).join(' ');
+  const dobStr = c.dob
+    ? (c.dob instanceof Date ? c.dob.toISOString().slice(0, 10) : String(c.dob).slice(0, 10))
+    : undefined;
   const user = {
     id: String(c.clid),
+    title: str(c.title) || undefined,
     name: name || 'Customer',
     phone: str(c.phone),
     email: str(c.emailid) || undefined,
+    dob: dobStr,
+    gender: CODE_TO_GENDER[Number(c.gender)] || undefined,
+    city: str(c.cityname) || undefined,
     loginId: str(c.loginid),
     referralCode: str(c.referalcode),
     createdAt: c.doc ? new Date(c.doc).toISOString() : undefined,
@@ -447,7 +473,7 @@ const clidOf = (req) => {
   if (!Number.isInteger(clid) || clid <= 0) throw Object.assign(new Error('Invalid customer token'), { status: 401 });
   return clid;
 };
-const CUSTOMER_COLUMNS = 'clid, loginid, username, fname, lname, phone, emailid, referalcode, doc, active';
+const CUSTOMER_COLUMNS = 'clid, loginid, username, title, fname, lname, phone, emailid, dob, gender, cityname, referalcode, doc, active';
 
 // auth (customer): ends this token's session. Older tokens without `lsid` are not tracked, so there is nothing to end.
 router.post('/api/CustomerLogout', customerAuth, asyncHandler(async (req, res) => {
@@ -519,13 +545,24 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
   const clid = clidOf(req);
   const fullName = str(req.p.FullName).replace(/\s+/g, ' ');
   const email = str(req.p.EmailId).toLowerCase();
+  const title = str(req.p.Title);
+  const dob = str(req.p.Dob);
+  const gender = str(req.p.Gender).toLowerCase();
+  const city = str(req.p.City).replace(/\s+/g, ' ');
   const errors = {};
   const nameError = validateFullName(fullName);
   const emailError = validateEmail(email);
+  const dobError = validateDob(dob);
   if (nameError) errors.name = nameError;
   if (emailError) errors.email = emailError;
-  if (nameError || emailError) return res.json({ status: 'false', message: nameError || emailError, errors });
+  if (dobError) errors.dob = dobError;
+  if (title && !ALLOWED_TITLES.has(title)) errors.title = 'Please choose a valid title.';
+  if (gender && !GENDER_TO_CODE[gender]) errors.gender = 'Please choose a valid gender option.';
+  if (city.length > 100) errors.city = 'City must be 100 characters or fewer.';
+  const firstError = Object.values(errors)[0];
+  if (firstError) return res.json({ status: 'false', message: firstError, errors });
   const [fname, ...rest] = fullName.split(' ');
+  const genderCode = gender ? GENDER_TO_CODE[gender] : null;
 
   const result = await db.tx('shopping', async (t) => {
     if (email && await t.scalar(
@@ -535,14 +572,99 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
       return { error: message, errors: { email: message } };
     }
     const customer = await t.queryOne(
-      `update dbo.tbl_customerlogin set fname = @fname, lname = @lname, emailid = @email
+      `update dbo.tbl_customerlogin
+          set title = @title,
+              fname = @fname,
+              lname = @lname,
+              emailid = @email,
+              dob = @dob,
+              gender = @gender,
+              cityname = @city
         where clid = @clid and did = @did and active = 1 returning ${CUSTOMER_COLUMNS}`,
-      { fname: fname.slice(0, 100), lname: rest.join(' ').slice(0, 100), email: email || null, clid, did: DID });
+      {
+        title: title || null,
+        fname: fname.slice(0, 100),
+        lname: rest.join(' ').slice(0, 100),
+        email: email || null,
+        dob: dob || null,
+        gender: genderCode,
+        city: city ? city.slice(0, 100) : null,
+        clid,
+        did: DID,
+      });
     return customer ? { customer } : { error: 'Account not found or inactive. Please sign in again.' };
   });
   if (result.error) return res.json({ status: 'false', message: result.error, ...(result.errors ? { errors: result.errors } : {}) });
   result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Profile updated.', user: customerResponse(result.customer).user });
+}));
+
+// auth (customer): live orders placed by this customer in dbo.commerza_orders
+router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  const customer = await loadCustomer(shop, clid);
+  if (!customer || customer.active !== 1) return fail(res, 'Account not found or inactive. Please sign in again.', 401);
+  const phone10 = str(customer.phone).replace(/\D/g, '').slice(-10);
+
+  const rows = await shop.query(
+    `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
+            o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee,
+            o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
+            o.items_json, o.delivery_breakdown_json, o.assigned_delivery_name, o.assigned_delivery_phone,
+            o.created_at, o.updated_at,
+            pm.companyname AS shop_name,
+            s.awb_code, s.courier_name, s.tracking_url, s.status AS shipment_status
+       FROM dbo.commerza_orders o
+       LEFT JOIN dbo.portal_master pm ON pm.pmid = o.pmid
+       LEFT JOIN LATERAL (
+         SELECT awb_code, courier_name, tracking_url, status
+         FROM dbo.commerza_shipments sh
+         WHERE sh.order_id = o.id
+         ORDER BY sh.id DESC
+         LIMIT 1
+       ) s ON TRUE
+      WHERE o.customer_clid = @clid
+         OR (@phone10 <> '' AND right(regexp_replace(COALESCE(o.customer_phone, ''), '\\D', '', 'g'), 10) = @phone10)
+      ORDER BY o.id DESC
+      LIMIT 100`,
+    { clid, phone10 }
+  );
+
+  const data = rows.map((r) => {
+    let rawItems = [];
+    if (Array.isArray(r.items_json)) rawItems = r.items_json;
+    else if (typeof r.items_json === 'string' && r.items_json.trim()) {
+      try { rawItems = JSON.parse(r.items_json); } catch { rawItems = []; }
+    }
+    return {
+      id: String(r.id),
+      orderId: String(r.order_number),
+      shopName: str(r.shop_name) || 'Commerzaa Shop',
+      customerName: str(r.customer_name),
+      email: str(r.customer_email),
+      phone: str(r.customer_phone),
+      address: str(r.delivery_address),
+      pincode: str(r.delivery_pincode),
+      deliveryMethod: str(r.delivery_method) || 'local',
+      paymentStatus: str(r.payment_status) || 'cod_pending',
+      status: str(r.fulfillment_status) || 'pending',
+      subtotal: Number(r.subtotal || 0),
+      shipping: Number(r.delivery_fee || 0),
+      total: Number(r.total_amount || 0),
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : undefined,
+      awbCode: str(r.awb_code) || undefined,
+      courierName: str(r.courier_name) || undefined,
+      trackingUrl: str(r.tracking_url) || undefined,
+      items: rawItems.map((it, idx) => ({
+        id: String(it.sprid || it.id || idx + 1),
+        name: str(it.title || it.name || 'Item'),
+        price: Number(it.price || 0),
+        quantity: Number(it.qty || it.quantity || 1),
+      })),
+    };
+  });
+
+  return res.json({ status: 'true', data });
 }));
 
 /* -------------------------------------------------------------- signed-in customer: addresses */

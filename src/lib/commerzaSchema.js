@@ -3,6 +3,7 @@ const db = require('../db');
 const { hashStaffPassword } = require('./staffPassword');
 
 let initialized = false;
+let initPromise = null;
 
 /**
  * Ensures extension tables for Commerzaa delivery settings, shipments,
@@ -11,6 +12,15 @@ let initialized = false;
  */
 async function ensureCommerzaSchema() {
   if (initialized) return;
+  if (initPromise) return initPromise;
+  initPromise = _runEnsureCommerzaSchema().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+  return initPromise;
+}
+
+async function _runEnsureCommerzaSchema() {
   const sql = `
     CREATE SCHEMA IF NOT EXISTS dbo;
 
@@ -91,6 +101,24 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS discount_type VARCHAR(20) NOT NULL DEFAULT 'percentage';
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS discount_value NUMERIC(10,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS manufacture_date VARCHAR(30) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS expiry_date VARCHAR(30) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS batch_no VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS shelf_life VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS country_of_origin VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS warranty_period VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS model_name VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS model_number VARCHAR(120) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS whats_in_box TEXT NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_latitude DOUBLE PRECISION;
     ALTER TABLE dbo.commerza_orders
@@ -147,6 +175,46 @@ async function ensureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS show_in_nav BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS nav_order INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.tbl_categorygroupmaster
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.product_category
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.product_subcategory
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS card_style VARCHAR(20) NOT NULL DEFAULT 'normal';
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS web_icon TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS web_image TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS app_icon TEXT;
+    ALTER TABLE dbo.tbl_sub_category
+      ADD COLUMN IF NOT EXISTS app_image TEXT;
 
     UPDATE dbo.tbl_categorygroupmaster gm
     SET nav_order = ranked.rn
@@ -340,6 +408,72 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    -- Referral commission (src/lib/referralCommission.js): set when the package is created, then locked.
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+
+    -- One row per package purchase: the referral commission paid for it (src/lib/referralCommission.js).
+    CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (
+      id SERIAL PRIMARY KEY,
+      source VARCHAR(20) NOT NULL,              -- partner | town_franchise | prime_seller
+      purchase_id BIGINT NOT NULL,              -- subscription / franchise purchase / prime payment id
+      buyer_pmid BIGINT,
+      buyer_regno BIGINT,
+      package_id INTEGER,
+      package_name VARCHAR(160) NOT NULL DEFAULT '',
+      amount_paid NUMERIC(12,2) NOT NULL DEFAULT 0,
+      commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      commission_type VARCHAR(10),
+      commission_value NUMERIC(12,2),
+      commission_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      referrer_kind VARCHAR(10),                -- partner (shop referral code) | member (sponsor)
+      referrer_pmid BIGINT,
+      referrer_regno BIGINT,
+      status VARCHAR(20) NOT NULL,              -- credited | pending | failed | no_referrer | zero
+      note VARCHAR(300) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      credited_at TIMESTAMP,
+      CONSTRAINT uq_referral_commission_purchase UNIQUE (source, purchase_id)
+    );
+    ALTER TABLE dbo.commerza_referral_commissions
+      ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+
+    -- Package / business types: the Package Plans tabs (backoffice) and the signup pills (partners website).
+    -- area says which package table holds a type's plans; types added by admins are always 'partner'
+    -- (commerza_packages.package_type = name). System rows are referenced by name in code, so they cannot be renamed.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_package_types (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(60) NOT NULL,
+      area VARCHAR(30) NOT NULL DEFAULT 'partner',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      is_system BOOLEAN NOT NULL DEFAULT FALSE,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_package_types_name ON dbo.commerza_package_types (lower(name));
+    -- Partner panel menus for shops of this type (src/lib/partnerMenus.js). NULL = the type's defaults.
+    ALTER TABLE dbo.commerza_package_types ADD COLUMN IF NOT EXISTS menu_keys JSONB;
+    INSERT INTO dbo.commerza_package_types (name, area, is_system, sort_order) VALUES
+      ('Professional', 'partner', true, 1),
+      ('Seller', 'partner', true, 2),
+      ('Service', 'partner', true, 3),
+      ('Prime Seller', 'prime_seller', true, 4),
+      ('Town Franchise', 'town_franchise', true, 5)
+    ON CONFLICT DO NOTHING;
+
+    -- Business type each partner signed up as. Kept apart from portal_master.companydesc, which the partner can
+    -- overwrite with a store description on the Profile page. Decides which packages the partner can see and buy.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_partner_business_type (
+      pmid BIGINT PRIMARY KEY,
+      business_type VARCHAR(60) NOT NULL,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO dbo.commerza_partner_business_type (pmid, business_type)
+    SELECT pm.pmid, t.name
+    FROM portal_master pm
+    JOIN dbo.commerza_package_types t ON lower(trim(pm.companydesc)) = lower(t.name)
+    ON CONFLICT (pmid) DO NOTHING;
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_master_settings (
       setting_key VARCHAR(80) PRIMARY KEY,
@@ -482,6 +616,9 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_price NUMERIC(12,2);
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_started_at TIMESTAMP;
     ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
+    -- Referral commission basis fixed at purchase (list price, or the list-price difference for an upgrade);
+    -- used when the admin approves. NULL on older rows: the approval falls back to list_price.
+    ALTER TABLE dbo.commerza_partner_subscriptions ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2);
     UPDATE dbo.commerza_partner_subscriptions s
     SET duration_days = COALESCE(s.duration_days, p.duration_days),
         bonus_days = COALESCE(s.bonus_days, p.bonus_days, 0),
@@ -582,6 +719,16 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS payment_status VARCHAR(30) NOT NULL DEFAULT 'admin_issued';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) NOT NULL DEFAULT 'approved';
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP;
+    CREATE TABLE IF NOT EXISTS dbo.commerza_brands (
+      id SERIAL PRIMARY KEY,
+      catid INTEGER NOT NULL DEFAULT 0,
+      name VARCHAR(120) NOT NULL,
+      slug VARCHAR(140) NOT NULL DEFAULT '',
+      logo_url TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_packages (
       id SERIAL PRIMARY KEY,
       code VARCHAR(40) UNIQUE NOT NULL,
@@ -605,6 +752,8 @@ async function ensureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS offer_ends_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_franchise_packages(id) ON DELETE SET NULL;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
@@ -1197,6 +1346,38 @@ async function ensureCommerzaSchema() {
          WHERE code = 'FRN0011'`,
         { did: dist.id }
       );
+    }
+  }
+
+  // Seed category-scoped brands idempotently if empty
+  const brandCount = await db.scalar('shopping', 'SELECT COUNT(*)::int FROM dbo.commerza_brands');
+  if (!brandCount || brandCount === 0) {
+    const starterBrands = [
+      [0, 'Generic / Unbranded', 'generic'],
+      [0, 'Commerzaa Essentials', 'commerzaa-essentials'],
+      [1, 'Tata Consumer', 'tata-consumer'],
+      [1, 'Organic India', 'organic-india'],
+      [1, 'Aashirvaad', 'aashirvaad'],
+      [2, 'Samsung', 'samsung'],
+      [2, 'Boat', 'boat'],
+      [2, 'Philips', 'philips'],
+      [2, 'Apple', 'apple'],
+      [3, 'Allen Solly', 'allen-solly'],
+      [3, 'Fabindia', 'fabindia'],
+      [3, 'Bata', 'bata'],
+      [4, 'Prestige', 'prestige'],
+      [4, 'Milton', 'milton'],
+      [5, 'Himalaya', 'himalaya'],
+      [5, 'Mamaearth', 'mamaearth'],
+      [6, 'Dabur', 'dabur'],
+      [6, 'Kottakkal Arya Vaidya Sala', 'kottakkal-avs'],
+    ];
+    for (const [catid, name, slug] of starterBrands) {
+      await db.query(
+        'shopping',
+        'INSERT INTO dbo.commerza_brands (catid, name, slug) VALUES (@catid, @name, @slug)',
+        { catid, name, slug }
+      ).catch(() => {});
     }
   }
 
