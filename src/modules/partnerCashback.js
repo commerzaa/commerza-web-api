@@ -10,10 +10,24 @@ const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { portalMethodLimiter } = require('../lib/rateLimiters');
+const partnerApi = require('./partnerApi');
 
 const router = express.Router();
 const DB = 'shopping';
 const guard = [auth, requireType('merchant'), partnerMenuAccess];
+const requireKycApproved = asyncHandler(async (req, res, next) => {
+  const state = await partnerApi.getPartnerSubscriptionState(Number(req.user.pmid));
+  if (!state?.kycApproved) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'KYC_REQUIRED',
+      message: state?.kycStatus === 'REJECTED'
+        ? 'Your KYC was rejected. Please update your KYC in Shop Profile & KYC and wait for Admin approval.'
+        : 'Admin KYC approval is required before using shop cashback features.',
+    });
+  }
+  next();
+});
 
 router.use('/api/partner/cashback', portalMethodLimiter);
 
@@ -176,7 +190,7 @@ router.get('/api/partner/cashback/config', ...guard, asyncHandler(async (req, re
   res.json({ status: 'true', config });
 }));
 
-router.put('/api/partner/cashback/config', ...guard, asyncHandler(async (req, res) => {
+router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   await getOrCreateConfig(pmid);
   const billAmountFlag = String(req.body?.billAmountFlag ?? '1') === '1' || req.body?.billAmountFlag === true;
@@ -213,7 +227,7 @@ router.get('/api/partner/cashback/banks', ...guard, asyncHandler(async (_req, re
 }));
 
 // 3. C Point Request & List
-router.post('/api/partner/cashback/cp-request', ...guard, receiptUpload.single('receipt'), asyncHandler(async (req, res) => {
+router.post('/api/partner/cashback/cp-request', ...guard, requireKycApproved, receiptUpload.single('receipt'), asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
   const pmid = Number(req.user.pmid);
   const bankName = String(req.body?.bankName || '').trim();
@@ -291,7 +305,7 @@ router.get('/api/partner/cashback/customer-lookup', ...guard, asyncHandler(async
   });
 }));
 
-router.post('/api/partner/cashback/transfer', ...guard, asyncHandler(async (req, res) => {
+router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
   const pmid = Number(req.user.pmid);
   const orderId = String(req.body?.orderId || '').trim();
@@ -446,7 +460,7 @@ router.get('/api/partner/cashback/qr-requests', ...guard, asyncHandler(async (re
   res.json({ status: 'true', requests });
 }));
 
-router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, asyncHandler(async (req, res) => {
+router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);

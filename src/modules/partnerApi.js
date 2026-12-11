@@ -169,7 +169,7 @@ async function getPartnerSubscriptionState(pmid) {
       ).catch(() => null);
       const allSt = Number(kycRow?.allstatus || 0);
       kycRemark = kycRow?.idfruntimgremark || kycRow?.panremark || kycRow?.bankremark || kycRow?.photoremark || '';
-      if (mmKyc.kycstatus === true || allSt === 1) {
+      if (mmKyc.kycstatus === true) {
         kycApproved = true;
         kycStatus = 'APPROVED';
       } else if (allSt === 2 || allSt === 3) {
@@ -501,23 +501,6 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     });
   }
 
-  const eligibility = await evaluateMemberEligibility(m);
-  if (!eligibility.eligibleForPartner) {
-    const reasons = [];
-    if (!eligibility.profileComplete) {
-      reasons.push(`Profile is ${eligibility.profilePercent}% complete (missing: ${eligibility.missingProfileFields.join(', ')})`);
-    }
-    if (!eligibility.kycComplete) {
-      reasons.push(eligibility.kycPendingReview ? 'KYC is submitted and pending Admin approval' : 'KYC details are not completed');
-    }
-    return res.status(400).json({
-      status: 'false',
-      code: 'PROFILE_OR_KYC_INCOMPLETE',
-      ...eligibility,
-      message: `Cannot send OTP: ${reasons.join(' and ')}. Complete your Member Profile (100%) and KYC first.`,
-    });
-  }
-
   const targetEmail = email || String(m.emailid || '').trim();
   if (!targetEmail) {
     return res.status(400).json({ status: 'false', message: 'Email ID is required to send Email OTP' });
@@ -652,16 +635,6 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
       code: 'SHOP_ALREADY_REGISTERED',
       businessType: existingShop.businessType || 'Partner',
       message: `A ${existingShop.businessType || 'Partner'} shop is already registered for ${memberLoginId(m)}. Each member can register only one shop.`,
-    });
-  }
-
-  const eligibility = await evaluateMemberEligibility(m);
-  if (!eligibility.eligibleForPartner) {
-    return res.status(400).json({
-      status: 'false',
-      code: 'PROFILE_OR_KYC_INCOMPLETE',
-      ...eligibility,
-      message: `Partner login cannot be created: ${eligibilityMessage(eligibility)}.`,
     });
   }
 
@@ -4406,3 +4379,4 @@ router.post('/api/partner/withdrawals', ...guard, asyncHandler(async (req, res) 
 }));
 
 module.exports = router;
+module.exports.getPartnerSubscriptionState = getPartnerSubscriptionState;
