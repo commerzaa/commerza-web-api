@@ -89,7 +89,7 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', account = '', ip =
   );
   if (recent && Number(recent.age) < RESEND_SECONDS) {
     const wait = Math.max(1, Math.ceil(RESEND_SECONDS - Number(recent.age)));
-    return { ok: false, message: `Please wait ${wait}s before requesting another OTP.` };
+    return { ok: false, code: 'RESEND_WAIT', waitSeconds: wait, message: `Please wait ${wait}s before requesting another OTP.` };
   }
 
   const otp = sms.isConfigured() ? String(crypto.randomInt(1000, 10000)) : DEFAULT_OTP;
@@ -175,7 +175,14 @@ router.post('/api/SendMobileOTP', limiter(10), asyncHandler(async (req, res) => 
     account: req.p.Account ?? req.p.account,
     ip: req.ip,
   });
-  if (!result.ok) return res.json({ status: 'false', message: result.message, ...(result.code ? { code: result.code } : {}) });
+  if (!result.ok) {
+    return res.json({
+      status: 'false',
+      message: result.message,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.waitSeconds ? { waitSeconds: result.waitSeconds } : {}),
+    });
+  }
   return res.json({ status: 'true', message: result.message, expiresInMinutes: result.expiresInMinutes, ...(result.Otp ? { Otp: result.Otp } : {}) });
 }));
 
