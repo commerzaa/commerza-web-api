@@ -35,6 +35,11 @@ const RULES = [
   // The orders page lists delivery boys to assign them.
   { prefix: '/api/partner/users', read: ['team.users', 'orders.list'], write: ['team.users'] },
   { prefix: '/api/partner/prime', read: ['prime.meetings', 'prime.attend'], write: ['prime.meetings', 'prime.attend'], skip: ['/api/partner/prime/status'] },
+  {
+    prefix: '/api/partner/cashback',
+    read: ['cashback.config', 'cashback.cp_request', 'cashback.cp_request_list', 'cashback.transfer', 'cashback.statement', 'cashback.qr', 'cashback.qr_requests'],
+    write: ['cashback.config', 'cashback.cp_request', 'cashback.transfer', 'cashback.qr', 'cashback.qr_requests'],
+  },
   { prefix: '/api/partner/franchise-session', read: ['franchise.panel'], write: ['franchise.panel'] },
 ].sort((a, b) => b.prefix.length - a.prefix.length);
 

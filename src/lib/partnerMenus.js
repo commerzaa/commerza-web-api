@@ -37,6 +37,17 @@ const PARTNER_MENU_GROUPS = [
     ],
   },
   {
+    key: 'cashback', label: 'Cashback Management', feature: 'seller', items: [
+      { key: 'cashback.config', label: 'Configuration Setting' },
+      { key: 'cashback.cp_request', label: 'C Point Request' },
+      { key: 'cashback.cp_request_list', label: 'C Point Request List' },
+      { key: 'cashback.transfer', label: 'Transfer Cashback' },
+      { key: 'cashback.statement', label: 'C Point Statement' },
+      { key: 'cashback.qr', label: 'Generate QR' },
+      { key: 'cashback.qr_requests', label: 'QR C Point Request' },
+    ],
+  },
+  {
     key: 'payments', label: 'Payments', items: [
       { key: 'payments.wallet', label: 'Wallet & Payouts' },
       { key: 'payments.coupons', label: 'Coupons & Offers' },
@@ -84,6 +95,8 @@ function featureOfType(type) {
 function defaultMenuKeys(type) {
   const feature = featureOfType(type);
   const own = feature === 'bulk' ? ['bulk', 'shop'] : [feature];
+  const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
+  if (isSeller) own.push('seller');
   return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
 }
 

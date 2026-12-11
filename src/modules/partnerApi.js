@@ -456,17 +456,7 @@ router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
 
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   const [existing, eligibility] = await Promise.all([
-    db.queryOne(
-      DB,
-      `SELECT pl.plid, pl.pmid, pm.isverified, pm.companydesc
-       FROM portal_login pl
-       LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-       WHERE lower(trim(COALESCE(pl.loginid, ''))) = lower(@login)
-          OR (@email <> '' AND lower(trim(COALESCE(pl.emailid, ''))) = lower(@email))
-          OR (@phone <> '' AND trim(COALESCE(pl.phone, '')) = @phone)
-       LIMIT 1`,
-      { login: loginId, email: String(m.emailid || '').trim(), phone: String(m.mobile || '').trim() }
-    ),
+    findPartnerAccount(m),
     evaluateMemberEligibility(m),
   ]);
 
@@ -480,8 +470,8 @@ router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
     cityName: String(m.cityname || '').trim(),
     stateName: String(m.statename || '').trim(),
     pincode: String(m.pincode || '').trim(),
-    isActivated: Boolean(existing && Number(existing.isverified || 0) === 1),
-    businessType: existing?.companydesc || 'Seller',
+    isActivated: Boolean(existing?.activated),
+    businessType: existing?.businessType || 'Seller',
     ...eligibility,
   });
 }));
@@ -498,6 +488,16 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     return res.status(400).json({
       status: 'false',
       message: 'Only registered Members can activate a Partner account. Please register as a Member first.',
+    });
+  }
+
+  const existingShop = await findPartnerAccount(m);
+  if (existingShop?.activated) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'SHOP_ALREADY_REGISTERED',
+      businessType: existingShop.businessType || 'Partner',
+      message: `A ${existingShop.businessType || 'Partner'} shop is already registered for ${memberLoginId(m)}. Each member can register only one shop.`,
     });
   }
 
@@ -523,14 +523,16 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     return res.status(400).json({ status: 'false', message: 'Email ID is required to send Email OTP' });
   }
 
-  const otp = String(require('crypto').randomInt(100000, 1000000));
+  const mailer = require('../lib/mailer');
+  const otp = config.env === 'production' && mailer.isConfigured()
+    ? String(require('crypto').randomInt(1000, 10000))
+    : '1234';
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   storeActivationOtp(loginId, otp);
   storeActivationOtp(targetEmail, otp);
 
   // Sent from the Gmail account in .env (src/lib/mailer.js)
   let emailSent = false;
-  const mailer = require('../lib/mailer');
   if (mailer.isConfigured()) {
     try {
       await mailer.sendOtpEmail({ to: targetEmail, otp, name: [m.fname, m.lname].filter(Boolean).join(' ') || loginId, purpose: 'verify', validMinutes: 10 });
@@ -628,8 +630,8 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (!type) {
     return res.status(400).json({ status: 'false', message: 'Select your business type' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ status: 'false', message: 'Password must be at least 6 characters' });
+  if (password.length < 4) {
+    return res.status(400).json({ status: 'false', message: 'Password must be at least 4 characters' });
   }
   if (confirmPassword && password !== confirmPassword) {
     return res.status(400).json({ status: 'false', message: 'Password and Confirm Password do not match' });
@@ -640,6 +642,16 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
     return res.status(400).json({
       status: 'false',
       message: 'Member account not found. Only verified Members can create a Partner login.',
+    });
+  }
+
+  const existingShop = await findPartnerAccount(m);
+  if (existingShop?.activated) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'SHOP_ALREADY_REGISTERED',
+      businessType: existingShop.businessType || 'Partner',
+      message: `A ${existingShop.businessType || 'Partner'} shop is already registered for ${memberLoginId(m)}. Each member can register only one shop.`,
     });
   }
 
@@ -2002,6 +2014,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   const catid = parseInt(req.query.catid || 0, 10) || 0;
   const subcatid = parseInt(req.query.subcatid || 0, 10) || 0;
   const mprid = parseInt(req.query.mprid || 0, 10) || 0;
+  const brandid = parseInt(req.query.brandid || 0, 10) || 0;
   const stockStatus = String(req.query.stockStatus || 'all').toLowerCase();
   const createdFrom = String(req.query.createdFrom || '').trim();
   const createdTo = String(req.query.createdTo || '').trim();
@@ -2016,6 +2029,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   else if (statusFilter === 'rejected') where += ' AND COALESCE(sp.isverified, 0) = 2';
 
   if (mprid > 0) where += ' AND mp.mprid = @mprid';
+  if (brandid > 0) where += ' AND mp.brandid = @brandid';
   if (gmid > 0) where += ' AND pc.gmid = @gmid';
   if (catid > 0) where += ' AND mp.catid = @catid';
   if (subcatid > 0) where += ' AND mp.subcategoryid = @subcatid';
@@ -2031,13 +2045,14 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
     where += ` AND (
       mp.producttitle ILIKE @q OR sp.subprcode ILIKE @q OR mp.productcode ILIKE @q
       OR sp.prskucode ILIKE @q OR sp.color ILIKE @q OR sp.size ILIKE @q
-      OR pc.catname ILIKE @q OR sc.scatname ILIKE @q
+      OR pc.catname ILIKE @q OR sc.scatname ILIKE @q OR br.name ILIKE @q
     )`;
   }
 
   const params = {
     pmid,
     mprid,
+    brandid,
     gmid,
     catid,
     subcatid,
@@ -2055,6 +2070,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      WHERE ${where}`,
     params
   ) || 0);
@@ -2118,6 +2134,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
     const imgs = String(p.productimages || '').split('^').filter(Boolean);
     return {
       ...p,
+      stock: Number(p.stocknet ?? p.qty ?? 0),
       thumbnail: imgs[0] || '',
       gallery: imgs,
       attributes: attrsBySprid[p.sprid] || [],
@@ -2533,17 +2550,43 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const sprid = parseInt(req.params.sprid, 10);
-  const stock = Math.max(0, parseInt(req.body?.stock ?? 0, 10) || 0);
-  const updated = await db.exec(
+  const existing = await db.queryOne(
     DB,
-    `UPDATE ims_subproduct sp
-     SET qty = @stock, stocknet = @stock, isoutofstock = (@stock <= 0)
-     FROM ims_masterproduct mp
-     WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
-    { sprid, pmid, stock }
+    `SELECT sp.sprid, sp.mprid, COALESCE(sp.stocknet, sp.qty, 0) AS current_stock
+     FROM ims_subproduct sp
+     JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
+    { sprid, pmid }
   );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
-  res.json({ status: 'true', message: 'Stock updated', stock });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
+
+  const currentStock = Number(existing.current_stock || 0);
+  const hasDelta = req.body?.delta !== undefined && req.body?.delta !== null && req.body?.delta !== '';
+  const deltaRaw = hasDelta ? parseInt(req.body.delta, 10) || 0 : null;
+  const nextStock = deltaRaw !== null
+    ? Math.max(0, currentStock + deltaRaw)
+    : Math.max(0, parseInt(req.body?.stock ?? 0, 10) || 0);
+  const diff = nextStock - currentStock;
+  const addIn = diff > 0 ? diff : 0;
+  const addOut = diff < 0 ? Math.abs(diff) : 0;
+
+  await db.tx(DB, async (t) => {
+    await t.query(
+      `UPDATE ims_subproduct
+       SET qty = @nextStock,
+           stocknet = @nextStock,
+           stockin = COALESCE(stockin, 0) + @addIn,
+           stockout = COALESCE(stockout, 0) + @addOut,
+           isoutofstock = (@nextStock <= 0)
+       WHERE sprid = @sprid`,
+      { sprid, nextStock, addIn, addOut }
+    );
+    await t.query(
+      'UPDATE ims_masterproduct SET modifydate = NOW() WHERE mprid = @mprid',
+      { mprid: Number(existing.mprid) }
+    );
+  });
+  res.json({ status: 'true', message: 'Stock updated', stock: nextStock });
 }));
 
 router.delete('/api/partner/products/:sprid', ...guard, asyncHandler(async (req, res) => {

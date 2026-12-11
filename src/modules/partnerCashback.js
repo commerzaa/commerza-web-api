@@ -1,0 +1,648 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const express = require('express');
+const multer = require('multer');
+const QRCode = require('qrcode');
+const db = require('../db');
+const { auth, optionalAuth, requireType } = require('../middleware/auth');
+const asyncHandler = require('../middleware/asyncHandler');
+const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
+const { portalMethodLimiter } = require('../lib/rateLimiters');
+
+const router = express.Router();
+const DB = 'shopping';
+const guard = [auth, requireType('merchant'), partnerMenuAccess];
+
+router.use('/api/partner/cashback', portalMethodLimiter);
+
+const RECEIPT_DIR = path.join(__dirname, '..', '..', 'uploads', 'receipts');
+fs.mkdirSync(RECEIPT_DIR, { recursive: true });
+
+const receiptUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, RECEIPT_DIR),
+    filename: (_req, file, cb) => {
+      const ext = (path.extname(file.originalname) || '.jpg').toLowerCase().replace(/[^a-z0-9.]/g, '') || '.jpg';
+      cb(null, `rcpt_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`);
+    },
+  }),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
+
+let schemaReady = null;
+function ensureCashbackSchema() {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      await db.query(DB, `
+        CREATE SCHEMA IF NOT EXISTS dbo;
+        CREATE TABLE IF NOT EXISTS dbo.merchant_configuration (
+          mcid SERIAL PRIMARY KEY,
+          merchant_id INTEGER NOT NULL,
+          cash_back_bill_amout_flag BOOLEAN NOT NULL DEFAULT true,
+          cash_back_reciept_upload_flag BOOLEAN NOT NULL DEFAULT true,
+          cash_back_type VARCHAR(4) NOT NULL DEFAULT 'P',
+          cash_back_value NUMERIC(18,2) NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS dbo.commerza_seller_cp_wallet (
+          pmid BIGINT PRIMARY KEY,
+          credit_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
+          used_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
+          available_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
+          updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS dbo.commerza_seller_cp_requests (
+          id BIGSERIAL PRIMARY KEY,
+          pmid BIGINT NOT NULL,
+          bank_name VARCHAR(150) NOT NULL DEFAULT '',
+          amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+          cp_points NUMERIC(18,2) NOT NULL DEFAULT 0,
+          paymode VARCHAR(40) NOT NULL DEFAULT '',
+          reference_no VARCHAR(100) NOT NULL DEFAULT '',
+          reference_date VARCHAR(40) NOT NULL DEFAULT '',
+          tx_id VARCHAR(64) NOT NULL DEFAULT '',
+          receipt_url TEXT NOT NULL DEFAULT '',
+          remark TEXT NOT NULL DEFAULT '',
+          admin_remark TEXT NOT NULL DEFAULT '',
+          status VARCHAR(30) NOT NULL DEFAULT 'Pending',
+          created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+          processed_at TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS dbo.commerza_seller_cp_ledger (
+          id BIGSERIAL PRIMARY KEY,
+          pmid BIGINT NOT NULL,
+          customer_regno BIGINT NOT NULL DEFAULT 0,
+          customer_username VARCHAR(80) NOT NULL DEFAULT '',
+          customer_name VARCHAR(160) NOT NULL DEFAULT '',
+          customer_mobile VARCHAR(30) NOT NULL DEFAULT '',
+          customer_email VARCHAR(160) NOT NULL DEFAULT '',
+          order_id VARCHAR(80) NOT NULL DEFAULT '',
+          direction VARCHAR(16) NOT NULL DEFAULT 'DEBIT',
+          cp_points NUMERIC(18,2) NOT NULL DEFAULT 0,
+          remark TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS dbo.commerza_qr_cashback_requests (
+          id BIGSERIAL PRIMARY KEY,
+          pmid BIGINT NOT NULL,
+          shop_code VARCHAR(80) NOT NULL DEFAULT '',
+          customer_regno BIGINT NOT NULL DEFAULT 0,
+          customer_username VARCHAR(80) NOT NULL DEFAULT '',
+          customer_name VARCHAR(160) NOT NULL DEFAULT '',
+          customer_mobile VARCHAR(30) NOT NULL DEFAULT '',
+          customer_email VARCHAR(160) NOT NULL DEFAULT '',
+          order_no VARCHAR(80) NOT NULL DEFAULT '',
+          bill_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+          cp_points NUMERIC(18,2) NOT NULL DEFAULT 0,
+          receipt_url TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          status VARCHAR(30) NOT NULL DEFAULT 'Pending',
+          admin_remark TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+          processed_at TIMESTAMP
+        );
+      `);
+    })().catch((e) => { schemaReady = null; throw e; });
+  }
+  return schemaReady;
+}
+
+async function getOrCreateConfig(pmid) {
+  await ensureCashbackSchema();
+  let row = await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.merchant_configuration WHERE merchant_id = @pmid ORDER BY mcid ASC LIMIT 1',
+    { pmid }
+  );
+  if (!row) {
+    row = await db.queryOne(
+      DB,
+      `INSERT INTO dbo.merchant_configuration
+         (merchant_id, cash_back_bill_amout_flag, cash_back_reciept_upload_flag, cash_back_type, cash_back_value)
+       VALUES (@pmid, true, true, 'P', 1)
+       RETURNING *`,
+      { pmid }
+    );
+  }
+  return {
+    mcid: Number(row.mcid),
+    merchantId: Number(row.merchant_id),
+    billAmountFlag: row.cash_back_bill_amout_flag ? 1 : 0,
+    receiptUploadFlag: row.cash_back_reciept_upload_flag ? 1 : 0,
+    cashbackType: String(row.cash_back_type || 'P').toUpperCase() === 'F' ? 'F' : 'P',
+    cashbackValue: Number(row.cash_back_value ?? 1),
+  };
+}
+
+async function getCpWallet(pmid, t = null) {
+  await ensureCashbackSchema();
+  const runner = t || { queryOne: (sql, params) => db.queryOne(DB, sql, params) };
+  let row = await runner.queryOne(
+    'SELECT pmid, credit_cp, used_cp, available_cp FROM dbo.commerza_seller_cp_wallet WHERE pmid = @pmid',
+    { pmid }
+  );
+  if (!row) {
+    row = await runner.queryOne(
+      `INSERT INTO dbo.commerza_seller_cp_wallet (pmid, credit_cp, used_cp, available_cp)
+       VALUES (@pmid, 0, 0, 0)
+       ON CONFLICT (pmid) DO UPDATE SET updated_at = NOW()
+       RETURNING pmid, credit_cp, used_cp, available_cp`,
+      { pmid }
+    );
+  }
+  return {
+    totalCredit: Number(row?.credit_cp || 0),
+    totalUsed: Number(row?.used_cp || 0),
+    availableCp: Number(row?.available_cp || 0),
+  };
+}
+
+async function creditCustomerCppoint(regno, cpPoints) {
+  if (!regno || cpPoints <= 0) return;
+  await db.tx('affiliate', async (t) => {
+    const existing = await t.queryOne('SELECT regno FROM dbo.cppoint WHERE regno = @r LIMIT 1', { r: regno });
+    if (existing) {
+      await t.query('UPDATE dbo.cppoint SET amount = COALESCE(amount, 0) + @amt WHERE regno = @r', { r: regno, amt: cpPoints });
+    } else {
+      await t.query('INSERT INTO dbo.cppoint (regno, amount) VALUES (@r, @amt)', { r: regno, amt: cpPoints });
+    }
+  });
+}
+
+// 1. Configuration Setting
+router.get('/api/partner/cashback/config', ...guard, asyncHandler(async (req, res) => {
+  const config = await getOrCreateConfig(Number(req.user.pmid));
+  res.json({ status: 'true', config });
+}));
+
+router.put('/api/partner/cashback/config', ...guard, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  await getOrCreateConfig(pmid);
+  const billAmountFlag = String(req.body?.billAmountFlag ?? '1') === '1' || req.body?.billAmountFlag === true;
+  const receiptUploadFlag = String(req.body?.receiptUploadFlag ?? '1') === '1' || req.body?.receiptUploadFlag === true;
+  const cashbackType = String(req.body?.cashbackType || 'P').trim().toUpperCase() === 'F' ? 'F' : 'P';
+  const cashbackValue = Math.max(0, Number(req.body?.cashbackValue ?? 1) || 0);
+
+  await db.query(
+    DB,
+    `UPDATE dbo.merchant_configuration
+     SET cash_back_bill_amout_flag = @billFlag,
+         cash_back_reciept_upload_flag = @rcptFlag,
+         cash_back_type = @cbType,
+         cash_back_value = @cbVal
+     WHERE merchant_id = @pmid`,
+    { pmid, billFlag: billAmountFlag, rcptFlag: receiptUploadFlag, cbType: cashbackType, cbVal: cashbackValue }
+  );
+  const config = await getOrCreateConfig(pmid);
+  res.json({ status: 'true', message: 'Configuration updated', config });
+}));
+
+// 2. Balance & Banks
+router.get('/api/partner/cashback/balance', ...guard, asyncHandler(async (req, res) => {
+  const wallet = await getCpWallet(Number(req.user.pmid));
+  res.json({ status: 'true', ...wallet });
+}));
+
+router.get('/api/partner/cashback/banks', ...guard, asyncHandler(async (_req, res) => {
+  const banks = [
+    { id: 1, label: 'HDFC (50200119109877)', holderName: 'M/S. CLUSTER LEVEL MARKETING PRIVATE LIMITED', upiId: '9946220005.eazypay@icici' },
+    { id: 2, label: 'ICICI (Current A/C)', holderName: 'M/S. CLUSTER LEVEL MARKETING PRIVATE LIMITED', upiId: '9946220005.eazypay@icici' },
+  ];
+  res.json({ status: 'true', banks });
+}));
+
+// 3. C Point Request & List
+router.post('/api/partner/cashback/cp-request', ...guard, receiptUpload.single('receipt'), asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const bankName = String(req.body?.bankName || '').trim();
+  const amount = Number(req.body?.amount || 0);
+  const cpPoints = Number(req.body?.cpPoints || amount || 0);
+  const paymode = String(req.body?.paymode || '').trim();
+  const referenceNo = String(req.body?.referenceNo || '').trim();
+  const referenceDate = String(req.body?.referenceDate || new Date().toISOString().slice(0, 10)).trim();
+  const remark = String(req.body?.remark || '').trim();
+  const receiptUrl = req.file ? `/uploads/receipts/${req.file.filename}` : String(req.body?.receiptUrl || '').trim();
+
+  if (!bankName) return res.status(400).json({ status: 'false', message: 'Select Bank is required' });
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ status: 'false', message: 'Enter a valid Amount' });
+  if (!Number.isFinite(cpPoints) || cpPoints <= 0) return res.status(400).json({ status: 'false', message: 'Enter valid CP Points' });
+  if (!paymode) return res.status(400).json({ status: 'false', message: 'Select Payment Mode' });
+
+  const txId = crypto.randomBytes(12).toString('hex').toUpperCase();
+  const row = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_seller_cp_requests
+       (pmid, bank_name, amount, cp_points, paymode, reference_no, reference_date, tx_id, receipt_url, remark, status)
+     VALUES (@pmid, @bankName, @amount, @cpPoints, @paymode, @referenceNo, @referenceDate, @txId, @receiptUrl, @remark, 'Pending')
+     RETURNING *`,
+    { pmid, bankName, amount, cpPoints, paymode, referenceNo, referenceDate, txId, receiptUrl, remark }
+  );
+  res.json({ status: 'true', message: 'C Point request submitted for Admin approval', request: row });
+}));
+
+router.get('/api/partner/cashback/cp-requests', ...guard, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const fromDate = String(req.query.fromDate || '').trim();
+  const toDate = String(req.query.toDate || '').trim();
+  const search = String(req.query.search || '').trim();
+
+  let where = 'pmid = @pmid';
+  if (fromDate) where += ' AND created_at::date >= @fromDate::date';
+  if (toDate) where += ' AND created_at::date <= @toDate::date';
+  if (search) where += ' AND (reference_no ILIKE @q OR tx_id ILIKE @q OR paymode ILIKE @q OR remark ILIKE @q OR admin_remark ILIKE @q)';
+
+  const requests = await db.query(
+    DB,
+    `SELECT id, bank_name, amount, cp_points, paymode, reference_no, reference_date, tx_id, receipt_url, remark, admin_remark, status, created_at, processed_at
+     FROM dbo.commerza_seller_cp_requests
+     WHERE ${where}
+     ORDER BY id DESC LIMIT 200`,
+    { pmid, fromDate: fromDate || null, toDate: toDate || null, q: `%${search}%` }
+  );
+  res.json({ status: 'true', requests });
+}));
+
+// 4. Transfer Cashback + Customer Lookup
+router.get('/api/partner/cashback/customer-lookup', ...guard, asyncHandler(async (req, res) => {
+  const q = String(req.query.query || '').trim();
+  if (!q) return res.json({ status: 'true', customer: null });
+  const m = await db.queryOne(
+    'affiliate',
+    `SELECT regno, loginid, username, fname, lname, mobile, emailid
+     FROM dbo.member_master
+     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q OR lower(emailid) = lower(@q)
+     LIMIT 1`,
+    { q }
+  );
+  if (!m) return res.json({ status: 'true', customer: null });
+  res.json({
+    status: 'true',
+    customer: {
+      regno: Number(m.regno),
+      loginId: m.loginid,
+      username: m.username || m.loginid,
+      name: [m.fname, m.lname].filter(Boolean).join(' ').trim() || m.loginid,
+      mobile: m.mobile || '',
+      email: m.emailid || '',
+    },
+  });
+}));
+
+router.post('/api/partner/cashback/transfer', ...guard, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const orderId = String(req.body?.orderId || '').trim();
+  const customerId = String(req.body?.customerId || '').trim();
+  const cpPoints = Number(req.body?.cpPoints || 0);
+  const remark = String(req.body?.remark || '').trim() || `Cashback transfer for Order ${orderId}`;
+
+  if (!orderId) return res.status(400).json({ status: 'false', message: 'Order Id is required' });
+  if (!customerId) return res.status(400).json({ status: 'false', message: 'Customer Id is required' });
+  if (!Number.isFinite(cpPoints) || cpPoints <= 0) return res.status(400).json({ status: 'false', message: 'Enter valid CP Point amount' });
+
+  const cust = await db.queryOne(
+    'affiliate',
+    `SELECT regno, loginid, username, fname, lname, mobile, emailid
+     FROM dbo.member_master
+     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
+     LIMIT 1`,
+    { q: customerId }
+  );
+  if (!cust) return res.status(404).json({ status: 'false', message: `Customer "${customerId}" not found` });
+
+  const custName = [cust.fname, cust.lname].filter(Boolean).join(' ').trim() || cust.loginid;
+  await getCpWallet(pmid);
+
+  const updated = await db.tx(DB, async (t) => {
+    const debited = await t.queryOne(
+      `UPDATE dbo.commerza_seller_cp_wallet
+       SET used_cp = used_cp + @cp,
+           available_cp = available_cp - @cp,
+           updated_at = NOW()
+       WHERE pmid = @pmid AND available_cp >= @cp
+       RETURNING credit_cp, used_cp, available_cp`,
+      { pmid, cp: cpPoints }
+    );
+    if (!debited) return null;
+    await t.query(
+      `INSERT INTO dbo.commerza_seller_cp_ledger
+         (pmid, customer_regno, customer_username, customer_name, customer_mobile, customer_email, order_id, direction, cp_points, remark)
+       VALUES (@pmid, @regno, @uname, @name, @mobile, @email, @orderId, 'DEBIT', @cp, @remark)`,
+      {
+        pmid,
+        regno: Number(cust.regno),
+        uname: cust.loginid || cust.username || customerId,
+        name: custName,
+        mobile: cust.mobile || '',
+        email: cust.emailid || '',
+        orderId,
+        cp: cpPoints,
+        remark,
+      }
+    );
+    return debited;
+  });
+
+  if (!updated) {
+    return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet.' });
+  }
+
+  await creditCustomerCppoint(Number(cust.regno), cpPoints);
+  res.json({
+    status: 'true',
+    message: `Transferred ${cpPoints} CP Points to ${custName} (${cust.loginid}).`,
+    availableCp: Number(updated.available_cp),
+  });
+}));
+
+// 5. C Point Statement
+router.get('/api/partner/cashback/statement', ...guard, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const fromDate = String(req.query.fromDate || '').trim();
+  const toDate = String(req.query.toDate || '').trim();
+  const search = String(req.query.search || '').trim();
+
+  let where = 'pmid = @pmid';
+  if (fromDate) where += ' AND created_at::date >= @fromDate::date';
+  if (toDate) where += ' AND created_at::date <= @toDate::date';
+  if (search) where += ' AND (customer_username ILIKE @q OR customer_name ILIKE @q OR customer_mobile ILIKE @q OR order_id ILIKE @q OR remark ILIKE @q)';
+
+  const [wallet, rows] = await Promise.all([
+    getCpWallet(pmid),
+    db.query(
+      DB,
+      `SELECT id, customer_username, customer_name, customer_mobile, customer_email, order_id, direction, cp_points, remark, created_at
+       FROM dbo.commerza_seller_cp_ledger
+       WHERE ${where}
+       ORDER BY id DESC LIMIT 300`,
+      { pmid, fromDate: fromDate || null, toDate: toDate || null, q: `%${search}%` }
+    ),
+  ]);
+
+  res.json({ status: 'true', ...wallet, rows });
+}));
+
+// 6. Generate QR
+router.get('/api/partner/cashback/qr', ...guard, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const [shop, config, loginRow] = await Promise.all([
+    db.queryOne(DB, 'SELECT pmid, companyname, address, pincode, areaname, mobileno, comemailid FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid }),
+    getOrCreateConfig(pmid),
+    db.queryOne(DB, 'SELECT loginid FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid }),
+  ]);
+
+  const shopCode = String(loginRow?.loginid || req.user?.userName || `SHOP${pmid}`).trim();
+  const qrPayload = JSON.stringify({
+    app: 'commerzaa',
+    type: 'shop_cashback',
+    pmid,
+    shopCode,
+  });
+  const qrDataUrl = await QRCode.toDataURL(qrPayload, {
+    width: 360,
+    margin: 2,
+    color: { dark: '#0b2a36', light: '#ffffff' },
+  });
+
+  res.json({
+    status: 'true',
+    shopCode,
+    shopName: shop?.companyname || `Shop #${pmid}`,
+    address: shop?.address || '',
+    qrPayload,
+    qrDataUrl,
+    config,
+  });
+}));
+
+// 7. QR C Point Request (List + Send / Reject)
+router.get('/api/partner/cashback/qr-requests', ...guard, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const fromDate = String(req.query.fromDate || '').trim();
+  const toDate = String(req.query.toDate || '').trim();
+  const status = String(req.query.status || 'all').trim();
+  const search = String(req.query.search || '').trim();
+
+  let where = 'pmid = @pmid';
+  if (fromDate) where += ' AND created_at::date >= @fromDate::date';
+  if (toDate) where += ' AND created_at::date <= @toDate::date';
+  if (status && status.toLowerCase() !== 'all') where += ' AND lower(status) = lower(@status)';
+  if (search) where += ' AND (customer_name ILIKE @q OR customer_username ILIKE @q OR order_no ILIKE @q OR customer_mobile ILIKE @q)';
+
+  const requests = await db.query(
+    DB,
+    `SELECT id, customer_regno, customer_username, customer_name, customer_mobile, customer_email,
+            order_no, bill_amount, cp_points, receipt_url, note, status, admin_remark, created_at, processed_at
+     FROM dbo.commerza_qr_cashback_requests
+     WHERE ${where}
+     ORDER BY id DESC LIMIT 200`,
+    { pmid, fromDate: fromDate || null, toDate: toDate || null, status: status || null, q: `%${search}%` }
+  );
+  res.json({ status: 'true', requests });
+}));
+
+router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  const remark = String(req.body?.remark || '').trim();
+
+  if (!['send', 'approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: 'Invalid action' });
+  }
+
+  const row = await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.commerza_qr_cashback_requests WHERE id = @id AND pmid = @pmid LIMIT 1',
+    { id, pmid }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'QR request not found' });
+  if (String(row.status).toLowerCase() !== 'pending') {
+    return res.status(400).json({ status: 'false', message: `Request already ${row.status}` });
+  }
+
+  if (action === 'reject') {
+    await db.query(
+      DB,
+      `UPDATE dbo.commerza_qr_cashback_requests
+       SET status = 'Rejected', admin_remark = @remark, processed_at = NOW()
+       WHERE id = @id`,
+      { id, remark: remark || 'Rejected by seller' }
+    );
+    return res.json({ status: 'true', message: 'QR cashback request rejected' });
+  }
+
+  const cpPoints = Number(row.cp_points || 0);
+  await getCpWallet(pmid);
+
+  const ok = await db.tx(DB, async (t) => {
+    if (cpPoints > 0) {
+      const debited = await t.queryOne(
+        `UPDATE dbo.commerza_seller_cp_wallet
+         SET used_cp = used_cp + @cp,
+             available_cp = available_cp - @cp,
+             updated_at = NOW()
+         WHERE pmid = @pmid AND available_cp >= @cp
+         RETURNING available_cp`,
+        { pmid, cp: cpPoints }
+      );
+      if (!debited) return false;
+    }
+
+    await t.query(
+      `UPDATE dbo.commerza_qr_cashback_requests
+       SET status = 'Approved', admin_remark = @remark, processed_at = NOW()
+       WHERE id = @id`,
+      { id, remark: remark || 'Approved & credited via Merchant Wallet' }
+    );
+
+    await t.query(
+      `INSERT INTO dbo.commerza_seller_cp_ledger
+         (pmid, customer_regno, customer_username, customer_name, customer_mobile, customer_email, order_id, direction, cp_points, remark)
+       VALUES (@pmid, @regno, @uname, @name, @mobile, @email, @orderNo, 'DEBIT', @cp, @remark)`,
+      {
+        pmid,
+        regno: Number(row.customer_regno || 0),
+        uname: row.customer_username || '',
+        name: row.customer_name || '',
+        mobile: row.customer_mobile || '',
+        email: row.customer_email || '',
+        orderNo: row.order_no || '',
+        cp: cpPoints,
+        remark: remark || `QR Cashback approved for bill ₹${Number(row.bill_amount || 0).toFixed(2)}`,
+      }
+    );
+    return true;
+  });
+
+  if (!ok) {
+    return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet to approve this request.' });
+  }
+
+  await creditCustomerCppoint(Number(row.customer_regno || 0), cpPoints);
+  res.json({ status: 'true', message: `Approved! ${cpPoints} CP Points credited to ${row.customer_name || row.customer_username}.` });
+}));
+
+// ---- Public / Customer App QR Scan Endpoints ----
+router.get('/api/storefront/shop-qr/:shopCode', asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const code = String(req.params.shopCode || '').trim();
+  const shop = await db.queryOne(
+    DB,
+    `SELECT pm.pmid, pm.companyname, pm.address, pm.pincode, pm.areaname, pl.loginid
+     FROM portal_master pm
+     LEFT JOIN portal_login pl ON pl.pmid = pm.pmid
+     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code) OR pm.pmid::text = @code
+     ORDER BY pl.plid ASC LIMIT 1`,
+    { code }
+  );
+  if (!shop) return res.status(404).json({ status: 'false', message: 'Registered shop not found' });
+
+  const config = await getOrCreateConfig(Number(shop.pmid));
+  res.json({
+    status: 'true',
+    shop: {
+      pmid: Number(shop.pmid),
+      shopCode: shop.loginid || String(shop.pmid),
+      shopName: shop.companyname,
+      address: shop.address || '',
+      pincode: shop.pincode || '',
+      areaName: shop.areaname || '',
+    },
+    scanFields: {
+      billAmountRequired: config.billAmountFlag === 1,
+      receiptUploadRequired: config.receiptUploadFlag === 1,
+      cashbackType: config.cashbackType,
+      cashbackValue: config.cashbackValue,
+    },
+  });
+}));
+
+router.post('/api/storefront/shop-qr/upload-receipt', receiptUpload.single('receipt'), asyncHandler(async (req, res) => {
+  if (!req.file) return res.status(400).json({ status: 'false', message: 'Receipt image is required' });
+  res.json({ status: 'true', receiptUrl: `/uploads/receipts/${req.file.filename}` });
+}));
+
+router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const shopCode = String(req.body?.shopCode || req.body?.pmid || '').trim();
+  const customerId = String(req.body?.customerId || req.body?.customerUsername || req.user?.loginid || req.user?.userName || '').trim();
+  const billAmount = Number(req.body?.billAmount || 0);
+  const receiptUrl = String(req.body?.receiptUrl || '').trim();
+  const note = String(req.body?.note || '').trim();
+
+  if (!shopCode) return res.status(400).json({ status: 'false', message: 'Shop code is required' });
+  if (!customerId) return res.status(400).json({ status: 'false', message: 'Customer ID is required' });
+
+  const shop = await db.queryOne(
+    DB,
+    `SELECT pm.pmid, pm.companyname, pl.loginid
+     FROM portal_master pm
+     LEFT JOIN portal_login pl ON pl.pmid = pm.pmid
+     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code) OR pm.pmid::text = @code
+     ORDER BY pl.plid ASC LIMIT 1`,
+    { code: shopCode }
+  );
+  if (!shop) return res.status(404).json({ status: 'false', message: 'Shop not found' });
+
+  const config = await getOrCreateConfig(Number(shop.pmid));
+  if (config.billAmountFlag === 1 && (!Number.isFinite(billAmount) || billAmount <= 0)) {
+    return res.status(400).json({ status: 'false', message: 'Bill amount is mandatory for this shop' });
+  }
+  if (config.receiptUploadFlag === 1 && !receiptUrl) {
+    return res.status(400).json({ status: 'false', message: 'Receipt image is mandatory for this shop' });
+  }
+
+  const cust = await db.queryOne(
+    'affiliate',
+    `SELECT regno, loginid, username, fname, lname, mobile, emailid
+     FROM dbo.member_master
+     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
+     LIMIT 1`,
+    { q: customerId }
+  );
+  if (!cust) return res.status(404).json({ status: 'false', message: 'Customer account not found' });
+
+  const cpPoints = config.cashbackType === 'P'
+    ? Math.round(((Math.max(0, billAmount) * config.cashbackValue) / 100) * 100) / 100
+    : config.cashbackValue;
+  const orderNo = `${Date.now().toString().slice(-7)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const custName = [cust.fname, cust.lname].filter(Boolean).join(' ').trim() || cust.loginid;
+
+  const created = await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_qr_cashback_requests
+       (pmid, shop_code, customer_regno, customer_username, customer_name, customer_mobile, customer_email,
+        order_no, bill_amount, cp_points, receipt_url, note, status)
+     VALUES (@pmid, @shopCode, @regno, @uname, @name, @mobile, @email, @orderNo, @bill, @cp, @rcpt, @note, 'Pending')
+     RETURNING *`,
+    {
+      pmid: Number(shop.pmid),
+      shopCode: shop.loginid || shopCode,
+      regno: Number(cust.regno),
+      uname: cust.loginid || cust.username || customerId,
+      name: custName,
+      mobile: cust.mobile || '',
+      email: cust.emailid || '',
+      orderNo,
+      bill: Math.max(0, billAmount),
+      cp: Math.max(0, cpPoints),
+      rcpt: receiptUrl,
+      note,
+    }
+  );
+
+  res.json({
+    status: 'true',
+    message: 'Cashback request submitted! Waiting for merchant verification.',
+    request: created,
+  });
+}));
+
+module.exports = router;
