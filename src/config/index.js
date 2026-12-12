@@ -44,6 +44,7 @@ module.exports = {
     },
   },
   encryptionKey: env.ENCRYPTION_KEY || 'change-me-in-env',
+  adminEncryptionKey: env.ADMIN_ENCRYPTION_KEY || env.ENCRYPTION_KEY || 'change-me-in-env',
   uploadDir: path.resolve(env.UPLOAD_DIR || './uploads'),
   app: {
     RechargeTokenKey: env.RECHARGE_TOKEN_KEY || '',

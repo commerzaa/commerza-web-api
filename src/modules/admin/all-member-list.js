@@ -28,6 +28,55 @@ const { PdfTable, renderPdf } = require('./_shared/batch03-pdf');
 const router = express.Router();
 const C = 'All_Member_List';
 
+let procFixed = null;
+function ensureAllMemberListProc() {
+  if (!procFixed) {
+    procFixed = db.query(DB, `
+      CREATE OR REPLACE FUNCTION dbo.usp_all_memberlist(startrowindex text DEFAULT '1'::text, maxrows text DEFAULT '100000'::text, searchfield text DEFAULT ''::text, searchvalue text DEFAULT ''::text, fromdate text DEFAULT ''::text, todate text DEFAULT ''::text, usertype text DEFAULT ''::text, memtype text DEFAULT '0'::text, joiningtype text DEFAULT '0'::text, varifiedpanstatus text DEFAULT ''::text, userdownlinemember text DEFAULT ''::text, side text DEFAULT '0'::text, emp_id text DEFAULT '1'::text, page_name text DEFAULT ''::text, sessionid text DEFAULT '0'::text, activationdate text DEFAULT ''::text, orderbydate text DEFAULT ''::text, mainsearch text DEFAULT ''::text, ddlidstatus text DEFAULT ''::text, rankid text DEFAULT '0'::text)
+       RETURNS TABLE(rownumber bigint, regno bigint, loginid text, membername text, mobile text, respounserid text, respounseremailid text, respounsername text, regdate text, panno text, username text, pbv numeric, cityname text, activestatus text, pv numeric, lid text, rid text, rootid text, tlbv numeric, trbv numeric, paidbv numeric, active boolean, emailid text, statename text, kycstatus boolean, sponsername text, doc text, joiningtype_ integer, address text, parentid text, totalcount bigint)
+       LANGUAGE plpgsql
+       STABLE
+      AS $function$
+      #variable_conflict use_column
+      declare
+        v_field text := coalesce($3, ''); v_value text := coalesce($4, ''); v_date text := lower(coalesce($16, '')); v_asc boolean := lower(coalesce($17, '')) = 'asc';
+      begin
+        if v_field = '' and v_value = '' then v_field := cmz_adm_master_field($18); v_value := coalesce($18, ''); end if;
+        return query
+        with f as (
+          select m, p, s.loginid s_login, s.emailid s_email, s.username s_user, case when s.regno is null then '' else cmz_adm_name(s) end s_name,
+                 row_number() over (order by case when v_asc then m.regdate end asc, case when not v_asc then m.regdate end desc, m.regno desc) rn, count(*) over () cnt
+          from member_master m
+          left join member_performance p on p.loginid = m.loginid
+          left join member_master s on s.loginid = m.sponserid
+          where coalesce(m.username, '') <> ''
+            and (coalesce($7, '') in ('', 'Manager') or m.active::int = cmz_int($7))
+            and (coalesce($19, '') = '' or m.status::int = cmz_int($19))
+            and (coalesce(cmz_int($20), 0) <= 0 or m.rankid = cmz_int($20))
+            and cmz_adm_search(m, v_field, v_value)
+            and (coalesce($10, '') not in ('NotUpdated', 'UnVerified', 'Verified') or ($10 = 'NotUpdated' and coalesce(m.panno, '') = '')
+                 or ($10 = 'UnVerified' and coalesce(m.kycstatus, false) = false) or ($10 = 'Verified' and coalesce(m.kycstatus, false) = true))
+            and case v_date when 'joining date' then cmz_adm_range(m.regdate::date, $5, $6) when 'activation date' then cmz_adm_range(m.doc::date, $5, $6)
+                     when '' then cmz_adm_range(m.regdate::date, $5, $6, false) else true end
+            and (coalesce(cmz_int($9), 0) <> 2 or m.joiningtype = 2)
+            and (coalesce($11, '') = '' or cmz_adm_in_downline(m.loginid, $11, $12))
+        )
+        select f.rn, (f.m).regno, (f.m).loginid::text, cmz_adm_name(f.m), (f.m).mobile::text, f.s_login::text, coalesce(f.s_email, '')::text, f.s_name,
+          to_char((f.m).regdate, 'DD Mon YYYY'), coalesce((f.m).panno, '')::text, (f.m).username::text, coalesce((f.p).pbv, 0)::numeric, coalesce((f.m).cityname, '')::text,
+          case (f.m).status when false then 'DEACTIVE' when true then 'ACTIVE' end, coalesce((f.p).ppv, 0)::numeric, (f.m).leftid::text, (f.m).rightid::text, (f.m).rootid::text,
+          coalesce((f.p).tlbv, 0)::numeric, coalesce((f.p).trbv, 0)::numeric, coalesce((f.p).paidbv, 0)::numeric, (f.m).active, (f.m).emailid::text, (f.m).statename::text, coalesce((f.m).kycstatus, false),
+          coalesce(f.s_user, '')::text, to_char(coalesce((f.m).doc, '1900-01-01'), 'DD Mon YYYY'), (f.m).joiningtype, coalesce((f.m).address, '')::text,
+          coalesce((select r.username from member_master r where r.loginid = (f.m).rootid limit 1), 'N/A')::text, f.cnt
+        from f where cmz_adm_page($1, $2, f.rn) order by f.rn;
+      end $function$;
+    `).catch((err) => {
+      procFixed = null;
+      throw err;
+    });
+  }
+  return procFixed;
+}
+
 // PORT-NOTE: `private static string url, url1` - static fields shared by all requests (module state).
 // `private string regno, translatetext` are per-request instance fields (regno is only copied to Session["regno"]).
 let url = '';
@@ -80,8 +129,12 @@ async function viewAllDetailMember(Regno) {
 
 /** public void getwallettype()  => ViewBag.walletlst */
 async function getwallettype(ViewBag) {
-  const walletlist = mapRows(await db.proc(DB, 'usp_wallet_type', {}), WALLETS_PROPS);
-  ViewBag.walletlst = walletlist;
+  try {
+    const walletlist = mapRows(await db.proc(DB, 'usp_wallet_type', {}), WALLETS_PROPS);
+    ViewBag.walletlst = walletlist;
+  } catch {
+    ViewBag.walletlst = [];
+  }
 }
 
 const exportParams = (p) => ({
@@ -97,6 +150,7 @@ async function ExportReport(req, res, p) {
   const Emp_ID = req.user.emp_id;
   const MaxRows = 1000000;
   // DBO.USP_ALL_MEMBERLIST (20 params here: no @RANKID)
+  await ensureAllMemberListProc();
   const AllEPinRequestsList = mapRows(await db.proc(DB, 'USP_ALL_MEMBERLIST', {
     STARTROWINDEX: '1', MAXROWS: MaxRows, ...exportParams(p), EMP_ID: Emp_ID, PAGE_NAME: url, SESSIONID: '0',
     ACTIVATIONDATE: p.activationdate, ORDERBYDATE: p.orderbydate, MAINSEARCH: p.MainSearch, DDLIDSTATUS: p.ddlIDStatus,
@@ -155,6 +209,7 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/All-Mem
   ViewBag.excelactive = await CheckPermissions.GetExcelPermission(url);
   const MaxRows = Number(dynamicpagging);
   if (page === null) page = 1;
+  await ensureAllMemberListProc();
   const rows = await db.proc(DB, 'USP_ALL_MEMBERLIST', {
     STARTROWINDEX: page, MAXROWS: MaxRows, ...exportParams(p), EMP_ID: Empid, PAGE_NAME: url, SESSIONID: '0',
     ACTIVATIONDATE: p.activationdate, ORDERBYDATE: p.orderbydate, MAINSEARCH: p.MainSearch, DDLIDSTATUS: p.ddlIDStatus, RANKID: '0',
