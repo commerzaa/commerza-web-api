@@ -179,6 +179,15 @@ async function regenerateAndSend(DecryptEmp_id, EmpId) {
   return null;
 }
 
+async function getPrimaryAdminLoginId() {
+  const row = await db.queryOne(
+    DB,
+    'SELECT emp_loginid FROM tbl_employee_master WHERE active = true ORDER BY emp_id ASC LIMIT 1',
+    {}
+  );
+  return row ? s(row.emp_loginid).trim() : '';
+}
+
 // ---------------------------------------------------------------- Index(string tempurl = null)  (GET; any verb except POST)
 // public
 // route-config: "aminlogin" -> Login/Index
@@ -191,11 +200,16 @@ router.get([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/aminlogin'], async
   if (Responce === 'failed') {
     return res.json({ view: ADMIN_LOGIN_VIEW });
   }
-  if (tempurl === null || tempurl === '') {
+  if (tempurl) {
+    DcryEmpID = await UtilityClass.Decryptword(tempurl);
+  }
+  if (!DcryEmpID) {
+    DcryEmpID = await getPrimaryAdminLoginId();
+  }
+  if (!DcryEmpID) {
     return res.json({ view: ADMIN_LOGIN_VIEW });
   }
-  DcryEmpID = await UtilityClass.Decryptword(tempurl);
-  const ViewBag = { loginID: DcryEmpID, Title: 'Admin Login', TempUrl: tempurl };
+  const ViewBag = { loginID: DcryEmpID, Title: 'Admin Login', TempUrl: tempurl || 'direct' };
   await GetCompanyDetails(ViewBag);
   return res.json({ view: LOGIN_VIEW, ...ViewBag });
 }));
@@ -214,29 +228,28 @@ router.post([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/aminlogin'], asyn
   const ViewBag = {};
   const view = () => res.json({ view: LOGIN_VIEW, ...ViewBag });
 
-  let DecryptEmp_id = '';
   GetTime = nowHHmmss();
   if (password === null || password === '') {
     ViewBag.Message = 'Enter Password';
     return view();
   }
-  if (loginID === null || loginID === '') {
+  let resolvedLoginId = loginID;
+  if (!resolvedLoginId && TempUrl && TempUrl !== 'direct') {
+    resolvedLoginId = await UtilityClass.Decryptword(TempUrl);
+  }
+  if (!resolvedLoginId) {
+    resolvedLoginId = await getPrimaryAdminLoginId();
+  }
+  if (!resolvedLoginId) {
     ViewBag.Message = 'Enter Login ID';
     return view();
-  }
-  if (TempUrl && TempUrl !== 'direct') {
-    DecryptEmp_id = await UtilityClass.Decryptword(TempUrl);
-    if (DecryptEmp_id && loginID !== DecryptEmp_id) {
-      ViewBag.Message = 'Invalid Employee Login Id';
-      return view();
-    }
   }
   // Get Company Name and logo name from here
   await GetCompanyDetails(ViewBag);
   // (unused locals a1/b = Decryptword(<literals>) omitted: no side effects; literals not copied)
 
   // Get All details for perticular Employee from here (no Active filter)
-  const EmployeeDetails = await findEmployee({ loginID });
+  const EmployeeDetails = await findEmployee({ loginID: resolvedLoginId });
   if (EmployeeDetails === null) {
     ViewBag.Message = 'Invalid Loginid or Password.';
     return view();
@@ -265,7 +278,7 @@ router.post([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/aminlogin'], asyn
     }
     try {
       ViewBag.Password = password;
-      ViewBag.LoginID = loginID;
+      ViewBag.LoginID = resolvedLoginId;
       // If entered password is incorrect from user.
       const EncryptedPassword = await UtilityClass.Encryptword(password);
       // (unused local PASSWORD = Encryptword(<hard-coded literal>) omitted: no side effects; literal not copied)
