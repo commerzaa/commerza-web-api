@@ -3,7 +3,7 @@
 const express = require('express');
 const { query, queryOne, scalar, exec, proc, procOne } = require('../db');
 const { mapRows } = require('../utils/shape');
-const { signToken, auth } = require('../middleware/auth');
+const { signToken, auth, optionalAuth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const UtilityClass = require('../lib/UtilityClass');
 const GetIP = require('../lib/GetIP');
@@ -111,7 +111,7 @@ router.post('/api/MemberSignIn', asyncHandler(async (req, res) => {
 }));
 
 // public
-router.post('/api/SignUpNow', asyncHandler(async (req, res) => {
+router.post('/api/SignUpNow', optionalAuth, asyncHandler(async (req, res) => {
   try {
     let { email, password, username, MobileNo, Sponser, VerificationCode, Cityname, FullName, GoogleCaptcha, side,
       DOB, parentid, Lastname, StateName, Otp, VerificationEmailOtp, Pincode, CouponCode, Btcaddress,
@@ -146,8 +146,11 @@ router.post('/api/SignUpNow', asyncHandler(async (req, res) => {
       // OTP verification is commented out in the legacy code
     }
     // Email must be verified with a code from POST /api/VerifyEmailOTP (Purpose signup), as on /member/visitor_signup/SignUpNow.
-    // MEMBER_SIGNUP_EMAIL_VERIFY=false turns this off (e.g. for an older mobile app that cannot send the token yet).
-    if (String(process.env.MEMBER_SIGNUP_EMAIL_VERIFY || 'true').toLowerCase() !== 'false'
+    // Logged-in members adding a referral from the Member Portal (Add New Referral) do not require email OTP.
+    // MEMBER_SIGNUP_EMAIL_VERIFY=false also turns this off (e.g. for an older mobile app that cannot send the token yet).
+    const isMemberPortalReferral = Boolean(req.user && req.user.userType === 'member');
+    if (!isMemberPortalReferral
+      && String(process.env.MEMBER_SIGNUP_EMAIL_VERIFY || 'true').toLowerCase() !== 'false'
       && !require('./email-otp').checkEmailVerifiedToken(req.p.EmailVerifiedToken, email, 'signup')) {
       return res.json({ status: 'false', message: 'Please verify the email address with the code we sent.' });
     }
