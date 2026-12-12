@@ -220,13 +220,16 @@ router.post([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/aminlogin'], asyn
     ViewBag.Message = 'Enter Password';
     return view();
   }
-  if ((TempUrl === null || TempUrl === '') || (loginID === null || loginID === '')) {
-    return res.json({ redirect: '~/Views/PageNotFound/Index.cshtml' });
-  }
-  DecryptEmp_id = await UtilityClass.Decryptword(TempUrl);
-  if (loginID !== DecryptEmp_id) {
-    ViewBag.Message = 'Invalid Employee Login Id';
+  if (loginID === null || loginID === '') {
+    ViewBag.Message = 'Enter Login ID';
     return view();
+  }
+  if (TempUrl && TempUrl !== 'direct') {
+    DecryptEmp_id = await UtilityClass.Decryptword(TempUrl);
+    if (DecryptEmp_id && loginID !== DecryptEmp_id) {
+      ViewBag.Message = 'Invalid Employee Login Id';
+      return view();
+    }
   }
   // Get Company Name and logo name from here
   await GetCompanyDetails(ViewBag);
@@ -234,8 +237,10 @@ router.post([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/aminlogin'], asyn
 
   // Get All details for perticular Employee from here (no Active filter)
   const EmployeeDetails = await findEmployee({ loginID });
-  // PORT-NOTE: legacy read EmployeeDetails.Emp_ID BEFORE the null check => unknown login id = unhandled NullReferenceException (HTTP 500).
-  if (EmployeeDetails === null) throw new Error('Object reference not set to an instance of an object.');
+  if (EmployeeDetails === null) {
+    ViewBag.Message = 'Invalid Loginid or Password.';
+    return view();
+  }
   const EmpId = EmployeeDetails.Emp_ID;
   if (EmployeeDetails !== null) {
     CheckEmpIP = await GetIP.GetLocalIP(req);
