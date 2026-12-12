@@ -57,8 +57,11 @@ function ensureCashbackSchema() {
           cash_back_bill_amout_flag BOOLEAN NOT NULL DEFAULT true,
           cash_back_reciept_upload_flag BOOLEAN NOT NULL DEFAULT true,
           cash_back_type VARCHAR(4) NOT NULL DEFAULT 'P',
-          cash_back_value NUMERIC(18,2) NOT NULL DEFAULT 1
+          cash_back_value NUMERIC(18,2) NOT NULL DEFAULT 1,
+          min_purchase_amount NUMERIC(18,2) NOT NULL DEFAULT 0
         );
+        ALTER TABLE dbo.merchant_configuration
+          ADD COLUMN IF NOT EXISTS min_purchase_amount NUMERIC(18,2) NOT NULL DEFAULT 0;
         CREATE TABLE IF NOT EXISTS dbo.commerza_seller_cp_wallet (
           pmid BIGINT PRIMARY KEY,
           credit_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
@@ -146,6 +149,7 @@ async function getOrCreateConfig(pmid) {
     receiptUploadFlag: row.cash_back_reciept_upload_flag ? 1 : 0,
     cashbackType: String(row.cash_back_type || 'P').toUpperCase() === 'F' ? 'F' : 'P',
     cashbackValue: Number(row.cash_back_value ?? 1),
+    minPurchaseAmount: Number(row.min_purchase_amount ?? 0),
   };
 }
 
@@ -197,6 +201,7 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
   const receiptUploadFlag = String(req.body?.receiptUploadFlag ?? '1') === '1' || req.body?.receiptUploadFlag === true;
   const cashbackType = String(req.body?.cashbackType || 'P').trim().toUpperCase() === 'F' ? 'F' : 'P';
   const cashbackValue = Math.max(0, Number(req.body?.cashbackValue ?? 1) || 0);
+  const minPurchaseAmount = Math.max(0, Number(req.body?.minPurchaseAmount ?? 0) || 0);
 
   await db.query(
     DB,
@@ -204,9 +209,10 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
      SET cash_back_bill_amout_flag = @billFlag,
          cash_back_reciept_upload_flag = @rcptFlag,
          cash_back_type = @cbType,
-         cash_back_value = @cbVal
+         cash_back_value = @cbVal,
+         min_purchase_amount = @minAmt
      WHERE merchant_id = @pmid`,
-    { pmid, billFlag: billAmountFlag, rcptFlag: receiptUploadFlag, cbType: cashbackType, cbVal: cashbackValue }
+    { pmid, billFlag: billAmountFlag, rcptFlag: receiptUploadFlag, cbType: cashbackType, cbVal: cashbackValue, minAmt: minPurchaseAmount }
   );
   const config = await getOrCreateConfig(pmid);
   res.json({ status: 'true', message: 'Configuration updated', config });
@@ -574,6 +580,7 @@ router.get('/api/storefront/shop-qr/:shopCode', asyncHandler(async (req, res) =>
       receiptUploadRequired: config.receiptUploadFlag === 1,
       cashbackType: config.cashbackType,
       cashbackValue: config.cashbackValue,
+      minPurchaseAmount: config.minPurchaseAmount,
     },
   });
 }));
@@ -611,6 +618,12 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
   }
   if (config.receiptUploadFlag === 1 && !receiptUrl) {
     return res.status(400).json({ status: 'false', message: 'Receipt image is mandatory for this shop' });
+  }
+  if (config.minPurchaseAmount > 0 && (!Number.isFinite(billAmount) || billAmount < config.minPurchaseAmount)) {
+    return res.status(400).json({
+      status: 'false',
+      message: `Minimum purchase amount of ₹${config.minPurchaseAmount} is required for cashback at this shop`,
+    });
   }
 
   const cust = await db.queryOne(

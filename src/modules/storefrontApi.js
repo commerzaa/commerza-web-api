@@ -309,6 +309,12 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
   const pmid = parseInt(req.query.pmid || req.query.storeid || 0, 10) || 0;
   const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : null;
   const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : null;
+  const minDiscount = req.query.minDiscount !== undefined && req.query.minDiscount !== '' ? Number(req.query.minDiscount) : null;
+  const maxDiscount = req.query.maxDiscount !== undefined && req.query.maxDiscount !== '' ? Number(req.query.maxDiscount) : null;
+  const productIds = String(req.query.productIds || '')
+    .split(',')
+    .map((x) => parseInt(x.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0);
   const inStock = String(req.query.inStock || '').toLowerCase() === 'true';
   const brand = String(req.query.brand || '').trim();
   const sortBy = String(req.query.sortBy || 'relevance').toLowerCase();
@@ -349,6 +355,18 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
   if (maxPrice !== null && Number.isFinite(maxPrice)) {
     conds.push('COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) <= @maxPrice');
     params.maxPrice = maxPrice;
+  }
+  if (minDiscount !== null && Number.isFinite(minDiscount)) {
+    conds.push('COALESCE(sp.discountpercentage, 0) >= @minDiscount');
+    params.minDiscount = minDiscount;
+  }
+  if (maxDiscount !== null && Number.isFinite(maxDiscount)) {
+    conds.push('COALESCE(sp.discountpercentage, 0) > 0 AND COALESCE(sp.discountpercentage, 0) <= @maxDiscount');
+    params.maxDiscount = maxDiscount;
+  }
+  if (productIds.length > 0) {
+    conds.push('sp.sprid = ANY(@productIds::bigint[])');
+    params.productIds = productIds;
   }
   if (inStock) {
     conds.push('COALESCE(sp.isoutofstock, false) = false AND COALESCE(sp.stocknet, 1) > 0');
