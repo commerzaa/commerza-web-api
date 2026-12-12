@@ -126,10 +126,12 @@ async function lookupPincode(rawPincode) {
     }));
 
     const primary = postOffices[0];
+    const cleanBlock = primary.block && primary.block.toUpperCase() !== 'NA' ? primary.block : '';
+    const cleanDivision = primary.division && primary.division.toUpperCase() !== 'NA' ? primary.division : '';
     const result = {
       valid: true,
       pincode,
-      city: primary.district || primary.division || primary.block || primary.name,
+      city: cleanBlock || cleanDivision || primary.district || primary.name,
       district: primary.district,
       state: primary.state,
       country: primary.country,

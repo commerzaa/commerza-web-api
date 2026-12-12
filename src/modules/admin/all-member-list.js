@@ -19,6 +19,7 @@ const Helper = require('../../lib/admin/Helper');
 const ToDataTable = require('../../lib/admin/ToDataTable');
 const GetIP = require('../../lib/admin/GetIP');
 const { adminAuth, legacyUrl, errorInsert } = require('./_shared/admin-session');
+const { signToken } = require('../../middleware/auth');
 const { DB, col, str, sv, nint, reqInt, toInt32, nullRef, netFormat, netDateStr, nowStamp } = require('./_shared/batch03-common');
 const {
   MEMBERDETAILS_PROPS, ALLMEMBERLIST_PROPS, CITYNAME_PROPS, WALLETS_PROPS,
@@ -243,6 +244,37 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/AdminPanel/All-Mem
     if (await ExportReport(req, res, p)) return undefined;
   }
   return res.json({ view: '~/Views/AdminPanel/All_Member_List/Index.cshtml', Model: AllEPinRequestsList, ...ViewBag });
+}));
+
+// Admin impersonation: issues a short-lived member JWT so admin can open the Member Portal for a clicked member.
+router.post(`/admin/${C}/LoginAsMember`, adminAuth, asyncHandler(async (req, res) => {
+  const loginId = str(req.p.loginId || req.p.LoginId).trim();
+  if (!loginId) return res.status(400).json({ status: 'false', message: 'Member Login ID is required' });
+  const m = await db.queryOne(
+    DB,
+    `SELECT regno, loginid, username, fname, mname, lname, cid, mobile, emailid
+     FROM dbo.member_master
+     WHERE lower(loginid) = lower(@id) OR lower(username) = lower(@id)
+     LIMIT 1`,
+    { id: loginId }
+  );
+  if (!m) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const fullName = [m.fname, m.mname, m.lname].filter(Boolean).join(' ').trim();
+  const token = signToken({
+    plid: Number(m.regno),
+    pmid: 0,
+    smdid: 0,
+    loginid: m.loginid,
+    username: m.username || m.loginid,
+    name: fullName,
+    cid: Number(m.cid || 96),
+    mobile: m.mobile || '',
+    emailid: m.emailid || '',
+    userType: 'member',
+    userName: m.username || m.loginid,
+    impersonatedBy: req.user?.emp_loginid || 'admin',
+  });
+  return res.json({ status: 'true', token, loginId: m.loginid });
 }));
 
 // ---------------------------------------------------------------- public string translate(string FromLang, string ToLang, string Text)
