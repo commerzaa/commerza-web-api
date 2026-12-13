@@ -23,11 +23,14 @@ const PARTNER_MENU_GROUPS = [
   {
     key: 'products', label: 'Product Management', feature: 'shop', items: [
       { key: 'products.add', label: 'Add Product' },
+      { key: 'products.file_upload', label: 'File Upload Product' },
       { key: 'products.list', label: 'Product List' },
       { key: 'products.history', label: 'Product Upload History' },
       { key: 'products.stock', label: 'Stock Management' },
       { key: 'products.affiliate', label: 'Affiliate Products' },
       { key: 'products.offers', label: 'Offer Products' },
+      { key: 'products.bulk', label: 'Bulk Requests' },
+      { key: 'products.bulk_orders', label: 'Bulk Orders Received' },
     ],
   },
   {
@@ -70,6 +73,8 @@ const PARTNER_MENU_GROUPS = [
   {
     key: 'bulk', label: 'Bulk Sellers', feature: 'bulk', items: [
       { key: 'bulk.home', label: 'Bulk Seller Home' },
+      { key: 'bulk.products', label: 'Bulk Product List' },
+      { key: 'bulk.orders', label: 'Bulk Orders & Payments' },
     ],
   },
   {

@@ -12,7 +12,9 @@ async function ensureDispatchSchema() {
   await db.query(
     DB,
     `ALTER TABLE dbo.commerza_orders
-       ADD COLUMN IF NOT EXISTS order_source VARCHAR(30) NOT NULL DEFAULT 'customer';
+       ADD COLUMN IF NOT EXISTS order_source VARCHAR(30) NOT NULL DEFAULT 'customer',
+       -- customer's note to the shop (e.g. from a Shop Order Form)
+       ADD COLUMN IF NOT EXISTS customer_note VARCHAR(500) NOT NULL DEFAULT '';
 
      ALTER TABLE dbo.commerza_partner_staff
        ADD COLUMN IF NOT EXISTS current_latitude DOUBLE PRECISION,
@@ -124,6 +126,7 @@ async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } 
     customer: 'Customer',
     website: 'Website',
     app: 'Customer App',
+    order_form: 'Order Form',
     merchant: 'Merchant',
     franchise: 'Franchise',
   };

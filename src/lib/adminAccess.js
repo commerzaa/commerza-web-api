@@ -22,9 +22,26 @@ const ROUTE_ROLES = {
   'GET /api/admin/products': ['moderator', 'support'],
   'PATCH /api/admin/products/:sprid/review': ['moderator'],
   'PATCH /api/admin/products/:sprid/toggle-active': ['moderator'],
+  // Product File Uploads: files sellers imported through File Upload Product (read only)
+  'GET /api/admin/product-file-uploads': ['moderator', 'support'],
+  'GET /api/admin/product-file-uploads/:id/products': ['moderator', 'support'],
+  // Brands: review brands created by sellers' file uploads (inactive until approved)
+  'GET /api/admin/brands': ['moderator', 'support'],
+  'POST /api/admin/brands/:id/approve': ['moderator'],
+  'POST /api/admin/brands/:id/hide': ['moderator'],
   'GET /api/admin/categories': ['moderator'],
   'GET /api/admin/categories/:catid/catalog-rules': ['moderator'],
   'GET /api/admin/units': ['moderator'],
+  'GET /api/admin/bulk-listings': ['moderator', 'support'],
+  'POST /api/admin/bulk-listings/:id/approve': ['moderator'],
+  'POST /api/admin/bulk-listings/:id/reject': ['moderator'],
+  'GET /api/admin/bulk-products': ['moderator', 'support'],
+  // Bulk Seller registrations are Bulk Sellers package requests (same roles as member-package-requests)
+  'GET /api/admin/bulk-sellers': ['finance', 'moderator', 'support'],
+  'POST /api/admin/bulk-sellers/:id/approve': ['finance'],
+  'POST /api/admin/bulk-sellers/:id/reject': ['finance'],
+  // Bulk Orders the seller chose to manage through Commerzaa (read only)
+  'GET /api/admin/bulk-orders': ['finance', 'moderator', 'support'],
   'GET /api/admin/sizes': ['moderator'],
 
   // Finance: packages (read), subscription and top-up payments

@@ -52,7 +52,8 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote) {
 
   const items = Array.isArray(storeQuote.items) ? storeQuote.items : [];
   const pieces = Math.max(1, items.reduce((s, it) => s + (Number(it.quantity) || 1), 0));
-  const isCod = String(orderRow.payment_status || '').toLowerCase() === 'cod_pending';
+  // Collect cash on delivery unless the order is really paid (an unpaid online order is collected too).
+  const isCod = String(orderRow.payment_status || '').toLowerCase() !== 'paid';
   const freightAmount = Number(storeQuote.deliveryFee || 0);
   const commissionAmount = Number(((Math.max(freightAmount, 40) * Number(fr.commission_rate || 10)) / 100).toFixed(2));
   const awb = genCode('CG');
