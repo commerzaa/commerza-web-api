@@ -655,7 +655,7 @@ function readCashPayment(body, row) {
   return { values: { mode, amount, referenceNo, paidOn, notes: String(body.notes || '').trim().slice(0, 300) } };
 }
 
-router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, asyncHandler(async (req, res) => {
+const approveRequest = asyncHandler(async (req, res) => {
   await ensureSchemas();
   const id = posId(req.params.id);
   const row = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_member_package_requests WHERE id = @id', { id });
@@ -822,9 +822,9 @@ router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, asy
       done.area === 'town_franchise' ? ` Pincode ${done.franchise_pincode} assigned.` : ''} It is now active in their partner panel.${commissionNote}`,
     request: requestOut(done),
   });
-}));
+});
 
-router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, asyncHandler(async (req, res) => {
+const rejectRequest = asyncHandler(async (req, res) => {
   await ensureSchemas();
   const reason = String(req.body?.reason || '').trim().slice(0, 300);
   if (reason.length < 3) return bad(res, 'Give a reason for rejecting');
@@ -839,6 +839,69 @@ router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, asyn
   if (!row) return conflict(res, 'Only a pending request can be rejected.');
   const refundNote = await refundIfPaid(row, 'rejected');
   res.json({ status: 'true', message: `Request rejected.${refundNote}` });
-}));
+});
+
+router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, approveRequest);
+router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, rejectRequest);
+
+/**
+ * Admin → Bulk Sellers → Registrations (backoffice BulkSellersPage; list in src/modules/bulk-sellers.js).
+ * Same approval as above, limited to Bulk Sellers requests. On a cash request admin may approve a different Bulk
+ * Sellers package than the one the member chose; an E-Wallet request keeps the package it was paid for.
+ */
+const bulkRequestOnly = asyncHandler(async (req, res, next) => {
+  await ensureSchemas();
+  const id = posId(req.params.id);
+  const row = id ? await db.queryOne(
+    DB,
+    "SELECT * FROM dbo.commerza_member_package_requests WHERE id = @id AND lower(business_type) LIKE 'bulk%'",
+    { id }
+  ) : null;
+  if (!row) return res.status(404).json({ status: 'false', message: 'Bulk Seller registration not found' });
+
+  const packageId = posId(req.body?.packageId);
+  if (req.path.endsWith('/approve') && row.status === 'pending' && packageId && packageId !== Number(row.package_id)) {
+    if (row.payment_mode !== 'cash') {
+      return bad(res, `This request was paid from E-Wallet for ${row.package_name}; that package cannot be changed. Reject it instead.`);
+    }
+    const pkg = await findPackage({ name: row.business_type, area: row.area }, packageId);
+    if (!pkg) return bad(res, 'Select an active Bulk Sellers package');
+    await db.exec(
+      DB,
+      `UPDATE dbo.commerza_member_package_requests
+       SET package_id = @pkgId, package_code = @pkgCode, package_name = @pkgName, list_price = @listPrice,
+           offer_price = @offerPrice, amount = @amount, duration_days = @days, bonus_days = @bonus, updated_at = NOW()
+       WHERE id = @id AND status = 'pending'`,
+      {
+        id, pkgId: Number(pkg.id), pkgCode: pkg.code || '', pkgName: pkg.name,
+        listPrice: Number(pkg.price || 0), offerPrice: pkg.offer_active ? Number(pkg.offer_price) : null,
+        amount: Number(pkg.current_price ?? pkg.price ?? 0),
+        days: Number(pkg.duration_days || 365), bonus: Number(pkg.bonus_days || 0),
+      }
+    );
+    // If the approval itself is then refused (any 4xx / 5xx answer), put the request's own package back, so a
+    // failed approval never leaves the request on a package the member did not choose.
+    const sendJson = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode < 400) return sendJson(body);
+      db.exec(
+        DB,
+        `UPDATE dbo.commerza_member_package_requests
+         SET package_id = @pkgId, package_code = @pkgCode, package_name = @pkgName, list_price = @listPrice,
+             offer_price = @offerPrice, amount = @amount, duration_days = @days, bonus_days = @bonus, updated_at = NOW()
+         WHERE id = @id AND status = 'pending'`,
+        {
+          id, pkgId: row.package_id, pkgCode: row.package_code, pkgName: row.package_name, listPrice: row.list_price,
+          offerPrice: row.offer_price, amount: row.amount, days: row.duration_days, bonus: row.bonus_days,
+        }
+      ).catch((e) => console.error('bulk seller package restore:', e.message)).finally(() => sendJson(body));
+      return res;
+    };
+  }
+  return next();
+});
+
+router.post('/api/admin/bulk-sellers/:id/approve', ...adminGuard, bulkRequestOnly, approveRequest);
+router.post('/api/admin/bulk-sellers/:id/reject', ...adminGuard, bulkRequestOnly, rejectRequest);
 
 module.exports = router;

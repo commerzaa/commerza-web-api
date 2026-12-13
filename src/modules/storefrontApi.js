@@ -7,6 +7,7 @@ const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
+const { sellingPrice } = require('../lib/productPrice');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const orderEmails = require('../lib/orderEmails');
@@ -61,15 +62,8 @@ function groupIcon(name) {
 }
 
 function mapProductRow(r, attrs = []) {
-  const mrp = Number(r.sellmrp || r.actualprice || 0);
-  const dap = Number(r.dap || 0);
-  const nowMs = Date.now();
-  const offerStartMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
-  const offerEndMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
-  const offerWindowActive =
-    (!offerStartMs || Number.isNaN(offerStartMs) || nowMs >= offerStartMs) &&
-    (!offerEndMs || Number.isNaN(offerEndMs) || nowMs <= offerEndMs);
-  const price = offerWindowActive && dap > 0 && dap <= mrp ? dap : mrp;
+  // Same rule as order pricing (lib/productPrice), so the order total matches what the storefront shows.
+  const { mrp, price, offerWindowActive } = sellingPrice(r);
   const originalPrice = mrp > price ? mrp : price;
   const discountPercent =
     originalPrice > price

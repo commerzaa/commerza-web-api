@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const multer = require('multer');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 const config = require('../config');
@@ -16,6 +17,7 @@ const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const {
   findAffiliateMember, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
+  memberRegnoForPartner,
 } = require('../lib/memberAccount');
 const {
   getActivePrimeLevels, getPartnerPrimeApplication,
@@ -34,10 +36,18 @@ const shiprocket = require('../lib/shiprocket');
 const orderSms = require('../lib/orderSms');
 const orderEmails = require('../lib/orderEmails');
 
+const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkListings');
+const { readProductFile, suggestCategory } = require('../lib/productFileImport');
 const router = express.Router();
 const DB = 'shopping';
 // partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
 const guard = [auth, requireType('merchant'), partnerMenuAccess];
+/**
+ * ims_subproduct.isverified: 0 pending QC, 1 approved, 2 rejected, 3 deleted by the seller.
+ * Deleted products drop out of admin approval, the shop, the storefront and plan usage (all filter on 0 / 1 / 2);
+ * only the seller sees them, marked Deleted, in Product Upload History.
+ */
+const PRODUCT_DELETED = 3;
 router.use('/api/partner', portalMethodLimiter);
 
 // Live per-shop SSE subscribers (`pmid -> Set<express.Response>`) so new storefront
@@ -88,7 +98,7 @@ async function getPartnerSubscriptionState(pmid) {
     DB,
     `SELECT COUNT(*)::int FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
-     WHERE mp.companyid = @pmid`,
+     WHERE mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
     { pmid }
   );
 
@@ -1222,7 +1232,7 @@ router.get('/api/partner/stats', ...guard, asyncHandler(async (req, res) => {
     db.queryOne(
       DB,
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE fulfillment_status IN ('pending','accepted','preparing','out_for_delivery','shipped'))::int AS active,
+              COUNT(*) FILTER (WHERE fulfillment_status IN ('pending','accepted','preparing','ready_for_pickup','out_for_delivery','shipped'))::int AS active,
               COUNT(*) FILTER (WHERE fulfillment_status = 'delivered')::int AS delivered,
               COALESCE(SUM(total_amount), 0)::numeric(12,2) AS revenue
        FROM commerza_orders WHERE pmid = @pmid`,
@@ -1996,7 +2006,15 @@ router.post('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
 router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
-  const statusFilter = req.query.status; // 'all' | 'approved' | 'pending' | 'rejected'
+  const statusFilter = req.query.status; // 'all' | 'approved' | 'pending' | 'rejected' | 'deleted'
+  // Deleted products (isverified = 3) only show in the seller's Upload History (status=deleted, or includeDeleted=1).
+  const includeDeleted = String(req.query.includeDeleted || '') === '1';
+  // Products of one uploaded file (File Upload Product), e.g. Product List → Uploaded File filter.
+  const uploadId = parseInt(req.query.uploadId || 0, 10) || 0;
+  // source=file: only products imported through File Upload Product (Product Upload History shows just these).
+  const fileOnly = String(req.query.source || '').toLowerCase() === 'file';
+  if (uploadId > 0 || fileOnly) await ensureFileUploadSchema();
+  const FILE_SCOPE = ' AND sp.sprid IN (SELECT sprid FROM commerza_product_meta WHERE upload_id IS NOT NULL)';
   const search = String(req.query.search || '').trim();
   const gmid = parseInt(req.query.gmid || 0, 10) || 0;
   const catid = parseInt(req.query.catid || 0, 10) || 0;
@@ -2014,8 +2032,12 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   if (statusFilter === 'approved') where += ' AND COALESCE(sp.isverified, 0) = 1';
   else if (statusFilter === 'pending') where += ' AND COALESCE(sp.isverified, 0) = 0';
   else if (statusFilter === 'rejected') where += ' AND COALESCE(sp.isverified, 0) = 2';
+  else if (statusFilter === 'deleted') where += ` AND COALESCE(sp.isverified, 0) = ${PRODUCT_DELETED}`;
+  else if (!includeDeleted) where += ` AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`;
 
   if (mprid > 0) where += ' AND mp.mprid = @mprid';
+  if (uploadId > 0) where += ' AND sp.sprid IN (SELECT sprid FROM commerza_product_meta WHERE upload_id = @uploadId)';
+  if (fileOnly) where += FILE_SCOPE;
   if (gmid > 0) where += ' AND pc.gmid = @gmid';
   if (catid > 0) where += ' AND mp.catid = @catid';
   if (subcatid > 0) where += ' AND mp.subcategoryid = @subcatid';
@@ -2038,6 +2060,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   const params = {
     pmid,
     mprid,
+    uploadId,
     gmid,
     catid,
     subcatid,
@@ -2070,6 +2093,10 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             sp.discountpercentage, sp.isallowcoupon, sp.cashondelivery, sp.shippingcharges, sp.replacementday,
             sp.procurementsla, sp.specification, sp.manufacturerdetails,
             sp.isactive, sp.isverified,
+            -- Names the panel's list pages read (Upload History, Stock Management, Affiliate Products).
+            COALESCE(NULLIF(sp.dap, 0), NULLIF(sp.actualprice, 0), sp.sellmrp, 0) AS sellingprice,
+            COALESCE(NULLIF(sp.prskucode, ''), sp.subprcode) AS skucode,
+            COALESCE(sp.stocknet, 0) AS stock,
             COALESCE(sp.weight_kg, pm_meta.weight_kg) AS weight_kg,
             COALESCE(sp.length_cms, pm_meta.length_cm) AS length_cm,
             COALESCE(sp.breadth_cms, pm_meta.breadth_cm) AS breadth_cm,
@@ -2124,9 +2151,22 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
     };
   });
 
+  const countRow = await db.queryOne(
+    DB,
+    `SELECT COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED})::int AS all,
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 1)::int AS approved,
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 0)::int AS pending,
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 2)::int AS rejected,
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = ${PRODUCT_DELETED})::int AS deleted
+     FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE mp.companyid = @pmid${fileOnly ? FILE_SCOPE : ''}`,
+    { pmid }
+  );
+
   res.json({
     status: 'true',
     products: enriched,
+    statusCounts: countRow || { all: 0, approved: 0, pending: 0, rejected: 0, deleted: 0 },
     pagination: {
       page,
       limit,
@@ -2137,6 +2177,9 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
 }));
 
 async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v, index }) {
+  // These tables take MAX(id) + 1 (no sequence): hold one lock for the rest of the transaction so two shops adding or
+  // importing products at the same time cannot get the same new id (the lock is re-entrant inside a transaction).
+  await t.exec("SELECT pg_advisory_xact_lock(hashtext('ims_product_ids'))");
   const nextSprid = await t.scalar('SELECT COALESCE(MAX(sprid), 0) + 1 FROM ims_subproduct');
   const subPrCode = v.skuCode || `${productCode}-V${index + 1}`;
   const stock = Math.max(0, parseInt(v.stock ?? 0, 10) || 0);
@@ -2253,6 +2296,46 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   return Number(nextSprid);
 }
 
+/** Inserts the ims_masterproduct row (Add Product and File Upload Product). */
+async function insertMasterProductTx(t, { pmid, plid, b }) {
+  // These tables take MAX(id) + 1 (no sequence): hold one lock for the rest of the transaction so two shops adding or
+  // importing products at the same time cannot get the same new id (the lock is re-entrant inside a transaction).
+  await t.exec("SELECT pg_advisory_xact_lock(hashtext('ims_product_ids'))");
+  const mprid = await t.scalar('SELECT COALESCE(MAX(mprid), 0) + 1 FROM ims_masterproduct');
+  const productCode = b.productCode || `CMZ-${pmid}-${mprid}`;
+  const catid = parseInt(b.catid || 1, 10);
+  const subcatid = parseInt(b.subcatid || 0, 10);
+  const brandid = parseInt(b.brandid || 0, 10) || 0;
+
+  await t.query(
+    `INSERT INTO ims_masterproduct (
+       mprid, productcode, maincategoryid, subcategoryid, brandid, producttitle,
+       shotdescription, fulldescription, minorderqty, maxorderqty, paymode,
+       companyid, branchid, createddate, modifydate, catid, keyfeatures
+     ) VALUES (
+       @mprid, @productCode, @catid, @subcatid, @brandid, @title,
+       @shortDesc, @fullDesc, @minQty, @maxQty, 'ALL',
+       @pmid, @plid, NOW(), NOW(), @catid, @keyFeatures
+     )`,
+    {
+      mprid,
+      productCode,
+      catid,
+      subcatid,
+      brandid,
+      title: String(b.productTitle).trim(),
+      shortDesc: String(b.shortDescription || ''),
+      fullDesc: String(b.fullDescription || ''),
+      minQty: parseInt(b.minOrderQty || 1, 10),
+      maxQty: parseInt(b.maxOrderQty || 50, 10),
+      pmid,
+      plid,
+      keyFeatures: String(b.keyFeatures || ''),
+    }
+  );
+  return { mprid: Number(mprid), productCode, catid, subcatid };
+}
+
 router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -2273,39 +2356,18 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
     return res.status(400).json({ status: 'false', message: 'productTitle and variant sellMrp / sellingPrice (or discountValue) are required' });
   }
 
-  const created = await db.tx(DB, async (t) => {
-    const nextMprid = await t.scalar('SELECT COALESCE(MAX(mprid), 0) + 1 FROM ims_masterproduct');
-    const productCode = b.productCode || `CMZ-${pmid}-${nextMprid}`;
-    const catid = parseInt(b.catid || 1, 10);
-    const subcatid = parseInt(b.subcatid || 0, 10);
-    const brandid = parseInt(b.brandid || 0, 10) || 0;
+  // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
+  // Bulk Seller Request for admin.
+  let bulkRegno = 0;
+  if (b.bulk) {
+    await ensureBulkSchema();
+    bulkRegno = await memberRegnoForPartner(pmid, Number(req.user.memberRegno || 0));
+    const check = await readListing({ ...b.bulk, productName: b.productTitle, sprid: null }, pmid);
+    if (check.error) return res.status(400).json({ status: 'false', message: `Bulk details: ${check.error}` });
+  }
 
-    await t.query(
-      `INSERT INTO ims_masterproduct (
-         mprid, productcode, maincategoryid, subcategoryid, brandid, producttitle,
-         shotdescription, fulldescription, minorderqty, maxorderqty, paymode,
-         companyid, branchid, createddate, modifydate, catid, keyfeatures
-       ) VALUES (
-         @mprid, @productCode, @catid, @subcatid, @brandid, @title,
-         @shortDesc, @fullDesc, @minQty, @maxQty, 'ALL',
-         @pmid, @plid, NOW(), NOW(), @catid, @keyFeatures
-       )`,
-      {
-        mprid: nextMprid,
-        productCode,
-        catid,
-        subcatid,
-        brandid,
-        title: String(b.productTitle).trim(),
-        shortDesc: String(b.shortDescription || ''),
-        fullDesc: String(b.fullDescription || ''),
-        minQty: parseInt(b.minOrderQty || 1, 10),
-        maxQty: parseInt(b.maxOrderQty || 50, 10),
-        pmid,
-        plid,
-        keyFeatures: String(b.keyFeatures || ''),
-      }
-    );
+  const created = await db.tx(DB, async (t) => {
+    const { mprid: nextMprid, productCode, catid, subcatid } = await insertMasterProductTx(t, { pmid, plid, b });
 
     const sprids = [];
     for (let i = 0; i < variantsInput.length; i++) {
@@ -2328,14 +2390,361 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
       sprids.push(sprid);
     }
 
-    return { mprid: Number(nextMprid), sprid: sprids[0], sprids };
+    let bulkListingId = null;
+    if (b.bulk) {
+      const { error, values } = await readListing({
+        ...b.bulk,
+        productName: b.productTitle,
+        description: b.bulk.description || b.shortDescription || '',
+        imageUrl: variantsInput[0].thumbnailUrl || '',
+        sprid: sprids[0],
+      }, pmid, t);
+      if (error) throw Object.assign(new Error(`Bulk details: ${error}`), { status: 400 });
+      bulkListingId = Number((await insertListing(values, { pmid, regno: bulkRegno }, t)).id);
+    }
+
+    return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId };
   });
 
   res.status(201).json({
     status: 'true',
-    message: `Product with ${created.sprids.length} variant(s) submitted for admin approval`,
+    message: created.bulkListingId
+      ? `Product with ${created.sprids.length} variant(s) and its bulk details submitted for admin approval`
+      : `Product with ${created.sprids.length} variant(s) submitted for admin approval`,
     ...created,
   });
+}));
+
+// ---- File Upload Product (PDF / Excel / CSV price list) ---------------------------------------
+// 1. preview: the file is read into product rows (nothing saved) for the seller to check and edit.
+// 2. import:  the rows the seller kept are saved like Add Product: one product per row, pending admin approval.
+const FILE_IMPORT_MAX = 500;
+
+/** One row per uploaded file; commerza_product_meta.upload_id links its products (src/lib/productFileUploads.js). */
+const { ensureFileUploadSchema } = require('../lib/productFileUploads');
+
+/**
+ * Seller delete: marks the shop's products deleted (isverified = 3, inactive) and withdraws bulk listings made from
+ * them. By sprids, or every product of one uploaded file (uploadId). Returns how many products were deleted.
+ */
+async function softDeleteProducts(pmid, opts = {}) {
+  const ids = (opts.sprids || []).map((x) => parseInt(x, 10)).filter((n) => n > 0);
+  if (!ids.length && !opts.uploadId) return 0;
+  await Promise.all([ensureBulkSchema(), opts.uploadId ? ensureFileUploadSchema() : null]);
+  return db.tx(DB, (t) => softDeleteProductsTx(t, pmid, opts));
+}
+
+/** Same as softDeleteProducts, inside the caller's transaction (schemas must be ready). */
+async function softDeleteProductsTx(t, pmid, { sprids = [], uploadId = 0 } = {}) {
+  const ids = sprids.map((x) => parseInt(x, 10)).filter((n) => n > 0);
+  const rows = await t.query(
+    `UPDATE ims_subproduct sp
+     SET isverified = ${PRODUCT_DELETED}, isactive = false, modifydate = NOW()
+     FROM ims_masterproduct mp
+     WHERE sp.mprid = mp.mprid AND mp.companyid = @pmid
+       AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}
+       AND (sp.sprid = ANY(@ids::bigint[])
+            OR (@uploadId > 0 AND sp.sprid IN (SELECT sprid FROM commerza_product_meta WHERE upload_id = @uploadId)))
+     RETURNING sp.sprid`,
+    { pmid, ids, uploadId: Number(uploadId) || 0 }
+  );
+  const deleted = rows.map((r) => Number(r.sprid));
+  if (deleted.length) {
+    await t.query('DELETE FROM dbo.commerza_bulk_listings WHERE pmid = @pmid AND sprid = ANY(@deleted::bigint[])', { pmid, deleted });
+  }
+  return deleted.length;
+}
+
+/** The shop's latest upload that is still live (not deleted / replaced), with how many of its products are live. */
+async function lastLiveUpload(pmid, runner = null) {
+  const sql = `SELECT u.id, u.file_name, u.created_at,
+                      (SELECT COUNT(*)::int FROM commerza_product_meta m JOIN ims_subproduct sp ON sp.sprid = m.sprid
+                        WHERE m.upload_id = u.id AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}) AS live
+               FROM dbo.commerza_product_file_uploads u
+               WHERE u.pmid = @pmid AND u.deleted_at IS NULL
+               ORDER BY u.id DESC LIMIT 1`;
+  return runner ? runner.queryOne(sql, { pmid }) : db.queryOne(DB, sql, { pmid });
+}
+
+const receiveProductFile = (req, res, next) => multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+}).single('file')(req, res, (err) => {
+  if (!err) return next();
+  const message = err.code === 'LIMIT_FILE_SIZE' ? 'The file is larger than 10 MB' : (err.message || 'Upload failed');
+  return res.status(400).json({ status: 'false', message });
+});
+
+/** "Aloe Vera Face Wash" + "100 ml" → "Aloe Vera Face Wash 100 ml" (pack left out when the name already has it). */
+function titleWithPack(name, pack) {
+  const n = String(name || '').trim();
+  const p = String(pack || '').trim();
+  if (!p || n.toLowerCase().replace(/\s+/g, '').includes(p.toLowerCase().replace(/\s+/g, ''))) return n;
+  return `${n} ${p}`;
+}
+
+async function activeCategories() {
+  const [categories, subcategories] = await Promise.all([
+    db.query(DB, 'SELECT catid, catname FROM product_category WHERE COALESCE(catactive, true) = true'),
+    db.query(DB, 'SELECT scatid, scatname, catid FROM product_subcategory WHERE COALESCE(scatactive, true) = true'),
+  ]);
+  return { categories, subcategories };
+}
+
+router.post('/api/partner/products/file-upload/preview', ...guard, requireApprovedSubscription, receiveProductFile, asyncHandler(async (req, res) => {
+  if (!req.file || !req.file.buffer?.length) {
+    return res.status(400).json({ status: 'false', message: 'Choose a PDF, Excel (.xlsx / .xls) or CSV file' });
+  }
+  await Promise.all([ensureCommerzaSchema(), ensureFileUploadSchema()]);
+  const { kind, rows } = await readProductFile(req.file.originalname, req.file.buffer);
+  const last = await lastLiveUpload(Number(req.user.pmid));
+  const { categories, subcategories } = await activeCategories();
+  const sizes = await db.query(DB, 'SELECT code, name FROM commerza_sizes WHERE is_active = true');
+  const sizeCode = (s) => {
+    const k = String(s || '').toLowerCase().replace(/\s+/g, '');
+    return k ? (sizes.find((x) => [x.code, x.name].some((v) => String(v).toLowerCase().replace(/\s+/g, '') === k))?.code || '') : '';
+  };
+
+  const products = rows.map((r) => {
+    const cat = suggestCategory(r.categoryText, categories, subcategories);
+    return {
+      ...r,
+      title: titleWithPack(r.name, r.pack),
+      size: sizeCode(r.size),
+      catid: cat?.catid || 0,
+      subcatid: cat?.subcatid || 0,
+    };
+  });
+
+  res.json({
+    status: 'true',
+    fileName: req.file.originalname,
+    kind,
+    products,
+    message: products.length
+      ? `Found ${products.length} product${products.length === 1 ? '' : 's'} in ${req.file.originalname}`
+      : 'No product rows found. The file needs a table with a product name column and an MRP or price column.',
+    maxRows: FILE_IMPORT_MAX,
+    // The seller may choose to delete this file's products when uploading the new one (replaceLast).
+    lastUpload: last ? { id: Number(last.id), fileName: last.file_name, createdAt: last.created_at, liveProducts: Number(last.live) } : null,
+    remainingProducts: req.subscriptionState.remainingProducts,
+    maxProducts: req.subscriptionState.maxProducts,
+  });
+}));
+
+router.post('/api/partner/products/file-upload/import', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const plid = Number(req.user.plid);
+  const input = Array.isArray(req.body?.products) ? req.body.products : [];
+  // Only when the seller ticks "Delete my last uploaded file": its products are deleted, then the new rows added.
+  const replaceLast = req.body?.replaceLast === true;
+  if (!input.length) return res.status(400).json({ status: 'false', message: 'Select at least one product to upload' });
+  await Promise.all([ensureFileUploadSchema(), ensureBulkSchema()]);
+  const last = replaceLast ? await lastLiveUpload(pmid) : null;
+  if (input.length > FILE_IMPORT_MAX) {
+    return res.status(400).json({ status: 'false', message: `Upload at most ${FILE_IMPORT_MAX} products at a time` });
+  }
+  const { maxProducts } = req.subscriptionState;
+  // Products of the replaced file are deleted first, so they free plan room.
+  const remainingProducts = req.subscriptionState.remainingProducts + (last ? Number(last.live) : 0);
+  if (input.length > remainingProducts) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'PLAN_LIMIT_REACHED',
+      message: `Your plan allows ${maxProducts} product variants and ${remainingProducts} are left. Untick some rows or upgrade your plan.`,
+    });
+  }
+
+  const { categories, subcategories } = await activeCategories();
+  const catIds = new Set(categories.map((c) => Number(c.catid)));
+  const [units, sizes] = await Promise.all([
+    db.query(DB, 'SELECT code, symbol FROM commerza_units WHERE is_active = true'),
+    db.query(DB, 'SELECT code, name FROM commerza_sizes WHERE is_active = true'),
+  ]);
+  const unitCode = (u) => {
+    const k = String(u || '').trim().toLowerCase();
+    if (!k) return 'pcs';
+    return units.find((x) => x.code.toLowerCase() === k || String(x.symbol).toLowerCase() === k)?.code || null;
+  };
+  const sizeCode = (s) => {
+    const k = String(s || '').toLowerCase().replace(/\s+/g, '');
+    return k ? (sizes.find((x) => [x.code, x.name].some((v) => String(v).toLowerCase().replace(/\s+/g, '') === k))?.code || '') : '';
+  };
+  const num = (v) => (v === '' || v === null || v === undefined ? NaN : Number(v));
+
+  const errors = [];
+  const rows = input.map((p, index) => {
+    const row = p || {};
+    const fail = (message) => { errors.push({ index, line: row.line ?? index + 1, message }); return null; };
+    const title = String(row.title || row.name || '').replace(/\s+/g, ' ').trim();
+    const catid = parseInt(row.catid, 10) || 0;
+    const subcatid = parseInt(row.subcatid, 10) || 0;
+    const mrp = num(row.mrp);
+    const price = num(row.sellingPrice);
+    const stockMissing = row.stock === '' || row.stock === null || row.stock === undefined || String(row.stock).trim() === '';
+    const stock = stockMissing ? NaN : Number(row.stock);
+    const unit = unitCode(row.unit);
+    if (title.length < 2 || title.length > 200) return fail('Product name must be 2 to 200 characters');
+    if (!catIds.has(catid)) return fail('Choose a category');
+    if (subcatid && !subcategories.some((s) => Number(s.scatid) === subcatid && Number(s.catid) === catid)) {
+      return fail('The sub category does not belong to the chosen category');
+    }
+    if (!(mrp > 0)) return fail('MRP must be more than 0');
+    if (!(price > 0)) return fail('Selling price must be more than 0');
+    if (price > mrp) return fail('Selling price cannot be more than MRP');
+    if (stockMissing) return fail('Enter the stock');
+    if (!Number.isInteger(stock) || stock < 1) return fail('Stock must be a whole number, 1 or more');
+    if (!unit) return fail(`Unknown unit '${row.unit}'. Use one of: ${units.map((u) => u.code).join(', ')}`);
+    return {
+      title,
+      catid,
+      subcatid,
+      mrp: Number(mrp.toFixed(2)),
+      price: Number(price.toFixed(2)),
+      stock,
+      unit,
+      size: sizeCode(row.size),
+      pack: String(row.pack || '').trim().slice(0, 100),
+      sku: String(row.code || '').trim().slice(0, 50),
+      brand: String(row.brand || '').replace(/\s+/g, ' ').trim().slice(0, 100),
+      description: String(row.description || '').trim().slice(0, 2000),
+      hsn: String(row.hsn || '').trim().slice(0, 20),
+    };
+  });
+  if (errors.length) {
+    return res.status(400).json({
+      status: 'false',
+      message: `${errors.length} row${errors.length === 1 ? '' : 's'} need fixing before upload`,
+      errors,
+    });
+  }
+
+  const fileName = String(req.body?.fileName || '').trim().slice(0, 255) || 'Uploaded file';
+  const created = await db.tx(DB, async (t) => {
+    const upload = await t.queryOne(
+      'INSERT INTO dbo.commerza_product_file_uploads (pmid, file_name, product_count) VALUES (@pmid, @fileName, @n) RETURNING id',
+      { pmid, fileName, n: rows.length }
+    );
+    const uploadId = Number(upload.id);
+
+    let replaced = null;
+    if (last) {
+      // Locked so two uploads at once cannot both replace the same file.
+      const still = await t.queryOne(
+        'SELECT id FROM dbo.commerza_product_file_uploads WHERE id = @id AND deleted_at IS NULL FOR UPDATE',
+        { id: last.id }
+      );
+      if (still) {
+        const n = await softDeleteProductsTx(t, pmid, { uploadId: Number(last.id) });
+        await t.query(
+          'UPDATE dbo.commerza_product_file_uploads SET deleted_at = NOW(), replaced_by = @uploadId WHERE id = @id',
+          { id: last.id, uploadId }
+        );
+        replaced = { id: Number(last.id), fileName: last.file_name, deletedProducts: n };
+      }
+    }
+    const brandIds = new Map();
+    const brandId = async (name, catid) => {
+      if (name.length < 2) return 0;
+      const key = `${catid}|${name.toLowerCase()}`;
+      if (brandIds.has(key)) return brandIds.get(key);
+      let brand = await t.queryOne(
+        `SELECT id FROM dbo.commerza_brands
+         WHERE lower(name) = lower(@name) AND (catid = @catid OR catid = 0)
+         ORDER BY CASE WHEN catid = @catid THEN 0 ELSE 1 END LIMIT 1`,
+        { name, catid }
+      );
+      if (!brand) {
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+        brand = await t.queryOne(
+          `INSERT INTO dbo.commerza_brands (catid, name, slug, logo_url) VALUES (@catid, @name, @slug, '') RETURNING id`,
+          { catid, name, slug }
+        );
+      }
+      brandIds.set(key, Number(brand.id));
+      return Number(brand.id);
+    };
+
+    const out = [];
+    for (const r of rows) {
+      const b = {
+        productTitle: r.title,
+        catid: r.catid,
+        subcatid: r.subcatid,
+        brandid: await brandId(r.brand, r.catid),
+        shortDescription: r.description,
+      };
+      const { mprid, productCode } = await insertMasterProductTx(t, { pmid, plid, b });
+      const sprid = await insertVariantTx(t, {
+        mprid,
+        pmid,
+        productCode,
+        catid: r.catid,
+        subcatid: r.subcatid,
+        index: 0,
+        v: {
+          sellMrp: r.mrp,
+          sellingPrice: r.price,
+          stock: r.stock,
+          unit: r.unit,
+          size: r.size,
+          skuCode: r.sku,
+          hsnCode: r.hsn,
+          attributes: r.pack ? [{ title: 'Pack Size', value: r.pack }] : [],
+        },
+      });
+      await t.query('UPDATE commerza_product_meta SET upload_id = @uploadId WHERE sprid = @sprid', { uploadId, sprid });
+      out.push({ mprid, sprid, title: r.title });
+    }
+    return { uploadId, products: out, replaced };
+  });
+
+  res.status(201).json({
+    status: 'true',
+    message: `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded and sent for admin approval`
+      + (created.replaced ? `. Replaced ${created.replaced.fileName}: its ${created.replaced.deletedProducts} product${created.replaced.deletedProducts === 1 ? '' : 's'} deleted` : ''),
+    replaced: created.replaced,
+    count: created.products.length,
+    uploadId: created.uploadId,
+    products: created.products,
+  });
+}));
+
+/** The shop's uploaded files, newest first, with the QC status of their products. */
+router.get('/api/partner/products/file-upload/history', ...guard, asyncHandler(async (req, res) => {
+  await ensureFileUploadSchema();
+  const pmid = Number(req.user.pmid);
+  const uploads = await db.query(
+    DB,
+    `SELECT u.id, u.file_name, u.product_count, u.created_at, u.deleted_at, u.replaced_by,
+            COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 0)::int AS pending,
+            COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 1)::int AS approved,
+            COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 2)::int AS rejected,
+            COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = ${PRODUCT_DELETED})::int AS deleted
+     FROM dbo.commerza_product_file_uploads u
+     LEFT JOIN commerza_product_meta m ON m.upload_id = u.id
+     LEFT JOIN ims_subproduct sp ON sp.sprid = m.sprid
+     WHERE u.pmid = @pmid
+     GROUP BY u.id
+     ORDER BY u.id DESC
+     LIMIT 100`,
+    { pmid }
+  );
+  res.json({ status: 'true', uploads });
+}));
+
+/** Deletes an uploaded file: every product from it is marked deleted (gone from admin approval and the shop). */
+router.delete('/api/partner/products/file-upload/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureFileUploadSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10) || 0;
+  const upload = await db.queryOne(DB, 'SELECT id, deleted_at FROM dbo.commerza_product_file_uploads WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!upload) return res.status(404).json({ status: 'false', message: 'Uploaded file not found' });
+  if (upload.deleted_at) return res.status(400).json({ status: 'false', message: 'This file is already deleted' });
+  const n = await softDeleteProducts(pmid, { uploadId: id });
+  await db.exec(DB, 'UPDATE dbo.commerza_product_file_uploads SET deleted_at = NOW() WHERE id = @id', { id });
+  res.json({ status: 'true', message: `File deleted with its ${n} product${n === 1 ? '' : 's'}`, deleted: n });
 }));
 
 router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
@@ -2380,7 +2789,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     DB,
     `SELECT sp.sprid, sp.mprid, mp.catid FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
-     WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
+     WHERE sp.sprid = @sprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
     { sprid, pmid }
   );
   if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -2470,6 +2879,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
     if (Array.isArray(b.attributes)) {
       await t.query('DELETE FROM ims_masterproductattribute WHERE sprid = @sprid', { sprid });
+      await t.exec("SELECT pg_advisory_xact_lock(hashtext('ims_product_ids'))"); // MAX(mpaid) + 1 below
       let pos = 1;
       for (const attr of b.attributes) {
         if (!attr?.title || !attr?.value) continue;
@@ -2539,30 +2949,32 @@ router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubs
     `UPDATE ims_subproduct sp
      SET qty = @stock, stocknet = @stock, isoutofstock = (@stock <= 0)
      FROM ims_masterproduct mp
-     WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
+     WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid
+       AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
     { sprid, pmid, stock }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
   res.json({ status: 'true', message: 'Stock updated', stock });
 }));
 
+/** Deletes several products in one go (Product List → tick rows → Delete selected). Soft delete, like one product. */
+router.post('/api/partner/products/bulk-delete', ...guard, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const sprids = (Array.isArray(req.body?.sprids) ? req.body.sprids : [])
+    .map((x) => parseInt(x, 10)).filter((n) => n > 0);
+  if (!sprids.length) return res.status(400).json({ status: 'false', message: 'Select at least one product to delete' });
+  if (sprids.length > 500) return res.status(400).json({ status: 'false', message: 'Delete at most 500 products at a time' });
+  const n = await softDeleteProducts(pmid, { sprids });
+  if (!n) return res.status(404).json({ status: 'false', message: 'No matching products found (already deleted?)' });
+  res.json({ status: 'true', message: `${n} product${n === 1 ? '' : 's'} deleted`, deleted: n });
+}));
+
 router.delete('/api/partner/products/:sprid', ...guard, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const sprid = parseInt(req.params.sprid, 10);
-  const existing = await db.queryOne(
-    DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid FROM ims_subproduct sp
-     JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
-     WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
-    { sprid, pmid }
-  );
-  if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
-
-  const validUnit = b.unit !== undefined ? await resolveValidUnit(b.catid ?? existing.catid, b.unit) : null;
-  const validSize = b.size !== undefined ? await resolveValidSize(b.catid ?? existing.catid, b.size) : null;
-  await db.exec(DB, 'DELETE FROM ims_subproduct WHERE sprid = @sprid', { sprid });
-  await db.exec(DB, 'DELETE FROM commerza_product_meta WHERE sprid = @sprid', { sprid });
-  res.json({ status: 'true', message: 'Product removed' });
+  const n = await softDeleteProducts(pmid, { sprids: [sprid] });
+  if (!n) return res.status(404).json({ status: 'false', message: 'Product not found or already deleted' });
+  res.json({ status: 'true', message: 'Product deleted' });
 }));
 
 // ---- Partner Special Offer Products --------------------------------------------------------
@@ -2780,6 +3192,17 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     longitude: b.longitude,
     deliveryMethod: b.deliveryMethod || 'auto',
   });
+  // Prices and totals come from the database (calculateStoreDeliveryQuotes); refuse items that cannot be ordered.
+  if (quote.unavailableItems.length > 0) {
+    return res.status(400).json({
+      status: 'false',
+      message: `Some items cannot be ordered: ${quote.unavailableItems.map((it) => `${it.name} (${it.reason})`).join(', ')}`,
+      unavailableItems: quote.unavailableItems,
+    });
+  }
+  if (quote.stores.length === 0) {
+    return res.status(400).json({ status: 'false', message: 'Order items are required' });
+  }
 
   const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
   const createdOrders = [];
@@ -2810,12 +3233,12 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
          order_number, pmid, customer_clid, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
-         subtotal, total_amount, payment_status, fulfillment_status, items_json
+         subtotal, total_amount, payment_status, fulfillment_status, items_json, customer_note
        ) VALUES (
          @orderNumber, @pmid, @customerClid, @name, @phone, @email,
          @addr, @pin, @lat, @lng,
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
-         @sub, @total, @payStatus, 'pending', @items::jsonb
+         @sub, @total, @payStatus, 'pending', @items::jsonb, @note
        ) RETURNING *`,
       {
         orderNumber,
@@ -2829,7 +3252,8 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         lat: quote.customerLocation.latitude,
         lng: quote.customerLocation.longitude,
         method: storeQuote.deliveryMethod,
-        orderSource: String(b.orderSource || b.source || 'customer').toLowerCase(),
+        orderSource: String(b.orderSource || b.source || 'customer').toLowerCase().slice(0, 30),
+        note: String(b.notes || b.note || '').trim().slice(0, 500),
         fee: deliveryFee,
         distKm: Number(storeQuote.distanceKm || 0),
         breakdown: JSON.stringify(breakdown),
@@ -3045,8 +3469,8 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const method = String(req.body?.deliveryMethod || '').trim().toLowerCase();
-  if (!['local', 'shiprocket'].includes(method)) {
-    return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
+  if (!['local', 'shiprocket', 'pickup'].includes(method)) {
+    return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local', 'shiprocket' or 'pickup'" });
   }
 
   const existing = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
@@ -3075,10 +3499,10 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
     `UPDATE commerza_orders
      SET delivery_method = @method,
          fulfillment_status = @nextStatus,
-         assigned_delivery_user_id = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @uid ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_delivery_user_id END END,
-         assigned_delivery_name = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderName ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_name END END,
-         assigned_delivery_phone = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderPhone ELSE CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_phone END END,
-         assigned_at = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN NOW() ELSE CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_at END END,
+         assigned_delivery_user_id = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @uid ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_delivery_user_id END END,
+         assigned_delivery_name = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderName ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_name END END,
+         assigned_delivery_phone = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderPhone ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_phone END END,
+         assigned_at = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN NOW() ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_at END END,
          updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
      RETURNING *`,
@@ -3098,7 +3522,10 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   let awbCode = null;
   let courierName = null;
 
-  if (method === 'local') {
+  if (method === 'pickup') {
+    // Customer collects from the shop: no rider, no courier.
+    orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+  } else if (method === 'local') {
     if (!rider) {
       await notifyNearbyDeliveryBoys(updated).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
     }
@@ -3275,7 +3702,9 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     DB,
     `UPDATE commerza_orders
      SET delivery_method = @method,
-         fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted' ELSE fulfillment_status END,
+         fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted'
+                                   WHEN fulfillment_status = 'ready_for_pickup' THEN 'preparing' -- was a pickup order
+                                   ELSE fulfillment_status END,
          updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
      RETURNING *`,
@@ -3294,9 +3723,15 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const status = String(req.body?.status || '').trim();
-  const allowed = ['pending', 'accepted', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'];
+  const existing = await db.queryOne(DB, 'SELECT delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  // Pickup orders are collected at the shop (delivered = collected); they never go out for delivery.
+  const isPickup = String(existing.delivery_method || '').toLowerCase() === 'pickup';
+  const allowed = isPickup
+    ? ['pending', 'accepted', 'preparing', 'ready_for_pickup', 'delivered', 'cancelled']
+    : ['pending', 'accepted', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'];
   if (!allowed.includes(status)) {
-    return res.status(400).json({ status: 'false', message: `Invalid status. Allowed: ${allowed.join(', ')}` });
+    return res.status(400).json({ status: 'false', message: `Invalid status for a ${isPickup ? 'pickup' : 'delivery'} order. Allowed: ${allowed.join(', ')}` });
   }
   const updatedOrder = await db.queryOne(
     DB,

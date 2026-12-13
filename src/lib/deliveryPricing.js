@@ -3,6 +3,7 @@
 const db = require('../db');
 const { haversineKm } = require('./deliveryDispatch');
 const shiprocket = require('./shiprocket');
+const { sellingPrice, unavailableReason } = require('./productPrice');
 
 const DB = 'shopping';
 const PINCODE_CACHE = new Map();
@@ -242,7 +243,8 @@ async function calculateStoreDeliveryQuotes({
   const requestedPickup = reqMode === 'pickup';
   const requestedShiprocketOnly = reqMode === 'shiprocket' || reqMode === 'standard';
 
-  // Resolve product metadata (pmid, shippingcharges, storeName) from DB
+  // Resolve product metadata (pmid, price, stock, shippingcharges, storeName) from DB. The price always comes from
+  // the database (productPrice.sellingPrice); a price sent by the client is ignored.
   const sprids = [...new Set(items.map((it) => parseInt(it.sprid || it.id || 0, 10)).filter((n) => n > 0))];
   const productMetaMap = new Map();
   if (sprids.length > 0) {
@@ -251,7 +253,10 @@ async function calculateStoreDeliveryQuotes({
       `SELECT sp.sprid,
               COALESCE(mp.companyid, 1) AS pmid,
               COALESCE(sp.shippingcharges, 0) AS shippingcharges,
-              COALESCE(pm.companyname, 'Commerzaa Store') AS store_name
+              COALESCE(pm.companyname, 'Commerzaa Store') AS store_name,
+              sp.sellmrp, sp.actualprice, sp.dap, sp.offer_start_at, sp.offer_end_at,
+              sp.isverified, sp.isactive, sp.isoutofstock, sp.stocknet, sp.unit,
+              mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
        LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
@@ -264,15 +269,34 @@ async function calculateStoreDeliveryQuotes({
   }
 
   const groupedByShop = new Map();
+  // Items that cannot be ordered as sent ({ sprid, name, quantity, reason }); unknown products are left out of the
+  // quote, the rest are still priced so the cart can show them. Order placement rejects the order when any is listed.
+  const unavailableItems = [];
+  // One line per product: repeated lines of the same product are added up, so together they are checked against
+  // the stock (sent separately, each line could pass on its own).
+  const merged = new Map();
   for (const rawItem of items) {
     const sprid = parseInt(rawItem.sprid || rawItem.id || 0, 10) || 0;
-    const dbMeta = productMetaMap.get(sprid);
-    const pmid = parseInt(dbMeta?.pmid || rawItem.pmid || 0, 10) || 1;
     const qty = Math.max(1, parseInt(rawItem.quantity || rawItem.qty || 1, 10) || 1);
-    const price = Number(rawItem.price ?? rawItem.product?.price ?? 0);
-    const shippingPerUnit = Number(
-      dbMeta ? dbMeta.shippingcharges : (rawItem.shippingCharges ?? rawItem.product?.shippingCharges ?? 0)
-    ) || 0;
+    const prev = merged.get(sprid);
+    if (prev) prev.qty += qty;
+    else merged.set(sprid, { sprid, qty, rawItem });
+  }
+  for (const { sprid, qty, rawItem } of merged.values()) {
+    const dbMeta = productMetaMap.get(sprid);
+    const reason = unavailableReason(dbMeta, qty);
+    if (reason) {
+      unavailableItems.push({
+        sprid,
+        name: String(dbMeta?.producttitle || rawItem.name || `Product #${sprid}`),
+        quantity: qty,
+        reason,
+      });
+    }
+    if (!dbMeta) continue;
+    const pmid = parseInt(dbMeta.pmid, 10) || 1;
+    const price = sellingPrice(dbMeta).price;
+    const shippingPerUnit = Number(dbMeta.shippingcharges) || 0;
 
     if (!groupedByShop.has(pmid)) {
       groupedByShop.set(pmid, {
@@ -281,11 +305,18 @@ async function calculateStoreDeliveryQuotes({
         items: [],
       });
     }
+    // Only fields set here are stored in the order's items_json: nothing the client sent (qty, title, sku, ...)
+    // can change what the shop, the courier booking or the customer's order history show.
+    const name = String(dbMeta.producttitle || 'Item');
     groupedByShop.get(pmid).items.push({
-      ...rawItem,
+      id: String(sprid),
       sprid,
       pmid,
+      name,
+      title: name,
+      unit: String(dbMeta.unit || 'pcs'),
       quantity: qty,
+      qty,
       price,
       shippingCharges: shippingPerUnit,
       lineShippingFee: Number((shippingPerUnit * qty).toFixed(2)),
@@ -479,6 +510,7 @@ async function calculateStoreDeliveryQuotes({
 
   return {
     stores,
+    unavailableItems,
     totalSubtotal,
     totalShipping,
     totalGrandTotal,

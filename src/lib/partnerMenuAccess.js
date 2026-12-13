@@ -21,6 +21,8 @@ const PRODUCT_MENUS = ['products.add', 'products.list', 'products.history', 'pro
 /** Longest matching prefix wins; `skip` lists paths under the prefix that stay open. */
 const RULES = [
   { prefix: '/api/partner/products', read: [...PRODUCT_MENUS, 'payments.coupons'], write: PRODUCT_MENUS },
+  // File Upload Product: read a PDF / Excel / CSV price list and save its rows as products.
+  { prefix: '/api/partner/products/file-upload', read: ['products.file_upload'], write: ['products.file_upload'] },
   { prefix: '/api/partner/offer-products', read: ['products.offers', 'products.affiliate'], write: ['products.offers', 'products.affiliate'] },
   {
     prefix: '/api/partner/orders', read: ['orders.list'], write: ['orders.list'],
@@ -35,6 +37,14 @@ const RULES = [
   // The orders page lists delivery boys to assign them.
   { prefix: '/api/partner/users', read: ['team.users', 'orders.list'], write: ['team.users'] },
   { prefix: '/api/partner/prime', read: ['prime.meetings', 'prime.attend'], write: ['prime.meetings', 'prime.attend'], skip: ['/api/partner/prime/status'] },
+  // Bulk requests: any seller sends them (Add Product section 3, Bulk Requests); the approved list is for Bulk Sellers.
+  { prefix: '/api/partner/bulk', read: ['products.add', 'products.bulk'], write: ['products.add', 'products.bulk'] },
+  // Bulk Product List: Bulk Sellers see everyone's approved list; a seller sees its own approved bulk products.
+  { prefix: '/api/partner/bulk/catalogue', read: ['bulk.products', 'products.bulk'], write: ['bulk.products', 'products.bulk'] },
+  // Bulk Orders: orders a Bulk Seller takes (from the Bulk Product List or straight from any shop) and cash collected.
+  { prefix: '/api/partner/bulk-orders', read: ['bulk.orders'], write: ['bulk.orders'] },
+  // Orders placed for the shop's own bulk products (the listing seller's view).
+  { prefix: '/api/partner/bulk-orders/received', read: ['products.bulk_orders'], write: ['products.bulk_orders'] },
   { prefix: '/api/partner/franchise-session', read: ['franchise.panel'], write: ['franchise.panel'] },
 ].sort((a, b) => b.prefix.length - a.prefix.length);
 

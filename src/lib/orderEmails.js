@@ -372,7 +372,23 @@ async function notifyOrderStatus(orderId, status, extra = {}) {
     let summaryText = '';
     let extraBoxHtml = '';
 
-    if (cleanStatus === 'accepted') {
+    const isPickup = String(order.delivery_method || '').toLowerCase() === 'pickup';
+    const pickupText = isPickup && {
+      // Store pickup: the customer collects the order at the shop.
+      accepted: ['Accepted for Store Pickup', 'Order Accepted for Pickup',
+        `${storeName} has accepted your order #${orderNumber}. We will let you know when it is ready to collect.`],
+      preparing: ['is Being Packed for Pickup', 'Packing Your Order',
+        `${storeName} is packing your order #${orderNumber} for pickup.`],
+      ready_for_pickup: ['is Ready for Pickup', 'Ready for Pickup',
+        `Your order #${orderNumber} is ready. Please collect it from ${storeName} and pay at the counter if you have not paid yet.`],
+      delivered: ['Collected', 'Order Collected',
+        `You have collected your order #${orderNumber} from ${storeName}. Thank you for shopping with Commerzaa!`],
+    }[cleanStatus];
+    if (pickupText) {
+      subject = `Order #${orderNumber} ${pickupText[0]} — Commerzaa`;
+      heading = pickupText[1];
+      summaryText = pickupText[2];
+    } else if (cleanStatus === 'accepted') {
       subject = riderName
         ? `Delivery Partner Assigned for Order #${orderNumber} — Commerzaa`
         : `Order #${orderNumber} Accepted — Commerzaa`;
