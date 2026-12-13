@@ -25,6 +25,10 @@ const ROUTE_ROLES = {
   // Product File Uploads: files sellers imported through File Upload Product (read only)
   'GET /api/admin/product-file-uploads': ['moderator', 'support'],
   'GET /api/admin/product-file-uploads/:id/products': ['moderator', 'support'],
+  // Brands: review brands created by sellers' file uploads (inactive until approved)
+  'GET /api/admin/brands': ['moderator', 'support'],
+  'POST /api/admin/brands/:id/approve': ['moderator'],
+  'POST /api/admin/brands/:id/hide': ['moderator'],
   'GET /api/admin/categories': ['moderator'],
   'GET /api/admin/categories/:catid/catalog-rules': ['moderator'],
   'GET /api/admin/units': ['moderator'],

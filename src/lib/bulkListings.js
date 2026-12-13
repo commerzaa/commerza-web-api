@@ -202,9 +202,10 @@ const BULK_SORTS = {
 };
 
 /** WHERE for the Bulk Product List: scope (pmid), free-text search and category. */
-function bulkWhere({ search = '', pmid = 0, category = '' }, params) {
+function bulkWhere({ search = '', pmid = 0, category = '', id = 0 }, params) {
   const conds = [];
   if (pmid) { conds.push('i.pmid = @pmid'); params.pmid = pmid; }
+  if (id) { conds.push('i.id = @itemId'); params.itemId = id; }
   if (search) {
     conds.push('(i.name ILIKE @like OR i.category ILIKE @like OR i.description ILIKE @like OR i.seller_name ILIKE @like OR i.seller_city ILIKE @like OR i.seller_state ILIKE @like)');
     params.like = `%${search}%`;
@@ -214,10 +215,10 @@ function bulkWhere({ search = '', pmid = 0, category = '' }, params) {
 }
 
 /** The Bulk Product List, optionally one shop's items only (pmid). Returns { rows, total }. */
-async function bulkItems({ search = '', limit = 1000, offset = 0, pmid = 0, category = '', sort = 'newest' } = {}) {
+async function bulkItems({ search = '', limit = 1000, offset = 0, pmid = 0, category = '', sort = 'newest', id = 0 } = {}) {
   await ensureBulkSchema();
   const params = { limit, offset };
-  const where = bulkWhere({ search, pmid, category }, params);
+  const where = bulkWhere({ search, pmid, category, id }, params);
   const orderBy = BULK_SORTS[sort] || BULK_SORTS.newest;
   const [rows, total] = await Promise.all([
     db.query(DB, `SELECT * FROM (${BULK_ITEMS_SQL}) i ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, params),

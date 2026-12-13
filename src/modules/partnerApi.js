@@ -25,6 +25,7 @@ const {
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
 const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
+const { ensureBrandSchema } = require('./brands-admin');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -2621,6 +2622,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
   }
 
   const fileName = String(req.body?.fileName || '').trim().slice(0, 255) || 'Uploaded file';
+  await ensureBrandSchema(); // created_by_pmid on brands this file creates
   const created = await db.tx(DB, async (t) => {
     const upload = await t.queryOne(
       'INSERT INTO dbo.commerza_product_file_uploads (pmid, file_name, product_count) VALUES (@pmid, @fileName, @n) RETURNING id',
@@ -2658,8 +2660,10 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
       if (!brand) {
         const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
         brand = await t.queryOne(
-          `INSERT INTO dbo.commerza_brands (catid, name, slug, logo_url) VALUES (@catid, @name, @slug, '') RETURNING id`,
-          { catid, name, slug }
+          // A new brand from a seller's file waits for admin review (Admin → Brands) before the storefront lists it.
+          `INSERT INTO dbo.commerza_brands (catid, name, slug, logo_url, is_active, created_by_pmid)
+           VALUES (@catid, @name, @slug, '', false, @pmid) RETURNING id`,
+          { catid, name, slug, pmid }
         );
       }
       brandIds.set(key, Number(brand.id));
@@ -3259,7 +3263,9 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         breakdown: JSON.stringify(breakdown),
         sub: shopSubtotal,
         total: totalAmount,
-        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
+        // No online payment is taken on this public endpoint, so the order is never marked paid here: COD waits for
+        // cash, anything else waits for payment until the shop confirms it (PATCH /api/partner/orders/:id/payment).
+        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'pending',
         items: JSON.stringify(storeQuote.items),
       }
     );
@@ -3716,6 +3722,29 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   }
   orderEmails.notifyOrderStatus(id, updatedOrder.fulfillment_status);
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
+}));
+
+// Shop confirms it has received the money for an order (cash at pickup / delivery, UPI, bank transfer, ...).
+router.patch('/api/partner/orders/:id/payment', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const row = await db.queryOne(
+    DB,
+    `UPDATE commerza_orders SET payment_status = 'paid', updated_at = NOW()
+     WHERE id = @id AND pmid = @pmid AND payment_status IN ('pending', 'cod_pending') AND fulfillment_status <> 'cancelled'
+     RETURNING id, payment_status`,
+    { id, pmid }
+  );
+  if (!row) {
+    const exists = await db.queryOne(DB, 'SELECT payment_status, fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+    if (!exists) return res.status(404).json({ status: 'false', message: 'Order not found' });
+    return res.status(400).json({
+      status: 'false',
+      message: exists.fulfillment_status === 'cancelled' ? 'This order is cancelled' : `Payment is already ${exists.payment_status}`,
+    });
+  }
+  res.json({ status: 'true', message: 'Payment marked as received', paymentStatus: 'paid' });
 }));
 
 router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {

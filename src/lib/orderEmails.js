@@ -222,10 +222,10 @@ async function notifyOrderPlaced(orders, { paymentMethod = '', clid = null } = {
     const grandTotal = list.reduce((s, o) => s + Number(o.total_amount || 0), 0);
     const totalSubtotal = list.reduce((s, o) => s + Number(o.subtotal || 0), 0);
     const totalDelivery = list.reduce((s, o) => s + Number(o.delivery_fee || 0), 0);
-    const payLabel = String(paymentMethod || first.payment_status || '').toUpperCase().includes('COD') ||
-      String(first.payment_status || '').toLowerCase() === 'cod_pending'
+    const payStatus = String(first.payment_status || '').toLowerCase();
+    const payLabel = String(paymentMethod || '').toUpperCase().includes('COD') || payStatus === 'cod_pending'
       ? 'Cash on Delivery'
-      : 'Paid / Online';
+      : payStatus === 'paid' ? 'Paid / Online' : 'Payment pending (pay the shop)';
 
     const storeBlocks = list.map((o) => {
       const storeName = o.storeName || o.deliveryBreakdown?.storeName || `Store #${o.pmid || 1}`;

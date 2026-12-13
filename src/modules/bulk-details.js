@@ -18,7 +18,7 @@
  *   DELETE /api/partner/bulk/listings/:id      withdraw the listing (also an approved one)
  *   GET    /api/partner/bulk/catalogue         the Bulk Product List (same list as Admin → Bulk Products), no commission,
  *                                               ?search=&category=&sort=newest|price_asc|price_desc|min_qty_asc|
- *                                               min_value_asc|savings_desc|name_asc&page=&limit=; also returns
+ *                                               min_value_asc|savings_desc|name_asc&id=&page=&limit=; also returns
  *                                               categories [{ name, count }]. Active Bulk Sellers package: all sellers' approved listings;
  *                                               otherwise the shop's own approved listings. Returns scope: all|own
  *
@@ -159,8 +159,9 @@ router.get('/api/partner/bulk/catalogue', ...partnerGuard, bulkScope, asyncHandl
   const search = text(req.query.search, 100);
   const category = text(req.query.category, 120);
   const sort = String(req.query.sort || 'newest');
+  const id = Math.max(0, Math.trunc(Number(req.query.id) || 0)); // one product, e.g. "Take order" past the first page
   const [{ rows, total }, categories] = await Promise.all([
-    bulkItems({ search, category, sort, limit, offset, pmid }),
+    bulkItems({ search, category, sort, limit, offset, pmid, id }),
     bulkCategories({ search, pmid }),
   ]);
   res.json({
