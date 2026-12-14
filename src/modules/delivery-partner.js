@@ -1397,6 +1397,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
      WHERE id = @id AND assigned_delivery_user_id = @uid`,
     { id, uid: req.user.uid, cod: isCodCollected }
   );
+  await require('../lib/referralCashback').settleReferralCashback(id);
   orderSms.notifyDelivered(id);
   orderEmails.notifyOrderStatus(id, 'delivered');
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
