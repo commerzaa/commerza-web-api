@@ -43,6 +43,7 @@ require('./lib/smsLegacyBridge').install();
 const params = require('./middleware/params');
 const { notFound, errorHandler } = require('./middleware/error');
 const db = require('./db');
+const storage = require('./lib/storage');
 
 const app = express();
 app.disable('x-powered-by');
@@ -61,10 +62,11 @@ app.use(require('./lib/franchise/GetIP').requestContext);
 
 // Static uploads (legacy folders: Member_Image, KYC_Images, TicketCenterImage, UploadedBills, ...)
 fs.mkdirSync(config.uploadDir, { recursive: true });
-app.use('/uploads', express.static(config.uploadDir));
+// local disk first; files that are only in the S3 bucket are streamed from there (src/lib/storage.js)
+app.use('/uploads', express.static(config.uploadDir), storage.serve);
 
 app.get('/', (_req, res) => res.json({ name: 'commerza-web-api', status: 'running' }));
-app.get('/health', async (_req, res) => res.json({ status: 'ok', db: await db.ping(), time: new Date().toISOString() }));
+app.get('/health', async (_req, res) => res.json({ status: 'ok', db: await db.ping(), storage: storage.status(), time: new Date().toISOString() }));
 
 const routes = require('./routes');
 app.use('/', routes);

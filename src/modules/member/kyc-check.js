@@ -83,8 +83,13 @@ const UPDATE_KYC_DEFAULTS = {
 };
 /** [Usp_UpdateKycDetails] (@StrResult OUT is not used by the action) */
 const updateKycDetails = (Plid, mode, o) => proc(DB, 'usp_updatekycdetails', { plid: Plid, ...UPDATE_KYC_DEFAULTS, ...o, mode });
-/** [USP_MEMBER_KYC_DETAILS]; returns @RESULT (OUT, read from the result row) */
-async function memberKycDetails(o) {
+/**
+ * [USP_MEMBER_KYC_DETAILS]; returns @RESULT (OUT, read from the result row).
+ * The installed function (database/fix_kyc_procs.sql) has no @MODE: it works out which section is being saved from the
+ * fields that are filled in, so `mode` is not sent. The legacy MODE 5 (is this PAN already used?) is answered here instead.
+ */
+async function memberKycDetails({ mode, ...o }) {
+  if (Number(mode) === 5) return panUsage(o.pcidno, o.regno);
   const p = {
     photoimage: '', fruntimg: '', backimg: '', pancardimg: '', bankimg: '', idno: '', idtype: 0, pcidtype: 0, pcidno: '', dob: '', accountno: '', accountholdername: '',
     ifsccode: '', branchname: '', bankname: '', kyctype: '', ...o,
@@ -92,6 +97,15 @@ async function memberKycDetails(o) {
   // PORT-NOTE: SQL Server converts '' to 1900-01-01 for the @DOB DATETIME parameter; PostgreSQL does not, so the same value is passed.
   if (p.dob === '') p.dob = '1900-01-01';
   return outCol(await proc(DB, 'usp_member_kyc_details', p), 'result');
+}
+/** Legacy MODE 5: 'Not Permission' when another member's KYC already holds this PAN, otherwise 'Permission'. */
+async function panUsage(pcidno, regno) {
+  const pan = str(pcidno).trim().toUpperCase();
+  if (!pan) return 'Permission';
+  const r = await queryOne(DB,
+    'SELECT count(*)::int AS n FROM tbl_member_kyc_details WHERE upper(trim(pcidno))=@pan AND regno<>@regno',
+    { pan, regno: Number(regno) || 0 });
+  return r && r.n > 0 ? 'Not Permission' : 'Permission';
 }
 /** [DBO].[USP_KYCLOGATTEMPTDETAILS] */
 const kycLog = (mode, Plid, o) => proc(DB, 'usp_kyclogattemptdetails', {
