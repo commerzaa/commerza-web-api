@@ -1,18 +1,13 @@
 'use strict';
 /**
- * File Upload Product: reads a seller's price list / catalogue (PDF, Excel or CSV) into product rows the partner panel
+ * File Upload Product: reads a seller's price list (Excel .xlsx / .xls only) into product rows the partner panel
  * shows for review before they are saved (Product Management → File Upload Product).
  *
  * Every file becomes a grid (rows of cells). A row whose cells look like column titles (Item / Product Name, MRP,
  * Rate / Offer Price, Stock, ...) starts a table; the rows under it become products until the next header. A row
  * with a single text cell between tables (e.g. "Rice & Grains") is kept as the section name, used to suggest a category.
- *
- * PDF: text is read with its x / y position (pdf-parse), grouped into lines, and each line's cells are placed under the
- * header cell they overlap, so tables whose columns move from section to section still line up.
  */
 const XLSX = require('xlsx');
-// The package's index.js runs a self-test when loaded without a parent module; the lib file is the parser itself.
-const pdfParse = require('pdf-parse/lib/pdf-parse.js');
 
 const MAX_ROWS = 1000;
 
@@ -150,85 +145,7 @@ function rowsFromGrid(grid, source) {
   return rows;
 }
 
-// ---- PDF ---------------------------------------------------------------------------------------
-
-/** Text items of each page: { s, x0, x1, y }. */
-async function pdfItems(buffer) {
-  const pages = [];
-  await pdfParse(buffer, {
-    max: 50,
-    pagerender: async (pageData) => {
-      const tc = await pageData.getTextContent({ normalizeWhitespace: true, disableCombineTextItems: false });
-      pages.push(tc.items
-        .filter((i) => clean(i.str))
-        .map((i) => ({ s: clean(i.str), x0: i.transform[4], x1: i.transform[4] + (i.width || 0), y: i.transform[5], h: Math.abs(i.transform[3]) || 10 })));
-      return '';
-    },
-  });
-  return pages;
-}
-
-/** Items of one page → lines (top to bottom) of cells (left to right); close items join into one cell. */
-function pdfLines(items) {
-  const lines = [];
-  for (const it of items) {
-    let l = lines.find((L) => Math.abs(L.y - it.y) <= Math.max(2, it.h * 0.3));
-    if (!l) { l = { y: it.y, items: [] }; lines.push(l); }
-    l.items.push(it);
-  }
-  lines.sort((a, b) => b.y - a.y);
-  return lines.map((l) => {
-    const cells = [];
-    for (const it of l.items.sort((a, b) => a.x0 - b.x0)) {
-      const last = cells[cells.length - 1];
-      // Gaps up to ~half a character are the same word run; table columns are far wider apart.
-      if (last && it.x0 - last.x1 < Math.max(4, it.h * 0.45)) {
-        last.s += (it.x0 - last.x1 > 1 ? ' ' : '') + it.s;
-        last.x1 = Math.max(last.x1, it.x1);
-      } else {
-        cells.push({ ...it });
-      }
-    }
-    return cells;
-  });
-}
-
-/**
- * Places each cell under the header column it overlaps most. A cell that overlaps no header (a right-aligned number
- * under a left-aligned title) belongs to the column it starts in: the last header starting at or before it.
- */
-function alignToHeader(cells, header) {
-  const out = new Array(header.length).fill('');
-  for (const c of cells) {
-    let best = -1;
-    let bestOverlap = 0;
-    header.forEach((h, i) => {
-      const overlap = Math.min(c.x1, h.x1) - Math.max(c.x0, h.x0);
-      if (overlap > bestOverlap) { bestOverlap = overlap; best = i; }
-    });
-    if (best < 0) {
-      best = 0;
-      header.forEach((h, i) => { if (h.x0 <= c.x0 + 2) best = i; });
-    }
-    out[best] = out[best] ? `${out[best]} ${c.s}` : c.s;
-  }
-  return out;
-}
-
-async function gridFromPdf(buffer) {
-  const grid = [];
-  let header = null;
-  for (const items of await pdfItems(buffer)) {
-    for (const cells of pdfLines(items)) {
-      const texts = cells.map((c) => c.s);
-      if (headerMap(texts)) { header = cells; grid.push(texts); continue; }
-      grid.push(header && cells.length > 1 ? alignToHeader(cells, header) : texts);
-    }
-  }
-  return grid;
-}
-
-// ---- Excel / CSV -------------------------------------------------------------------------------
+// ---- Excel ----------------------------------------------------------------------------------
 
 function gridFromSheet(buffer) {
   // sheetRows: read at most this many rows of each sheet (a small zipped file can hold millions of rows and would
@@ -243,25 +160,23 @@ function gridFromSheet(buffer) {
   return grid;
 }
 
-/** Kind of file from its name / first bytes: 'pdf' | 'sheet' | null. */
+/** Kind of file from its name / first bytes: 'sheet' (Excel) | null. Only Excel is accepted (no PDF / CSV). */
 function fileKind(name, buffer) {
   const ext = String(name || '').toLowerCase().split('.').pop();
-  if (buffer.slice(0, 5).toString('latin1') === '%PDF-') return 'pdf';
-  // The content must match the extension: .xlsx is a zip (PK..), .xls an OLE file (D0 CF 11 E0), .csv plain text.
+  // The content must match the extension: .xlsx is a zip (PK..), .xls an OLE file (D0 CF 11 E0).
   const head = buffer.slice(0, 4).toString('hex');
   if (ext === 'xlsx' && head === '504b0304') return 'sheet';
   if (ext === 'xls' && (head === 'd0cf11e0' || head === '504b0304')) return 'sheet';
-  if (ext === 'csv' && !buffer.slice(0, 4096).includes(0)) return 'sheet';
   return null;
 }
 
 /** { kind, rows } from an uploaded file; throws { status: 400 } for unreadable files. */
 async function readProductFile(name, buffer) {
   const kind = fileKind(name, buffer);
-  if (!kind) throw Object.assign(new Error('Upload a PDF, Excel (.xlsx / .xls) or CSV file'), { status: 400 });
+  if (!kind) throw Object.assign(new Error('Upload an Excel file (.xlsx or .xls)'), { status: 400 });
   let grid;
   try {
-    grid = kind === 'pdf' ? await gridFromPdf(buffer) : gridFromSheet(buffer);
+    grid = gridFromSheet(buffer);
   } catch (e) {
     throw Object.assign(new Error(`Could not read the file: ${e.message || 'unsupported or damaged file'}`), { status: 400 });
   }

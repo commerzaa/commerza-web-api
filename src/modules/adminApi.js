@@ -2762,6 +2762,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             mm.panno, mm.kycidtype, mm.kycidnumber, mm.kycstatus, mm.doc,
             k.allstatus, k.idfruntimgno, k.pcidno, k.bankname, k.accountno, k.ifsccode,
             k.accountholdername, k.branchname, k.photoimage, k.fruntimg, k.backimg, k.pancardimg, k.bankimg,
+            to_jsonb(k) ->> 'pancardbackimg' AS pancardbackimg, to_jsonb(k) ->> 'bankbackimg' AS bankbackimg,
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
@@ -2802,7 +2803,9 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
       fruntimg: r.fruntimg || '',
       backimg: r.backimg || '',
       pancardimg: r.pancardimg || '',
+      pancardbackimg: r.pancardbackimg || '',
       bankimg: r.bankimg || '',
+      bankbackimg: r.bankbackimg || '',
       kyc_status: status,
       remark: r.remark || '',
       created_at: r.doc || null,

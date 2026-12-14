@@ -258,9 +258,19 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
       ISPROFILESTATUS: 1,
     };
   }
+  // Admin approval (PATCH /api/admin/member-kyc) sets member_master.kycstatus and writes status 2, which statusWord reads as
+  // INPROCESS, so the approved flag decides: every document shows APPROVED once Admin has approved the member.
+  if (ObjKycDetatls) {
+    // back photos of the PAN card and bank proof (database/kyc_back_images.sql); FSSAI's back is BACKIMG
+    ObjKycDetatls.PANCARDBACKIMG = kycRow?.pancardbackimg || '';
+    ObjKycDetatls.BANKBACKIMG = kycRow?.bankbackimg || '';
+  }
+  if (ObjKycDetatls && mmApproved) {
+    for (const f of ['PHOTOSTATUS', 'IDFRUNTIMGSTATUS', 'PANSTATUS', 'BANKSTATUS', 'ALLSTATUS']) ObjKycDetatls[f] = 'APPROVED';
+  }
   if (ObjKycDetatls) {
     const ext = (s) => (isNull(s) ? null : path.extname(s));
-    for (const f of ['PHOTOIMAGE', 'FRUNTIMG', 'BACKIMG', 'PANCARDIMG', 'BANKIMG']) {
+    for (const f of ['PHOTOIMAGE', 'FRUNTIMG', 'BACKIMG', 'PANCARDIMG', 'PANCARDBACKIMG', 'BANKIMG', 'BANKBACKIMG']) {
       if (!isNull(ObjKycDetatls[f]) && ext(ObjKycDetatls[f]) === '.txt') readFirstLine(MemberURL + ObjKycDetatls[f]);
     }
   }
@@ -480,7 +490,9 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
       href: '/merchant-signup',
       date: kyc?.updateddate || null,
     });
-  } else if (kycAll === 2 || kycAll === 3) {
+  } else if (kycAll === 3) {
+    // Same rule as the admin list: rejected = allstatus 3. allstatus 2 means the member's KYC was sent to Admin
+    // (usp_member_kyc_details), so it is still under review, not rejected.
     notifications.push({
       id: 'kyc-rejected',
       type: 'kyc',

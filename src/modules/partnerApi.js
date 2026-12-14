@@ -2401,7 +2401,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
   });
 }));
 
-// ---- File Upload Product (PDF / Excel / CSV price list) ---------------------------------------
+// ---- File Upload Product (Excel price list) ---------------------------------------
 // 1. preview: the file is read into product rows (nothing saved) for the seller to check and edit.
 // 2. import:  the rows the seller kept are saved like Add Product: one product per row, pending admin approval.
 const FILE_IMPORT_MAX = 500;
@@ -2479,7 +2479,7 @@ async function activeCategories() {
 
 router.post('/api/partner/products/file-upload/preview', ...guard, requireApprovedSubscription, receiveProductFile, asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer?.length) {
-    return res.status(400).json({ status: 'false', message: 'Choose a PDF, Excel (.xlsx / .xls) or CSV file' });
+    return res.status(400).json({ status: 'false', message: 'Choose an Excel file (.xlsx or .xls)' });
   }
   await Promise.all([ensureCommerzaSchema(), ensureFileUploadSchema()]);
   const { kind, rows } = await readProductFile(req.file.originalname, req.file.buffer);

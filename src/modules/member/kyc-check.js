@@ -19,6 +19,8 @@ const QuickoKYCAPI = require('../../lib/member/QuickoKYCAPI');
 const router = express.Router();
 const DB = 'affiliate';
 const MAX_KYC_IMAGE = 5 * 1024 * 1024;
+/** tbl_member_kyc_details.idfruntimgtype for an FSSAI licence stored in the ID-proof columns (not a tbl_idtype row). */
+const FSSAI_ID_TYPE = 99;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_KYC_IMAGE, files: 2 } });
 /** multer errors (size / count) as a readable 400 instead of a 500 */
 const uploadKyc = (req, res, next) => upload.any()(req, res, (err) => {
@@ -248,6 +250,13 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   let Residential_ProofType = blank2null(req.p.Residential_ProofType);
   let DOB = blank2null(req.p.DOB);
   let MODE = blank2null(req.p.MODE);
+  // FSSAI licence: the member KYC now asks for FSSAI, PAN and bank only. The FSSAI number and certificate are kept in the
+  // ID-proof columns (idfruntimgno / fruntimg, idfruntimgtype = FSSAI_ID_TYPE) so the admin review and approval stay unchanged.
+  const Fssai_No = blank2null(req.p.Fssai_No);
+  if (Fssai_No !== null) {
+    Residential_ProofType = String(FSSAI_ID_TYPE);
+    Id_Resno = Fssai_No.trim();
+  }
 
   if (bankname === null && Residential_ProofType === null && ddl_Taxdocument === null) MODE = '1'; // ID PROOF
   if (bankname === null && Residential_ProofType !== null && ddl_Taxdocument === null) MODE = '2'; // Residential Proof
@@ -273,12 +282,21 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   if (!['1', '2', '3', '4'].includes(MODE)) return fail('Unknown KYC document type.');
   await proc(DB, 'cmz_ensure_kyc_row', { p_regno: Plid });
   const cur = await queryOne(DB, 'SELECT * FROM tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid: Plid });
-  const [statusCol, imageCol] = {
-    1: ['photostatus', 'photoimage'], 2: ['idfruntimgstatus', 'fruntimg'], 3: ['panstatus', 'pancardimg'], 4: ['bankstatus', 'bankimg'],
+  // [status, image, optional second image]. Each document needs ONE photo; a second (back) photo is still stored if sent,
+  // but is not required (PAN / bank second-image columns come from kyc_back_images.sql).
+  const [statusCol, imageCol, backCol] = {
+    1: ['photostatus', 'photoimage', null], 2: ['idfruntimgstatus', 'fruntimg', 'backimg'], 3: ['panstatus', 'pancardimg', 'pancardbackimg'], 4: ['bankstatus', 'bankimg', 'bankbackimg'],
   }[MODE];
-  if (Number(cur[statusCol]) === 2) return fail('This document is already approved. Contact support to change it.');
-  if (FileUploader === null && !str(cur[imageCol]).trim()) return fail('Choose an image to upload.');
-  if (MODE === '2') {
+  // 2 = sent to Admin / approved by Admin (both write 2), 1 = approved (KYC procedure)
+  // Admin approval sets member_master.kycstatus (and writes 2), so status 2 alone means "sent to Admin, not yet approved":
+  // the member may still edit it; usp_member_kyc_details then marks it saved and re-sends the KYC once all three are complete.
+  const approvedMember = await queryOne(DB, 'SELECT 1 AS v FROM member_master WHERE regno=@plid AND kycstatus IS TRUE LIMIT 1', { plid: Plid });
+  if (Number(cur[statusCol]) === 1 || approvedMember) return fail('This document is already approved. Contact support to change it.');
+  // the photo is optional for FSSAI, PAN and bank; only the profile photo section (MODE 1) is an image by itself
+  if (MODE === '1' && FileUploader === null && !str(cur[imageCol]).trim()) return fail('Choose the photo to upload.');
+  if (MODE === '2' && Fssai_No !== null) {
+    if (!/^\d{14}$/.test(Id_Resno)) return fail('Enter the 14-digit FSSAI number.');
+  } else if (MODE === '2') {
     const idType = await queryOne(DB, 'SELECT 1 AS v FROM tbl_idtype WHERE status=true AND idtid::text=@t LIMIT 1', { t: String(Residential_ProofType) });
     if (!idType) return fail('Select a valid document type.');
     if (!/^[A-Za-z0-9 -]{4,30}$/.test(Id_Resno)) return fail('Enter a valid document number.');
@@ -295,7 +313,7 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   }
   if (MODE === '4') {
     IFSC = IFSC.trim().toUpperCase();
-    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(IFSC)) return fail('Enter a valid 11-character IFSC.');
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(IFSC)) return fail('Enter a valid IFSC: 4 letters, then 0, then 6 letters or digits (e.g. SBIN0001234).');
     if (!/^\d{9,18}$/.test(AccountNo)) return fail('Enter a 9 to 18 digit account number.');
     for (const v of [Accountholdername, bankname, branchname]) if (!v.trim() || v.length > 100) return fail('Fill in all the bank details.');
   }
@@ -310,7 +328,7 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
     return name;
   };
   const files = FileUploader !== null ? store(FileUploader) : '';
-  const filesbackid = MODE === '2' && FileUploaderBack !== null ? store(FileUploaderBack) : '';
+  const filesbackid = backCol !== null && FileUploaderBack !== null ? store(FileUploaderBack) : '';
 
   const TempData = {};
   // legacy "files != null" is always true, so the "Image Not Selected" branch can never run
@@ -339,6 +357,10 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
     TempData.Failed = result;
     sessionStore.set(req, 'TempData.Failed', result);
   } else {
+    // the KYC procedure only takes the FSSAI / ID back image; PAN and bank backs are written here
+    if (filesbackid && (MODE === '3' || MODE === '4')) {
+      await queryOne(DB, `UPDATE tbl_member_kyc_details SET ${backCol}=@img, updateddate=NOW() WHERE regno=@plid RETURNING regno`, { img: filesbackid, plid: Plid });
+    }
     TempData.Success = result;
     sessionStore.set(req, 'TempData.Success', result);
   }
