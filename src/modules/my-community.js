@@ -235,15 +235,59 @@ router.post('/api/MerchantTransferCashback', auth, asyncHandler(async (req, res)
   const responseData = [];
   try {
     const Plid = toInt(plid);
-    const list = mapD(await proc('affiliate', 'sp_usermertant_details', {
-      regno: Plid,
-      startrowindex: page,
-      maxrows: MaxRows,
-      searchfield: SearchField.trim(),
-      searchvalue: SearchValue.trim(),
-      fromdate: fromDate.trim(),
-      todate: toDate.trim(),
-    }), MerchantProps, ['DATE']);
+    let rows = null;
+    try {
+      rows = await proc('affiliate', 'sp_usermertant_details', {
+        regno: Plid,
+        startrowindex: page,
+        maxrows: MaxRows,
+        searchfield: SearchField.trim(),
+        searchvalue: SearchValue.trim(),
+        fromdate: fromDate.trim(),
+        todate: toDate.trim(),
+      });
+    } catch {
+      rows = null;
+    }
+    if (!rows) {
+      const mtiw = await query(
+        'affiliate',
+        `SELECT ROW_NUMBER() OVER (ORDER BY r.mtiwid DESC) AS rownumber,
+                COALESCE(r.totalamount, 0) AS totalamount,
+                COALESCE(r.per, 50) AS per,
+                COALESCE(r.cpoint, 0) AS cpoint,
+                COALESCE(r.amount, 0) AS amount,
+                COALESCE(r.orderno, '') AS orderno,
+                r.date,
+                COALESCE(r.mid, 0) AS mid,
+                COALESCE(mm.username, '') AS username,
+                COALESCE(mm.fname, '') AS name,
+                COALESCE(mm.mobile, '') AS mobile,
+                COALESCE(mm.emailid, '') AS emailid
+           FROM dbo.tbl_merchanttranferincomewallet r
+           JOIN dbo.member_master mm ON mm.regno = r.regno
+          WHERE r.regno = @regno
+          ORDER BY r.mtiwid DESC
+          LIMIT 500`,
+        { regno: Plid }
+      );
+      const mids = [...new Set(mtiw.map((x) => Number(x.mid || 0)).filter((x) => x > 0))];
+      let shopMap = {};
+      if (mids.length) {
+        const shops = await query('shopping', 'SELECT pmid, companyname, address, mobileno FROM dbo.portal_master WHERE pmid = ANY(@mids::bigint[])', { mids });
+        shopMap = Object.fromEntries(shops.map((s) => [Number(s.pmid), s]));
+      }
+      rows = mtiw.map((r) => {
+        const s = shopMap[Number(r.mid || 0)] || {};
+        return {
+          ...r,
+          merchantname: s.companyname || (r.mid ? `Shop #${r.mid}` : 'Commerzaa'),
+          address: s.address || '',
+          merchantmobile: s.mobileno || '',
+        };
+      });
+    }
+    const list = mapD(rows, MerchantProps, ['DATE']);
     responseData.push({ status: 'true', message: 'success', data: list });
   } catch (e) {
     console.error(e);
@@ -332,16 +376,41 @@ router.post('/api/QRRequestReport', auth, asyncHandler(async (req, res) => {
   const todate = S(p.toDate ?? p.todate) ?? '';
   const page = I(p.page) ?? 1;
   const maxrows = I(p.ddlcustpage) ?? 100;
-  const list = mapRows(
-    await proc('affiliate', 'usp_qr_request_report', {
-      regno: toInt(plid),
+  const regno = toInt(plid);
+  let rows = null;
+  try {
+    rows = await proc('affiliate', 'usp_qr_request_report', {
+      regno,
       fromdate: fromdate.trim(),
       todate: todate.trim(),
       startrowindex: page,
       maxrows,
-    }),
-    QRRequestProps
-  );
+    });
+  } catch {
+    rows = null;
+  }
+  if (!rows) {
+    await require('./partnerCashback').ensureCashbackSchema();
+    rows = await query(
+      'shopping',
+      `SELECT ROW_NUMBER() OVER (ORDER BY r.id DESC) AS rownumber,
+              r.created_at AS date,
+              COALESCE(r.cp_points, 0) AS cashbackpoint,
+              COALESCE(pm.companyname, 'Shop #' || r.pmid::text) AS merchantname,
+              COALESCE(pm.mobileno, '') AS merchantmobile,
+              COALESCE(NULLIF(pm.areaname, ''), NULLIF(pm.address, ''), '') AS place,
+              r.status AS processaction
+         FROM dbo.commerza_qr_cashback_requests r
+         LEFT JOIN dbo.portal_master pm ON pm.pmid = r.pmid
+        WHERE (r.customer_regno = @regno OR r.referral_member_regno = @regno)
+          AND (@from = '' OR r.created_at::date >= @from::date)
+          AND (@to = '' OR r.created_at::date <= @to::date)
+        ORDER BY r.id DESC
+        LIMIT @lim`,
+      { regno, from: fromdate.trim(), to: todate.trim(), lim: maxrows }
+    );
+  }
+  const list = mapRows(rows, QRRequestProps);
   res.json([{ status: 'true', message: 'success', data: list }]);
 }));
 

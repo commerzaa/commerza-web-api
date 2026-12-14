@@ -527,17 +527,29 @@ router.get('/api/storefront/referrals/:code', asyncHandler(async (req, res) => {
   res.json({ status: 'true', referralCode: code, member: { id: Number(member.regno), loginId: member.loginid, name: member.full_name || member.username } });
 }));
 
-// Authenticated customer wallet view: pending and earned referral cashback are separated.
+// Authenticated customer wallet view: pending and earned cashback from Shop QR requests & referral bills.
 router.post('/api/CustomerCashback', customerAuth, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   await ensureRefreshTable();
+  await require('./partnerCashback').ensureCashbackSchema();
   const clid = clidOf(req);
   const bills = await shop.queryOne(
     `SELECT COALESCE(SUM(cashback_amount) FILTER (WHERE status = 'pending'), 0)::numeric(12,2) AS pending,
             COALESCE(SUM(cashback_amount) FILTER (WHERE status = 'approved'), 0)::numeric(12,2) AS credited
        FROM dbo.commerza_member_bill_requests WHERE clid = @clid`, { clid });
+  const shopBills = await shop.queryOne(
+    `SELECT COALESCE(SUM(self_net) FILTER (WHERE lower(status) = 'pending'), 0)::numeric(12,2) AS pending,
+            COALESCE(SUM(self_net) FILTER (WHERE lower(status) = 'approved'), 0)::numeric(12,2) AS credited
+       FROM dbo.commerza_qr_cashback_requests WHERE customer_clid = @clid`, { clid });
   const walletBalance = await shop.scalar('SELECT COALESCE(SUM(availablebalance), 0)::numeric(18,2) FROM dbo.tbl_customerwallet WHERE clid = @clid', { clid });
-  res.json({ status: 'true', cashback: { pending: Number(bills?.pending || 0), credited: Number(bills?.credited || 0), walletBalance: Number(walletBalance || 0) } });
+  res.json({
+    status: 'true',
+    cashback: {
+      pending: Number((Number(bills?.pending || 0) + Number(shopBills?.pending || 0)).toFixed(2)),
+      credited: Number((Number(bills?.credited || 0) + Number(shopBills?.credited || 0)).toFixed(2)),
+      walletBalance: Number(walletBalance || 0),
+    },
+  });
 }));
 
 // auth (customer)

@@ -11,6 +11,12 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { portalMethodLimiter } = require('../lib/rateLimiters');
 const partnerApi = require('./partnerApi');
+const {
+  round2,
+  calculateClusterOfferSplit,
+  creditCustomerWallet,
+  applyAffiliateCashbackSplit,
+} = require('../lib/cashbackSplit');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -119,6 +125,23 @@ function ensureCashbackSchema() {
           created_at TIMESTAMP NOT NULL DEFAULT NOW(),
           processed_at TIMESTAMP
         );
+        ALTER TABLE dbo.commerza_qr_cashback_requests
+          ADD COLUMN IF NOT EXISTS customer_clid BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS requester_type VARCHAR(20) NOT NULL DEFAULT 'member',
+          ADD COLUMN IF NOT EXISTS referral_member_regno BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS self_gross NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS admin_charge NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS tds_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS self_net NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS generation_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_net NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_member_regno BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_member_loginid VARCHAR(80) NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS unallocated_admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS purchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS repurchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0;
       `);
     })().catch((e) => { schemaReady = null; throw e; });
   }
@@ -331,9 +354,23 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
      LIMIT 1`,
     { q: customerId }
   );
-  if (!cust) return res.status(404).json({ status: 'false', message: `Customer "${customerId}" not found` });
+  const custLogin = !cust ? await db.queryOne(
+    DB,
+    `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+     FROM dbo.tbl_customerlogin
+     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR phone = @q OR lower(emailid) = lower(@q)
+     LIMIT 1`,
+    { q: customerId }
+  ) : null;
+  if (!cust && !custLogin) return res.status(404).json({ status: 'false', message: `Member or Customer "${customerId}" not found` });
 
-  const custName = [cust.fname, cust.lname].filter(Boolean).join(' ').trim() || cust.loginid;
+  const custName = cust
+    ? ([cust.fname, cust.lname].filter(Boolean).join(' ').trim() || cust.loginid)
+    : ([custLogin.fname, custLogin.lname].filter(Boolean).join(' ').trim() || custLogin.loginid || custLogin.phone);
+  const targetRegno = cust ? Number(cust.regno) : Number(custLogin.referred_member_regno || 0);
+  const targetUname = cust ? (cust.loginid || cust.username || customerId) : (custLogin.loginid || custLogin.phone || customerId);
+  const shopRow = await db.queryOne(DB, 'SELECT companyname FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+  const split = calculateClusterOfferSplit(cpPoints);
   await getCpWallet(pmid);
 
   const updated = await db.tx(DB, async (t) => {
@@ -347,17 +384,26 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
       { pmid, cp: cpPoints }
     );
     if (!debited) return null;
+    if (custLogin && split.selfNet > 0) {
+      await creditCustomerWallet(t, {
+        clid: Number(custLogin.clid),
+        loginid: custLogin.loginid || custLogin.phone,
+        amount: split.selfNet,
+        remark: `Cashback transfer from ${shopRow?.companyname || `Shop #${pmid}`} · Order ${orderId}`,
+        trace: `TRF-${orderId}`,
+      });
+    }
     await t.query(
       `INSERT INTO dbo.commerza_seller_cp_ledger
          (pmid, customer_regno, customer_username, customer_name, customer_mobile, customer_email, order_id, direction, cp_points, remark)
        VALUES (@pmid, @regno, @uname, @name, @mobile, @email, @orderId, 'DEBIT', @cp, @remark)`,
       {
         pmid,
-        regno: Number(cust.regno),
-        uname: cust.loginid || cust.username || customerId,
+        regno: targetRegno,
+        uname: targetUname,
         name: custName,
-        mobile: cust.mobile || '',
-        email: cust.emailid || '',
+        mobile: cust ? (cust.mobile || '') : (custLogin.phone || ''),
+        email: cust ? (cust.emailid || '') : (custLogin.emailid || ''),
         orderId,
         cp: cpPoints,
         remark,
@@ -370,11 +416,24 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
     return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet.' });
   }
 
-  await creditCustomerCppoint(Number(cust.regno), cpPoints);
+  const affRes = await applyAffiliateCashbackSplit({
+    pmid,
+    shopName: shopRow?.companyname || `Shop #${pmid}`,
+    orderNo: orderId,
+    totalCp: cpPoints,
+    selfMemberRegno: cust ? targetRegno : 0,
+    directReferrerRegno: !cust ? targetRegno : 0,
+    creditSelfToMember: Boolean(cust),
+    startAtSelf: !cust && targetRegno > 0,
+    fromLabel: cust ? (cust.loginid || cust.username) : (custLogin?.phone || custLogin?.loginid),
+  });
   res.json({
     status: 'true',
-    message: `Transferred ${cpPoints} CP Points to ${custName} (${cust.loginid}).`,
+    message: `Transferred ${cpPoints} CP (Self Net: ₹${affRes.split.selfNet.toFixed(2)}, Direct Referral: ₹${affRes.split.directCreditedAmount.toFixed(2)}, Generation: ${affRes.levelsCredited.length} level(s), Admin Pool: ${affRes.split.adminPool.toFixed(2)}).`,
     availableCp: Number(updated.available_cp),
+    split: affRes.split,
+    directCredited: affRes.directCredited,
+    levelsCredited: affRes.levelsCredited,
   });
 }));
 
@@ -433,6 +492,7 @@ router.get('/api/partner/cashback/qr', ...guard, asyncHandler(async (req, res) =
     shopCode,
     shopName: shop?.companyname || `Shop #${pmid}`,
     address: shop?.address || '',
+    qrText: `${shopCode}|${shop?.companyname || `Shop #${pmid}`}`,
     qrPayload,
     qrDataUrl,
     config,
@@ -456,8 +516,12 @@ router.get('/api/partner/cashback/qr-requests', ...guard, asyncHandler(async (re
 
   const requests = await db.query(
     DB,
-    `SELECT id, customer_regno, customer_username, customer_name, customer_mobile, customer_email,
-            order_no, bill_amount, cp_points, receipt_url, note, status, admin_remark, created_at, processed_at
+    `SELECT id, customer_regno, customer_clid, requester_type, referral_member_regno,
+            customer_username, customer_name, customer_mobile, customer_email,
+            order_no, bill_amount, cp_points,
+            self_gross, admin_charge, tds_amount, self_net,
+            generation_pool, purchase_pool, repurchase_pool, admin_pool,
+            receipt_url, note, status, admin_remark, created_at, processed_at
      FROM dbo.commerza_qr_cashback_requests
      WHERE ${where}
      ORDER BY id DESC LIMIT 200`,
@@ -499,9 +563,23 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
   }
 
   const cpPoints = Number(row.cp_points || 0);
+  const split = calculateClusterOfferSplit(cpPoints);
+  const shopRow = await db.queryOne(DB, 'SELECT companyname FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+  const shopName = shopRow?.companyname || `Shop #${pmid}`;
+  const customerClid = Number(row.customer_clid || 0);
+  const memberRegno = Number(row.customer_regno || 0);
+  const referralMemberRegno = Number(row.referral_member_regno || 0);
+  const isCustomerRequester = customerClid > 0 || String(row.requester_type || '').toLowerCase() === 'customer';
+
   await getCpWallet(pmid);
 
   const ok = await db.tx(DB, async (t) => {
+    const locked = await t.queryOne(
+      'SELECT id, status FROM dbo.commerza_qr_cashback_requests WHERE id = @id AND pmid = @pmid FOR UPDATE',
+      { id, pmid }
+    );
+    if (!locked || String(locked.status).toLowerCase() !== 'pending') return 'ALREADY_PROCESSED';
+
     if (cpPoints > 0) {
       const debited = await t.queryOne(
         `UPDATE dbo.commerza_seller_cp_wallet
@@ -512,14 +590,45 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
          RETURNING available_cp`,
         { pmid, cp: cpPoints }
       );
-      if (!debited) return false;
+      if (!debited) return 'INSUFFICIENT_CP';
+    }
+
+    if (isCustomerRequester && customerClid > 0 && split.selfNet > 0) {
+      await creditCustomerWallet(t, {
+        clid: customerClid,
+        loginid: row.customer_username || String(customerClid),
+        amount: split.selfNet,
+        remark: `Shop QR Cashback from ${shopName} · Bill ₹${Number(row.bill_amount || 0).toFixed(2)}`,
+        trace: `SQR-${id}`,
+      });
     }
 
     await t.query(
       `UPDATE dbo.commerza_qr_cashback_requests
-       SET status = 'Approved', admin_remark = @remark, processed_at = NOW()
+       SET status = 'Approved',
+           self_gross = @selfGross,
+           admin_charge = @adm,
+           tds_amount = @tds,
+           self_net = @selfNet,
+           generation_pool = @genPool,
+           purchase_pool = @purPool,
+           repurchase_pool = @repPool,
+           admin_pool = @admPool,
+           admin_remark = @remark,
+           processed_at = NOW()
        WHERE id = @id`,
-      { id, remark: remark || 'Approved & credited via Merchant Wallet' }
+      {
+        id,
+        selfGross: split.selfGross,
+        adm: split.adminCharge,
+        tds: split.tdsAmount,
+        selfNet: split.selfNet,
+        genPool: split.generationPool,
+        purPool: split.purchasePool,
+        repPool: split.repurchasePool,
+        admPool: split.adminPool,
+        remark: remark || `Approved · Self Net ₹${split.selfNet.toFixed(2)} · Gen Pool ${split.generationPool.toFixed(2)}`,
+      }
     );
 
     await t.query(
@@ -528,37 +637,201 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
        VALUES (@pmid, @regno, @uname, @name, @mobile, @email, @orderNo, 'DEBIT', @cp, @remark)`,
       {
         pmid,
-        regno: Number(row.customer_regno || 0),
+        regno: memberRegno || referralMemberRegno || 0,
         uname: row.customer_username || '',
         name: row.customer_name || '',
         mobile: row.customer_mobile || '',
         email: row.customer_email || '',
         orderNo: row.order_no || '',
         cp: cpPoints,
-        remark: remark || `QR Cashback approved for bill ₹${Number(row.bill_amount || 0).toFixed(2)}`,
+        remark: remark || `QR Cashback approved for bill ₹${Number(row.bill_amount || 0).toFixed(2)} (Self Net ₹${split.selfNet.toFixed(2)})`,
       }
     );
-    return true;
+    return 'OK';
   });
 
-  if (!ok) {
+  if (ok === 'ALREADY_PROCESSED') {
+    return res.status(409).json({ status: 'false', message: 'Request was already processed.' });
+  }
+  if (ok !== 'OK') {
     return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet to approve this request.' });
   }
 
-  await creditCustomerCppoint(Number(row.customer_regno || 0), cpPoints);
-  res.json({ status: 'true', message: `Approved! ${cpPoints} CP Points credited to ${row.customer_name || row.customer_username}.` });
+  let affRes = {
+    split: {
+      ...split,
+      directCredited: false,
+      directCreditedAmount: 0,
+      allocatedGenGross: 0,
+      unallocatedDirectToAdmin: split.directGross,
+      unallocatedGenToAdmin: split.generationPool,
+      adminPool: round2(split.baseAdminPool + split.directGross + split.generationPool),
+    },
+    directCredited: null,
+    levelsCredited: [],
+  };
+  if (isCustomerRequester) {
+    if (referralMemberRegno > 0) {
+      affRes = await applyAffiliateCashbackSplit({
+        pmid,
+        shopName,
+        orderNo: row.order_no || `SQR-${id}`,
+        totalCp: cpPoints,
+        selfMemberRegno: 0,
+        directReferrerRegno: referralMemberRegno,
+        creditSelfToMember: false,
+        startAtSelf: true,
+        fromLabel: row.customer_username || row.customer_name || `C${customerClid}`,
+      });
+    }
+  } else if (memberRegno > 0) {
+    affRes = await applyAffiliateCashbackSplit({
+      pmid,
+      shopName,
+      orderNo: row.order_no || `SQR-${id}`,
+      totalCp: cpPoints,
+      selfMemberRegno: memberRegno,
+      directReferrerRegno: 0,
+      creditSelfToMember: true,
+      startAtSelf: false,
+      fromLabel: row.customer_username || `M${memberRegno}`,
+    });
+  }
+
+  const unallocAdmin = round2(affRes.split.unallocatedDirectToAdmin + affRes.split.unallocatedGenToAdmin);
+  const finalRemark = remark || `Approved · Self Net ₹${affRes.split.selfNet.toFixed(2)} · Direct ${affRes.directCredited ? `${affRes.directCredited.loginid} ₹${affRes.split.directCreditedAmount.toFixed(2)}` : '→ Admin'} · Gen ${affRes.levelsCredited.length} lvl · Admin ${affRes.split.adminPool.toFixed(2)}`;
+  await db.query(
+    DB,
+    `UPDATE dbo.commerza_qr_cashback_requests
+     SET direct_pool = @dirPool,
+         direct_net = @dirNet,
+         direct_member_regno = @dirRegno,
+         direct_member_loginid = @dirLogin,
+         generation_pool = @genAlloc,
+         unallocated_admin_pool = @unalloc,
+         admin_pool = @admTotal,
+         admin_remark = @finalRemark
+     WHERE id = @id`,
+    {
+      id,
+      dirPool: affRes.directCredited ? affRes.split.directGross : 0,
+      dirNet: affRes.split.directCreditedAmount,
+      dirRegno: Number(affRes.directCredited?.regno || 0),
+      dirLogin: String(affRes.directCredited?.loginid || ''),
+      genAlloc: affRes.split.allocatedGenGross,
+      unalloc: unallocAdmin,
+      admTotal: affRes.split.adminPool,
+      finalRemark,
+    }
+  );
+
+  res.json({
+    status: 'true',
+    message: `Approved! Total ${cpPoints.toFixed(2)} CP → Self Net ₹${affRes.split.selfNet.toFixed(2)}, Direct Net ₹${affRes.split.directCreditedAmount.toFixed(2)}, Gen ${affRes.levelsCredited.length} level(s), Admin ${affRes.split.adminPool.toFixed(2)} CP.`,
+    split: affRes.split,
+    directCredited: affRes.directCredited,
+    levelsCredited: affRes.levelsCredited,
+  });
 }));
 
-// ---- Public / Customer App QR Scan Endpoints ----
+// ---- Public / Customer & Member QR Scan Endpoints ----
+function normalizeShopScanCode(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(s);
+      s = String(parsed.shopCode || parsed.pmid || '').trim();
+    } catch { /* keep raw */ }
+  }
+  if (/^shop:/i.test(s)) s = s.slice(5).trim();
+  if (s.includes('|')) s = s.split('|')[0].trim();
+  return s;
+}
+
+router.get('/api/storefront/shop-qr', asyncHandler(async (_req, res) => {
+  await ensureCashbackSchema();
+  const shops = await db.query(
+    DB,
+    `SELECT pm.pmid, pm.companyname, pm.address, pm.pincode, pm.areaname,
+            COALESCE(pl.loginid, pm.pmid::text) AS shop_code,
+            COALESCE(mc.cash_back_type, 'P') AS cashback_type,
+            COALESCE(mc.cash_back_value, 1) AS cashback_value,
+            COALESCE(mc.min_purchase_amount, 0) AS min_purchase_amount
+     FROM portal_master pm
+     LEFT JOIN LATERAL (
+       SELECT loginid FROM portal_login WHERE pmid = pm.pmid ORDER BY plid ASC LIMIT 1
+     ) pl ON TRUE
+     LEFT JOIN LATERAL (
+       SELECT * FROM dbo.merchant_configuration WHERE merchant_id = pm.pmid ORDER BY mcid ASC LIMIT 1
+     ) mc ON TRUE
+     WHERE COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1
+     ORDER BY pm.pmid ASC
+     LIMIT 100`
+  );
+  res.json({
+    status: 'true',
+    shops: shops.map((s) => ({
+      pmid: Number(s.pmid),
+      shopCode: s.shop_code,
+      shopName: s.companyname || `Shop #${s.pmid}`,
+      address: s.address || '',
+      pincode: s.pincode || '',
+      areaName: s.areaname || '',
+      cashbackType: String(s.cashback_type || 'P').toUpperCase() === 'F' ? 'F' : 'P',
+      cashbackValue: Number(s.cashback_value ?? 1),
+      minPurchaseAmount: Number(s.min_purchase_amount ?? 0),
+    })),
+  });
+}));
+
+router.get('/api/storefront/shop-qr/my-requests', auth, asyncHandler(async (req, res) => {
+  await ensureCashbackSchema();
+  const userType = String(req.user?.userType || '');
+  if (userType === 'customer') {
+    const clid = Number(req.user?.clid || 0);
+    const rows = await db.query(
+      DB,
+      `SELECT r.id, r.pmid, r.shop_code, pm.companyname AS shop_name, r.order_no, r.bill_amount, r.cp_points,
+              r.self_gross, r.admin_charge, r.tds_amount, r.self_net, r.generation_pool,
+              r.receipt_url, r.note, r.status, r.admin_remark, r.created_at, r.processed_at
+       FROM dbo.commerza_qr_cashback_requests r
+       LEFT JOIN portal_master pm ON pm.pmid = r.pmid
+       WHERE r.customer_clid = @clid
+       ORDER BY r.id DESC LIMIT 100`,
+      { clid }
+    );
+    return res.json({ status: 'true', requests: rows });
+  }
+  if (userType === 'member') {
+    const regno = Number(req.user?.plid || 0);
+    const rows = await db.query(
+      DB,
+      `SELECT r.id, r.pmid, r.shop_code, pm.companyname AS shop_name, r.order_no, r.bill_amount, r.cp_points,
+              r.self_gross, r.admin_charge, r.tds_amount, r.self_net, r.generation_pool,
+              r.requester_type, r.customer_name, r.receipt_url, r.note, r.status, r.admin_remark, r.created_at, r.processed_at
+       FROM dbo.commerza_qr_cashback_requests r
+       LEFT JOIN portal_master pm ON pm.pmid = r.pmid
+       WHERE r.customer_regno = @regno OR r.referral_member_regno = @regno
+       ORDER BY r.id DESC LIMIT 100`,
+      { regno }
+    );
+    return res.json({ status: 'true', requests: rows });
+  }
+  return res.status(403).json({ status: 'false', message: 'Customer or Member login required' });
+}));
+
 router.get('/api/storefront/shop-qr/:shopCode', asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
-  const code = String(req.params.shopCode || '').trim();
+  const code = normalizeShopScanCode(req.params.shopCode);
   const shop = await db.queryOne(
     DB,
     `SELECT pm.pmid, pm.companyname, pm.address, pm.pincode, pm.areaname, pl.loginid
      FROM portal_master pm
      LEFT JOIN portal_login pl ON pl.pmid = pm.pmid
-     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code) OR pm.pmid::text = @code
+     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code)
+        OR lower(COALESCE(pl.username, '')) = lower(@code)
+        OR pm.pmid::text = @code
      ORDER BY pl.plid ASC LIMIT 1`,
     { code }
   );
@@ -582,31 +855,66 @@ router.get('/api/storefront/shop-qr/:shopCode', asyncHandler(async (req, res) =>
       cashbackValue: config.cashbackValue,
       minPurchaseAmount: config.minPurchaseAmount,
     },
+    splitInfo: {
+      selfPercent: 50,
+      adminChargePercent: 5,
+      tdsPercent: 5,
+      directPercent: 20,
+      generationPercent: 20,
+      generationLevels: 10,
+      perLevelPercent: 2,
+      purchasePercent: 0,
+      repurchasePercent: 0,
+      adminPercent: 10,
+      unallocatedToAdmin: true,
+    },
   });
 }));
 
-router.post('/api/storefront/shop-qr/upload-receipt', receiptUpload.single('receipt'), asyncHandler(async (req, res) => {
-  if (!req.file) return res.status(400).json({ status: 'false', message: 'Receipt image is required' });
-  res.json({ status: 'true', receiptUrl: `/uploads/receipts/${req.file.filename}` });
+router.post('/api/storefront/shop-qr/upload-receipt', (req, res, next) => {
+  const ct = String(req.headers['content-type'] || '');
+  if (ct.includes('multipart/form-data')) return receiptUpload.single('receipt')(req, res, next);
+  return next();
+}, asyncHandler(async (req, res) => {
+  if (req.file) {
+    return res.json({ status: 'true', receiptUrl: `/uploads/receipts/${req.file.filename}` });
+  }
+  const encoded = String(req.body?.fileData || '').trim();
+  if (!encoded) return res.status(400).json({ status: 'false', message: 'Receipt image or PDF is required' });
+  const bytes = Buffer.from(encoded.replace(/^data:[^;]+;base64,/, ''), 'base64');
+  if (!bytes.length || bytes.length > 8 * 1024 * 1024) {
+    return res.status(400).json({ status: 'false', message: 'Receipt must be between 1 byte and 8 MB' });
+  }
+  let ext = null;
+  if (bytes.subarray(0, 5).toString() === '%PDF-') ext = '.pdf';
+  else if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ext = '.jpg';
+  else if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ext = '.png';
+  if (!ext) {
+    return res.status(400).json({ status: 'false', message: 'Receipt must be a valid JPG, PNG, or PDF file' });
+  }
+  const outName = `rcpt_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+  fs.writeFileSync(path.join(RECEIPT_DIR, outName), bytes);
+  res.json({ status: 'true', receiptUrl: `/uploads/receipts/${outName}` });
 }));
 
 router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
-  const shopCode = String(req.body?.shopCode || req.body?.pmid || '').trim();
-  const customerId = String(req.body?.customerId || req.body?.customerUsername || req.user?.loginid || req.user?.userName || '').trim();
+  const shopCode = normalizeShopScanCode(req.body?.shopCode || req.body?.pmid || '');
   const billAmount = Number(req.body?.billAmount || 0);
   const receiptUrl = String(req.body?.receiptUrl || '').trim();
   const note = String(req.body?.note || '').trim();
+  const providedOrderNo = String(req.body?.orderNo || req.body?.orderNumber || '').trim().slice(0, 80);
 
   if (!shopCode) return res.status(400).json({ status: 'false', message: 'Shop code is required' });
-  if (!customerId) return res.status(400).json({ status: 'false', message: 'Customer ID is required' });
 
   const shop = await db.queryOne(
     DB,
     `SELECT pm.pmid, pm.companyname, pl.loginid
      FROM portal_master pm
      LEFT JOIN portal_login pl ON pl.pmid = pm.pmid
-     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code) OR pm.pmid::text = @code
+     WHERE lower(COALESCE(pl.loginid, '')) = lower(@code)
+        OR lower(COALESCE(pl.username, '')) = lower(@code)
+        OR pm.pmid::text = @code
      ORDER BY pl.plid ASC LIMIT 1`,
     { code: shopCode }
   );
@@ -626,40 +934,115 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
     });
   }
 
-  const cust = await db.queryOne(
-    'affiliate',
-    `SELECT regno, loginid, username, fname, lname, mobile, emailid
-     FROM dbo.member_master
-     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
-     LIMIT 1`,
-    { q: customerId }
-  );
-  if (!cust) return res.status(404).json({ status: 'false', message: 'Customer account not found' });
+  let requesterType = 'member';
+  let customerClid = 0;
+  let memberRegno = 0;
+  let referralMemberRegno = 0;
+  let uname = '';
+  let custName = '';
+  let mobile = '';
+  let email = '';
+
+  if (req.user?.userType === 'customer' && Number(req.user?.clid) > 0) {
+    const clRow = await db.queryOne(
+      DB,
+      `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+       FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1`,
+      { clid: Number(req.user.clid) }
+    );
+    if (!clRow) return res.status(401).json({ status: 'false', message: 'Customer account not found' });
+    requesterType = 'customer';
+    customerClid = Number(clRow.clid);
+    referralMemberRegno = Number(clRow.referred_member_regno || 0);
+    uname = clRow.loginid || clRow.username || clRow.phone || `C${customerClid}`;
+    custName = [clRow.fname, clRow.lname].filter(Boolean).join(' ').trim() || uname;
+    mobile = clRow.phone || '';
+    email = clRow.emailid || '';
+  } else {
+    const memberId = req.user?.userType === 'member'
+      ? String(req.user.plid || req.user.loginid || '')
+      : String(req.body?.customerId || req.body?.customerUsername || req.user?.loginid || req.user?.userName || '').trim();
+    if (!memberId) return res.status(401).json({ status: 'false', message: 'Please sign in as a Customer or Member to submit a cashback bill.' });
+
+    const cust = await db.queryOne(
+      'affiliate',
+      `SELECT regno, loginid, username, fname, lname, mobile, emailid
+       FROM dbo.member_master
+       WHERE regno::text = @q OR lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
+       LIMIT 1`,
+      { q: memberId }
+    );
+    if (cust) {
+      requesterType = 'member';
+      memberRegno = Number(cust.regno);
+      uname = cust.loginid || cust.username || memberId;
+      custName = [cust.fname, cust.lname].filter(Boolean).join(' ').trim() || uname;
+      mobile = cust.mobile || '';
+      email = cust.emailid || '';
+    } else {
+      const clRow = await db.queryOne(
+        DB,
+        `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+         FROM dbo.tbl_customerlogin
+         WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR phone = @q OR lower(emailid) = lower(@q)
+         LIMIT 1`,
+        { q: memberId }
+      );
+      if (!clRow) return res.status(404).json({ status: 'false', message: 'Customer or Member account not found' });
+      requesterType = 'customer';
+      customerClid = Number(clRow.clid);
+      referralMemberRegno = Number(clRow.referred_member_regno || 0);
+      uname = clRow.loginid || clRow.username || clRow.phone || memberId;
+      custName = [clRow.fname, clRow.lname].filter(Boolean).join(' ').trim() || uname;
+      mobile = clRow.phone || '';
+      email = clRow.emailid || '';
+    }
+  }
 
   const cpPoints = config.cashbackType === 'P'
-    ? Math.round(((Math.max(0, billAmount) * config.cashbackValue) / 100) * 100) / 100
-    : config.cashbackValue;
-  const orderNo = `${Date.now().toString().slice(-7)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  const custName = [cust.fname, cust.lname].filter(Boolean).join(' ').trim() || cust.loginid;
+    ? round2((Math.max(0, billAmount) * config.cashbackValue) / 100)
+    : round2(config.cashbackValue);
+  const split = calculateClusterOfferSplit(cpPoints);
+  const orderNo = providedOrderNo || `${Date.now().toString().slice(-7)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
   const created = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_qr_cashback_requests
-       (pmid, shop_code, customer_regno, customer_username, customer_name, customer_mobile, customer_email,
-        order_no, bill_amount, cp_points, receipt_url, note, status)
-     VALUES (@pmid, @shopCode, @regno, @uname, @name, @mobile, @email, @orderNo, @bill, @cp, @rcpt, @note, 'Pending')
+       (pmid, shop_code, customer_regno, customer_clid, requester_type, referral_member_regno,
+        customer_username, customer_name, customer_mobile, customer_email,
+        order_no, bill_amount, cp_points,
+        self_gross, admin_charge, tds_amount, self_net,
+        direct_pool, direct_net, generation_pool, purchase_pool, repurchase_pool, admin_pool,
+        receipt_url, note, status)
+     VALUES (@pmid, @shopCode, @regno, @clid, @reqType, @refRegno,
+             @uname, @name, @mobile, @email,
+             @orderNo, @bill, @cp,
+             @selfGross, @adm, @tds, @selfNet,
+             @dirPool, @dirNet, @genPool, 0, 0, @admPool,
+             @rcpt, @note, 'Pending')
      RETURNING *`,
     {
       pmid: Number(shop.pmid),
       shopCode: shop.loginid || shopCode,
-      regno: Number(cust.regno),
-      uname: cust.loginid || cust.username || customerId,
+      regno: memberRegno,
+      clid: customerClid,
+      reqType: requesterType,
+      refRegno: referralMemberRegno,
+      uname,
       name: custName,
-      mobile: cust.mobile || '',
-      email: cust.emailid || '',
+      mobile,
+      email,
       orderNo,
       bill: Math.max(0, billAmount),
       cp: Math.max(0, cpPoints),
+      selfGross: split.selfGross,
+      adm: split.adminCharge,
+      tds: split.tdsAmount,
+      selfNet: split.selfNet,
+      dirPool: split.directGross,
+      dirNet: split.directNet,
+      genPool: split.generationPool,
+      admPool: split.baseAdminPool,
       rcpt: receiptUrl,
       note,
     }
@@ -667,9 +1050,11 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
 
   res.json({
     status: 'true',
-    message: 'Cashback request submitted! Waiting for merchant verification.',
+    message: `Cashback request submitted! Waiting for ${shop.companyname || 'Partner'} approval.`,
     request: created,
+    split,
   });
 }));
 
+router.ensureCashbackSchema = ensureCashbackSchema;
 module.exports = router;

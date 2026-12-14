@@ -156,16 +156,16 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
 
     PROCEDURENAME = 'USP_GETDYNAMICDASHBORD_WIDGET';
     // PORT-NOTE: @STRESULT OUT parameter not requested (result variable was unused).
-    await proc('affiliate', 'usp_getdynamicdashbord_widget', { regno: Plid });
+    await proc('affiliate', 'usp_getdynamicdashbord_widget', { regno: Plid }).catch(() => []);
 
     const strcount = req.path.replace(/^\//, ''); // Request.Url.AbsolutePath.Substring(1)
-    await scalar('affiliate', 'select tdid from tbl_dashboards where url = @url and COALESCE(actine::int, 0) = 1 limit 1', { url: strcount });
-    await query('affiliate', 'select * from tbl_flyermanagement where COALESCE(status::int, 0) = 1 and COALESCE(isactive::int, 0) = 1 and contenttype = 2 limit 1');
+    await scalar('affiliate', 'select tdid from tbl_dashboards where url = @url and COALESCE(actine::int, 0) = 1 limit 1', { url: strcount }).catch(() => null);
+    await query('affiliate', 'select * from tbl_flyermanagement where COALESCE(status::int, 0) = 1 and COALESCE(isactive::int, 0) = 1 and contenttype = 2 limit 1').catch(() => []);
 
-    await proc('affiliate', 'usp_scalerdata', { mode: 5 });
+    await proc('affiliate', 'usp_scalerdata', { mode: 5 }).catch(() => []);
 
-    await proc('affiliate', 'usp_sponserandachivelevel', { plid: Plid });
-    const dm = (mode) => proc('affiliate', 'usp_getnofodirectmember_anddownlinemember', { mode, regno: Plid });
+    await proc('affiliate', 'usp_sponserandachivelevel', { plid: Plid }).catch(() => []);
+    const dm = (mode) => proc('affiliate', 'usp_getnofodirectmember_anddownlinemember', { mode, regno: Plid }).catch(() => []);
     await dm(1); // TotalDownline
     await dm(2); // TotalDirectMember
     await dm(3); // LastUpdateEwallet
@@ -176,11 +176,11 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     const rankname = String(rankRows?.[0]?.label || '').trim() || 'N/A';
 
     // PORT-NOTE: @RESULT OUT parameter not requested; legacy passed empty-string values for @REGNO/@IMAGENAME.
-    await proc('affiliate', 'usp_insertmemberkycimages', { regno: '', imagename: '', mode: 11 });
+    await proc('affiliate', 'usp_insertmemberkycimages', { regno: '', imagename: '', mode: 11 }).catch(() => []);
 
     const newsRows = await proc('affiliate', 'usp_get_newsfordashboard', { mode: 1 }).catch(() => []);
 
-    const PackagePurchase1 = mapD(await proc('affiliate', 'usp_get_packagepurchase', { regno: Plid }), PackagePurchaseProps, ['PuchaseDate']);
+    const PackagePurchase1 = mapD(await proc('affiliate', 'usp_get_packagepurchase', { regno: Plid }).catch(() => []), PackagePurchaseProps, ['PuchaseDate']);
 
     const loginRows = await proc('affiliate', 'usp_logindetails', { regno: Plid }).catch(() => []);
     const logindetails = (loginRows || []).slice(0, 6).map((l) => ({
@@ -188,13 +188,13 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       logindate: netDate(l.logindate),
       status: l.status || 'Success',
     }));
-    await proc('affiliate', 'usp_get2fasecurity', {}); // TwoFADetails (not returned)
+    await proc('affiliate', 'usp_get2fasecurity', {}).catch(() => []); // TwoFADetails (not returned)
 
     const Rewardlist1 = mapD(await proc('affiliate', 'usp_all_life_timerewardachivers', {
       regno: Plid, startrowindex: 1, maxrows: 100, fromdate: '', todate: '',
-    }), RewardProps, ['ACHIVEDATE', 'ApprovedDate']);
+    }).catch(() => []), RewardProps, ['ACHIVEDATE', 'ApprovedDate']);
 
-    await proc('affiliate', 'usp_get_newsfordashboard', { mode: 2 }); // DashboardColor (not returned)
+    await proc('affiliate', 'usp_get_newsfordashboard', { mode: 2 }).catch(() => []); // DashboardColor (not returned)
 
     const KycTypenew = mapRows(await dashboardKyc(Plid), KycTypeProps);
 
