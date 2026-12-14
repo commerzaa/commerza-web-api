@@ -46,6 +46,26 @@ module.exports = {
   encryptionKey: env.ENCRYPTION_KEY || 'change-me-in-env',
   adminEncryptionKey: env.ADMIN_ENCRYPTION_KEY || env.ENCRYPTION_KEY || 'change-me-in-env',
   uploadDir: path.resolve(env.UPLOAD_DIR || './uploads'),
+  // S3-compatible object storage for uploads (src/lib/storage.js). Off unless endpoint, bucket and both keys are set.
+  s3: {
+    endpoint: env.S3_ENDPOINT || '',
+    region: env.S3_REGION || 'us-east-1',
+    bucket: env.S3_BUCKET || '',
+    accessKeyId: env.S3_ACCESS_KEY || '',
+    secretAccessKey: env.S3_SECRET_KEY || '',
+    forcePathStyle: bool(env.S3_FORCE_PATH_STYLE, true),
+    // object key = prefix + path inside UPLOAD_DIR; use a different prefix (e.g. dev/uploads/) on dev machines
+    prefix: env.S3_PREFIX === undefined ? 'uploads/' : env.S3_PREFIX,
+    // extra prefixes tried when serving a file that is not found under `prefix` (e.g. uploads/ on a dev machine)
+    readPrefixes: (env.S3_READ_PREFIXES || '').split(',').map((s) => s.trim()).filter(Boolean),
+    // copy files written into UPLOAD_DIR to the bucket automatically
+    sync: bool(env.S3_SYNC, true),
+    // top-level UPLOAD_DIR folders that only hold generated exports / temporary imports: never uploaded
+    syncExclude: (env.S3_SYNC_EXCLUDE || 'AllExcelSheets,DownloadedExcel,WithdrawalsClubExcel,TopupRequestList,AllUploadsExcelFile')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+    // full re-scan of UPLOAD_DIR (catches anything the file watcher missed)
+    reconcileMinutes: parseInt(env.S3_SYNC_INTERVAL_MIN, 10) || 10,
+  },
   app: {
     RechargeTokenKey: env.RECHARGE_TOKEN_KEY || '',
     server_key: env.FCM_SERVER_KEY || '',

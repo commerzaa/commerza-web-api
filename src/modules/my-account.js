@@ -76,9 +76,11 @@ async function SaveImage(imgecode) {
 }
 
 // Shared USP_MEMBER_KYC_DETAILS call. p = already-computed per-parameter values (OUT @RESULT returned as column).
+// p.MODE is not sent: the installed function (database/fix_kyc_procs.sql) has no @MODE and works out the section from the
+// fields that are filled in (MODE already decided which image field below is set).
 async function callMemberKycDetails(p) {
   const row = await procOne('affiliate', 'usp_member_kyc_details', {
-    mode: p.MODE, regno: p.REGNO, photoimage: p.PHOTOIMAGE, fruntimg: p.FRUNTIMG, backimg: p.BACKIMG, pancardimg: p.PANCARDIMG,
+    regno: p.REGNO, photoimage: p.PHOTOIMAGE, fruntimg: p.FRUNTIMG, backimg: p.BACKIMG, pancardimg: p.PANCARDIMG,
     bankimg: p.BANKIMG, idno: p.IDNO, idtype: p.IDTYPE, pcidtype: p.PCIDTYPE, pcidno: p.PCIDNO, dob: p.DOB, accountno: p.ACCOUNTNO,
     accountholdername: p.ACCOUNTHOLDERNAME, ifsccode: p.IFSCCODE, branchname: p.BRANCHNAME, bankname: p.BANKNAME, kyctype: 'OFFLINE',
   });

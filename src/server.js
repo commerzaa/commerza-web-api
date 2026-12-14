@@ -4,6 +4,7 @@ const config = require('./config');
 const app = require('./app');
 const db = require('./db');
 const routes = require('./routes');
+const storage = require('./lib/storage');
 
 const server = app.listen(config.port, () => {
   console.log(`commerza-web-api listening on :${config.port} (${config.env}) - loading modules...`);
@@ -17,7 +18,10 @@ const server = app.listen(config.port, () => {
 // Franchise money jobs (legacy Global.asax timers). Opt-in, run on ONE instance only.
 if (process.env.FRANCHISE_JOBS === 'true') require('./jobs/franchiseJobs').start();
 
-const shutdown = async () => { server.close(async () => { await db.closeAll(); process.exit(0); }); };
+// Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
+storage.startSync();
+
+const shutdown = async () => { storage.stopSync(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));
