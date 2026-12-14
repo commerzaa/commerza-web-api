@@ -78,6 +78,13 @@ const ROUTE_ROLES = {
   // Finance: record a refund that was paid out
   'PATCH /api/admin/orders/:id/refund': ['finance'],
 
+  // Cashback & QR C-Point Reporting and Top-Up Management
+  'GET /api/admin/cashback/cp-requests': ['finance', 'moderator', 'support'],
+  'POST /api/admin/cashback/cp-requests/:id/review': ['finance'],
+  'GET /api/admin/cashback/report': ['finance', 'moderator', 'support'],
+  'GET /api/admin/cashback/report/:id': ['finance', 'moderator', 'support'],
+  'GET /api/admin/cashback/partner-wallets': ['finance', 'moderator'],
+
   // Support: order status and disputes
   'PATCH /api/admin/orders/:id/status': ['support'],
   'GET /api/admin/disputes': ['moderator', 'support'],

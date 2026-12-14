@@ -4514,4 +4514,463 @@ router.post('/api/admin/cashback/cp-requests/:id/review', ...guard, asyncHandler
   });
 }));
 
+// ---- Complete Cashback & Split Distribution Reports (scoped by Admin Role limits) -------
+function cashbackRoleLimits(role) {
+  const r = String(role || '').toLowerCase();
+  const isFullFinance = r === 'super_admin' || r === 'finance';
+  const isModeratorOrAbove = isFullFinance || r === 'moderator';
+  return {
+    role: r || 'support',
+    canViewFinancialPools: isFullFinance,
+    canViewUplinePayoutDetails: isFullFinance,
+    canViewPartnerWallets: isModeratorOrAbove,
+    canExportReport: isModeratorOrAbove,
+    canApproveCpRequests: isFullFinance,
+  };
+}
+
+router.get('/api/admin/cashback/report', ...guard, asyncHandler(async (req, res) => {
+  await require('./partnerCashback').ensureCashbackSchema();
+  const limits = cashbackRoleLimits(req.user?.role);
+
+  const status = String(req.query.status || 'all').trim();
+  const requesterType = String(req.query.requesterType || 'all').trim().toLowerCase();
+  const pmid = parseInt(req.query.pmid, 10) || 0;
+  const fromDate = String(req.query.fromDate || '').trim();
+  const toDate = String(req.query.toDate || '').trim();
+  const search = String(req.query.search || '').trim();
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+
+  const conds = ['1=1'];
+  const params = { limit, offset };
+  if (status && status.toLowerCase() !== 'all') {
+    conds.push('lower(r.status) = lower(@status)');
+    params.status = status;
+  }
+  if (requesterType === 'customer' || requesterType === 'member') {
+    conds.push('lower(r.requester_type) = @reqType');
+    params.reqType = requesterType;
+  }
+  if (pmid > 0) {
+    conds.push('r.pmid = @pmid');
+    params.pmid = pmid;
+  }
+  if (fromDate) {
+    conds.push('r.created_at >= @fromDate::date');
+    params.fromDate = fromDate;
+  }
+  if (toDate) {
+    conds.push("r.created_at < (@toDate::date + INTERVAL '1 day')");
+    params.toDate = toDate;
+  }
+  if (search) {
+    conds.push(`(
+      r.shop_code ILIKE @q
+      OR COALESCE(pm.companyname, '') ILIKE @q
+      OR r.customer_username ILIKE @q
+      OR r.customer_name ILIKE @q
+      OR r.customer_mobile ILIKE @q
+      OR r.order_no ILIKE @q
+      OR COALESCE(r.direct_member_loginid, '') ILIKE @q
+    )`);
+    params.q = `%${search}%`;
+  }
+
+  const whereSql = conds.join(' AND ');
+  const fromJoinSql = `
+    FROM dbo.commerza_qr_cashback_requests r
+    LEFT JOIN dbo.portal_master pm ON pm.pmid = r.pmid
+    LEFT JOIN LATERAL (SELECT loginid FROM dbo.portal_login WHERE pmid = r.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+  `;
+
+  const [countRow, summaryRow, rawRows, approvedSummaryRows, shopRows] = await Promise.all([
+    db.queryOne(DB, `SELECT COUNT(*)::int AS cnt ${fromJoinSql} WHERE ${whereSql}`, params),
+    db.queryOne(
+      DB,
+      `SELECT
+         COUNT(*)::int AS total_requests,
+         COUNT(*) FILTER (WHERE lower(r.status) = 'pending')::int AS pending_count,
+         COUNT(*) FILTER (WHERE lower(r.status) = 'approved')::int AS approved_count,
+         COUNT(*) FILTER (WHERE lower(r.status) = 'rejected')::int AS rejected_count,
+         COALESCE(SUM(r.bill_amount) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_bill_amount,
+         COALESCE(SUM(r.cp_points) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_total_cp,
+         COALESCE(SUM(r.self_net) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_self_net,
+         COALESCE(SUM(r.direct_pool) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_direct_gross,
+         COALESCE(SUM(r.direct_net) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_direct_net,
+         COALESCE(SUM(r.admin_charge + r.tds_amount) FILTER (WHERE lower(r.status) = 'approved'), 0) AS approved_self_deductions
+       ${fromJoinSql}
+       WHERE ${whereSql}`,
+      params
+    ),
+    db.query(
+      DB,
+      `SELECT r.*, pm.companyname AS shop_name, COALESCE(NULLIF(r.shop_code, ''), pl.loginid, r.pmid::text) AS resolved_shop_code
+       ${fromJoinSql}
+       WHERE ${whereSql}
+       ORDER BY r.id DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+    db.query(
+      DB,
+      `SELECT r.order_no, r.cp_points, r.direct_net, r.generation_pool, r.unallocated_admin_pool, r.admin_pool, r.status
+       ${fromJoinSql}
+       WHERE ${whereSql} AND lower(r.status) = 'approved'`,
+      params
+    ),
+    db.query(
+      DB,
+      `SELECT DISTINCT r.pmid, COALESCE(NULLIF(pm.companyname, ''), 'Shop #' || r.pmid::text) AS shop_name,
+              COALESCE(NULLIF(r.shop_code, ''), pl.loginid, r.pmid::text) AS shop_code
+       FROM dbo.commerza_qr_cashback_requests r
+       LEFT JOIN dbo.portal_master pm ON pm.pmid = r.pmid
+       LEFT JOIN LATERAL (SELECT loginid FROM dbo.portal_login WHERE pmid = r.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+       ORDER BY shop_name ASC`
+    ),
+  ]);
+
+  const regnos = [...new Set(
+    rawRows.flatMap((x) => [Number(x.referral_member_regno || 0), Number(x.direct_member_regno || 0), Number(x.customer_regno || 0)])
+      .filter((n) => n > 0)
+  )];
+  let memberMap = {};
+  if (regnos.length) {
+    const members = await db.query(
+      'affiliate',
+      'SELECT regno, loginid, fname, lname FROM dbo.member_master WHERE regno = ANY(@ids::bigint[])',
+      { ids: regnos }
+    ).catch(() => []);
+    memberMap = Object.fromEntries(members.map((m) => [
+      Number(m.regno),
+      { loginid: m.loginid, name: [m.fname, m.lname].filter(Boolean).join(' ').trim() || m.loginid },
+    ]));
+  }
+
+  const orderNos = [...new Set([...rawRows, ...approvedSummaryRows].map((x) => String(x.order_no || '').trim()).filter(Boolean))];
+  let genCountMap = {};
+  if (orderNos.length) {
+    const genAgg = await db.query(
+      'affiliate',
+      `SELECT REGEXP_REPLACE(li.remark, '^.*Order\\s+', '') AS ord_no,
+              COUNT(*)::int AS lvl_cnt,
+              COALESCE(SUM(ROUND((li.amount * COALESCE(li.comm_per, 2) / 100.0)::numeric, 2)), 0) AS gen_gross
+         FROM dbo.level_income li
+        WHERE COALESCE(li.levelincometype, 0) = 1
+          AND REGEXP_REPLACE(li.remark, '^.*Order\\s+', '') = ANY(@ords::text[])
+        GROUP BY 1`,
+      { ords: orderNos }
+    ).catch(() => []);
+    genCountMap = Object.fromEntries(genAgg.map((g) => [String(g.ord_no), { cnt: Number(g.lvl_cnt || 0), gross: Number(g.gen_gross || 0) }]));
+  }
+
+  const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+  const reconcileSplit = (r) => {
+    const cp = Number(r.cp_points || 0);
+    const isApproved = String(r.status || '').toLowerCase() === 'approved';
+    if (!isApproved) {
+      return {
+        allocGen: Number(r.generation_pool || 0),
+        genLevelsCount: 0,
+        unallocatedAdminPool: Number(r.unallocated_admin_pool || 0),
+        adminPool: Number(r.admin_pool || 0),
+      };
+    }
+    const ordKey = String(r.order_no || '').trim();
+    const realGen = ordKey && genCountMap[ordKey] ? genCountMap[ordKey] : { cnt: 0, gross: 0 };
+    const allocGen = round2(realGen.gross);
+    const genLevelsCount = Math.min(10, realGen.cnt);
+    const recordedUnalloc = Number(r.unallocated_admin_pool || 0);
+    if (recordedUnalloc > 0) {
+      return {
+        allocGen,
+        genLevelsCount,
+        unallocatedAdminPool: recordedUnalloc,
+        adminPool: Number(r.admin_pool || 0),
+      };
+    }
+    const hasDirect = Number(r.direct_net || 0) > 0;
+    const unallocDirect = hasDirect ? 0 : round2(cp * 0.20);
+    const unallocGen = round2(Math.max(0, cp * 0.20 - allocGen));
+    const unallocatedAdminPool = round2(unallocDirect + unallocGen);
+    const adminPool = round2(cp * 0.10 + unallocatedAdminPool);
+    return { allocGen, genLevelsCount, unallocatedAdminPool, adminPool };
+  };
+
+  const requests = rawRows.map((r) => {
+    const cp = Number(r.cp_points || 0);
+    const dirReg = Number(r.direct_member_regno || 0) || Number(r.referral_member_regno || 0);
+    const dirInfo = dirReg ? memberMap[dirReg] : null;
+    const rec = reconcileSplit(r);
+
+    return {
+      id: Number(r.id),
+      pmid: Number(r.pmid),
+      shopName: r.shop_name || `Shop #${r.pmid}`,
+      shopCode: r.resolved_shop_code || '',
+      requesterType: r.requester_type || 'member',
+      customerClid: Number(r.customer_clid || 0),
+      customerRegno: Number(r.customer_regno || 0),
+      customerUsername: r.customer_username || '',
+      customerName: r.customer_name || '',
+      customerMobile: r.customer_mobile || '',
+      orderNo: r.order_no || '',
+      billAmount: Number(r.bill_amount || 0),
+      cpPoints: cp,
+      selfNet: Number(r.self_net || 0),
+      selfGross: limits.canViewFinancialPools ? Number(r.self_gross || 0) : null,
+      adminCharge: limits.canViewFinancialPools ? Number(r.admin_charge || 0) : null,
+      tdsAmount: limits.canViewFinancialPools ? Number(r.tds_amount || 0) : null,
+      directMemberRegno: dirReg,
+      directMemberLoginid: r.direct_member_loginid || dirInfo?.loginid || '',
+      directMemberName: dirInfo?.name || '',
+      directPool: limits.canViewFinancialPools ? Number(r.direct_pool || 0) : null,
+      directNet: limits.canViewFinancialPools ? Number(r.direct_net || 0) : null,
+      generationLevelsCount: rec.genLevelsCount,
+      generationPool: limits.canViewFinancialPools ? rec.allocGen : null,
+      unallocatedAdminPool: limits.canViewFinancialPools ? rec.unallocatedAdminPool : null,
+      adminPool: limits.canViewFinancialPools ? rec.adminPool : null,
+      receiptUrl: r.receipt_url || '',
+      note: r.note || '',
+      status: r.status || 'Pending',
+      adminRemark: r.admin_remark || '',
+      createdAt: r.created_at,
+      processedAt: r.processed_at,
+    };
+  });
+
+  const s = summaryRow || {};
+  const aggPools = approvedSummaryRows.reduce((acc, row) => {
+    const rec = reconcileSplit(row);
+    acc.gen = round2(acc.gen + rec.allocGen);
+    acc.unalloc = round2(acc.unalloc + rec.unallocatedAdminPool);
+    acc.admin = round2(acc.admin + rec.adminPool);
+    return acc;
+  }, { gen: 0, unalloc: 0, admin: 0 });
+  const summary = {
+    totalRequests: Number(s.total_requests || 0),
+    pendingCount: Number(s.pending_count || 0),
+    approvedCount: Number(s.approved_count || 0),
+    rejectedCount: Number(s.rejected_count || 0),
+    approvedBillAmount: Number(s.approved_bill_amount || 0),
+    approvedTotalCp: Number(s.approved_total_cp || 0),
+    approvedSelfNet: Number(s.approved_self_net || 0),
+    approvedDirectGross: limits.canViewFinancialPools ? Number(s.approved_direct_gross || 0) : null,
+    approvedDirectNet: limits.canViewFinancialPools ? Number(s.approved_direct_net || 0) : null,
+    approvedGenAllocated: limits.canViewFinancialPools ? aggPools.gen : null,
+    approvedUnallocatedAdmin: limits.canViewFinancialPools ? aggPools.unalloc : null,
+    approvedAdminPoolTotal: limits.canViewFinancialPools ? aggPools.admin : null,
+    approvedSelfDeductions: limits.canViewFinancialPools ? Number(s.approved_self_deductions || 0) : null,
+  };
+
+  res.json({
+    status: 'true',
+    limits,
+    summary,
+    shops: shopRows.map((sh) => ({
+      pmid: Number(sh.pmid),
+      shopName: sh.shop_name,
+      shopCode: sh.shop_code,
+    })),
+    requests,
+    pagination: buildPagination(page, limit, Number(countRow?.cnt || 0)),
+  });
+}));
+
+router.get('/api/admin/cashback/report/:id', ...guard, asyncHandler(async (req, res) => {
+  await require('./partnerCashback').ensureCashbackSchema();
+  const limits = cashbackRoleLimits(req.user?.role);
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ status: 'false', message: 'Valid cashback request id is required' });
+  }
+
+  const row = await db.queryOne(
+    DB,
+    `SELECT r.*, pm.companyname AS shop_name, COALESCE(NULLIF(r.shop_code, ''), pl.loginid, r.pmid::text) AS resolved_shop_code
+       FROM dbo.commerza_qr_cashback_requests r
+       LEFT JOIN dbo.portal_master pm ON pm.pmid = r.pmid
+       LEFT JOIN LATERAL (SELECT loginid FROM dbo.portal_login WHERE pmid = r.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+      WHERE r.id = @id
+      LIMIT 1`,
+    { id }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'Cashback request not found' });
+
+  const orderNo = String(row.order_no || '').trim();
+  const [directRows, genRows] = orderNo ? await Promise.all([
+    db.query(
+      'affiliate',
+      `SELECT d.diid, d.fromid, d.toid, COALESCE(TRIM(CONCAT(COALESCE(mm.fname, ''), ' ', COALESCE(mm.lname, ''))), d.toid) AS to_name,
+              d.amount AS gross, d.admin_amt, d.tds_amt, d.income AS net, d.comm_per, d.date, d.remark
+         FROM dbo.directincomes d
+         LEFT JOIN dbo.member_master mm ON lower(mm.loginid) = lower(d.toid)
+        WHERE d.opid = @ord
+        ORDER BY d.diid ASC`,
+      { ord: orderNo.slice(0, 30) }
+    ).catch(() => []),
+    db.query(
+      'affiliate',
+      `SELECT li.liid, li.level, li.fromid, li.toid, COALESCE(TRIM(CONCAT(COALESCE(mm.fname, ''), ' ', COALESCE(mm.lname, ''))), li.toid) AS to_name,
+              ROUND((li.amount * COALESCE(li.comm_per, 2) / 100.0)::numeric, 2) AS gross,
+              li.admin_amt, li.tds_amt, li.income AS net, li.comm_per, li.date, li.remark
+         FROM dbo.level_income li
+         LEFT JOIN dbo.member_master mm ON lower(mm.loginid) = lower(li.toid)
+        WHERE COALESCE(li.levelincometype, 0) = 1
+          AND li.remark LIKE @ordSuffix
+        ORDER BY li.level ASC, li.liid ASC`,
+      { ordSuffix: `%Order ${orderNo}` }
+    ).catch(() => []),
+  ]) : [[], []];
+
+  const cp = Number(row.cp_points || 0);
+  const baseAdmin = Math.round(cp * 10) / 100;
+  const unalloc = Number(row.unallocated_admin_pool || 0);
+  const recordedAdmin = Number(row.admin_pool || 0);
+  const directPoolTheoretical = Math.round(cp * 20) / 100;
+  const genPoolTheoretical = Math.round(cp * 20) / 100;
+  const genAllocatedActual = Math.round(genRows.reduce((s, g) => s + Number(g.gross || 0), 0) * 100) / 100;
+  const isApproved = String(row.status || '').toLowerCase() === 'approved';
+  const unallocDirect = Number(row.direct_net || 0) > 0 || directRows.length > 0 ? 0 : (isApproved ? directPoolTheoretical : 0);
+  const unallocGen = isApproved
+    ? Math.max(0, Math.round((genPoolTheoretical - genAllocatedActual) * 100) / 100)
+    : 0;
+  const totalAdmin = unalloc > 0 ? recordedAdmin : (isApproved ? Math.round((baseAdmin + unallocDirect + unallocGen) * 100) / 100 : recordedAdmin);
+
+  res.json({
+    status: 'true',
+    limits,
+    detail: {
+      id: Number(row.id),
+      pmid: Number(row.pmid),
+      shopName: row.shop_name || `Shop #${row.pmid}`,
+      shopCode: row.resolved_shop_code || '',
+      requesterType: row.requester_type || 'member',
+      customerUsername: row.customer_username || '',
+      customerName: row.customer_name || '',
+      customerMobile: row.customer_mobile || '',
+      customerEmail: row.customer_email || '',
+      orderNo,
+      billAmount: Number(row.bill_amount || 0),
+      cpPoints: cp,
+      receiptUrl: row.receipt_url || '',
+      note: row.note || '',
+      status: row.status || 'Pending',
+      adminRemark: row.admin_remark || '',
+      createdAt: row.created_at,
+      processedAt: row.processed_at,
+      selfBreakdown: {
+        gross: limits.canViewFinancialPools ? Number(row.self_gross || 0) : null,
+        adminCharge: limits.canViewFinancialPools ? Number(row.admin_charge || 0) : null,
+        tdsAmount: limits.canViewFinancialPools ? Number(row.tds_amount || 0) : null,
+        net: Number(row.self_net || 0),
+        targetWallet: String(row.requester_type || '').toLowerCase() === 'customer' ? 'Customer Wallet' : 'Member Income Wallet',
+      },
+      directReferralBreakdown: directRows.length > 0 ? directRows.map((d) => ({
+        loginid: d.toid,
+        name: d.to_name,
+        percent: Number(d.comm_per || 20),
+        gross: limits.canViewFinancialPools ? Number(d.gross || 0) : null,
+        adminCharge: limits.canViewFinancialPools ? Number(d.admin_amt || 0) : null,
+        tdsAmount: limits.canViewFinancialPools ? Number(d.tds_amt || 0) : null,
+        net: limits.canViewUplinePayoutDetails ? Number(d.net || 0) : null,
+      })) : (row.direct_member_loginid ? [{
+        loginid: row.direct_member_loginid,
+        name: row.direct_member_loginid,
+        percent: 20,
+        gross: limits.canViewFinancialPools ? Number(row.direct_pool || 0) : null,
+        adminCharge: null,
+        tdsAmount: null,
+        net: limits.canViewUplinePayoutDetails ? Number(row.direct_net || 0) : null,
+      }] : []),
+      generationLevels: genRows.map((g) => ({
+        level: Number(g.level || 1),
+        loginid: g.toid,
+        name: g.to_name,
+        percent: Number(g.comm_per || 2),
+        gross: limits.canViewFinancialPools ? Number(g.gross || 0) : null,
+        adminCharge: limits.canViewFinancialPools ? Number(g.admin_amt || 0) : null,
+        tdsAmount: limits.canViewFinancialPools ? Number(g.tds_amt || 0) : null,
+        net: limits.canViewUplinePayoutDetails ? Number(g.net || 0) : null,
+      })),
+      adminBreakdown: limits.canViewFinancialPools ? {
+        baseAdminPool: baseAdmin,
+        unallocatedDirectToAdmin: unallocDirect,
+        unallocatedGenToAdmin: unallocGen,
+        recordedUnallocated: unalloc,
+        totalAdminPool: totalAdmin,
+      } : null,
+    },
+  });
+}));
+
+router.get('/api/admin/cashback/partner-wallets', ...guard, asyncHandler(async (req, res) => {
+  await require('./partnerCashback').ensureCashbackSchema();
+  const limits = cashbackRoleLimits(req.user?.role);
+
+  const rows = await db.query(
+    DB,
+    `SELECT pm.pmid,
+            COALESCE(NULLIF(pm.companyname, ''), 'Shop #' || pm.pmid::text) AS shop_name,
+            COALESCE(pl.loginid, pm.pmid::text) AS shop_code,
+            COALESCE(mc.cash_back_type, 'P') AS cashback_type,
+            COALESCE(mc.cash_back_value, 1) AS cashback_value,
+            COALESCE(mc.min_purchase_amount, 0) AS min_purchase_amount,
+            COALESCE(w.credit_cp, 0) AS credit_cp,
+            COALESCE(w.used_cp, 0) AS used_cp,
+            COALESCE(w.available_cp, 0) AS available_cp,
+            w.updated_at AS wallet_updated_at,
+            COALESCE(qr.pending_qr_count, 0)::int AS pending_qr_count,
+            COALESCE(qr.approved_qr_count, 0)::int AS approved_qr_count,
+            COALESCE(qr.approved_qr_cp, 0) AS approved_qr_cp,
+            COALESCE(qr.approved_admin_pool, 0) AS approved_admin_pool,
+            COALESCE(cp.pending_topup_count, 0)::int AS pending_topup_count
+       FROM dbo.portal_master pm
+       LEFT JOIN LATERAL (SELECT loginid FROM dbo.portal_login WHERE pmid = pm.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+       LEFT JOIN dbo.commerza_seller_cp_wallet w ON w.pmid = pm.pmid
+       LEFT JOIN LATERAL (
+         SELECT cash_back_type, cash_back_value, min_purchase_amount
+           FROM dbo.merchant_configuration
+          WHERE merchant_id = pm.pmid
+          ORDER BY mcid ASC LIMIT 1
+       ) mc ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*) FILTER (WHERE lower(status) = 'pending') AS pending_qr_count,
+                COUNT(*) FILTER (WHERE lower(status) = 'approved') AS approved_qr_count,
+                COALESCE(SUM(cp_points) FILTER (WHERE lower(status) = 'approved'), 0) AS approved_qr_cp,
+                COALESCE(SUM(admin_pool) FILTER (WHERE lower(status) = 'approved'), 0) AS approved_admin_pool
+           FROM dbo.commerza_qr_cashback_requests
+          WHERE pmid = pm.pmid
+       ) qr ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*) FILTER (WHERE lower(status) = 'pending') AS pending_topup_count
+           FROM dbo.commerza_seller_cp_requests
+          WHERE pmid = pm.pmid
+       ) cp ON TRUE
+      WHERE w.pmid IS NOT NULL OR mc.cash_back_value IS NOT NULL OR COALESCE(qr.approved_qr_count, 0) + COALESCE(qr.pending_qr_count, 0) > 0
+      ORDER BY COALESCE(w.available_cp, 0) DESC, pm.pmid ASC`
+  );
+
+  res.json({
+    status: 'true',
+    limits,
+    wallets: rows.map((r) => ({
+      pmid: Number(r.pmid),
+      shopName: r.shop_name,
+      shopCode: r.shop_code,
+      cashbackType: String(r.cashback_type || 'P').toUpperCase() === 'F' ? 'F' : 'P',
+      cashbackValue: Number(r.cashback_value || 0),
+      minPurchaseAmount: Number(r.min_purchase_amount || 0),
+      creditCp: Number(r.credit_cp || 0),
+      usedCp: Number(r.used_cp || 0),
+      availableCp: Number(r.available_cp || 0),
+      pendingQrCount: Number(r.pending_qr_count || 0),
+      approvedQrCount: Number(r.approved_qr_count || 0),
+      approvedQrCp: Number(r.approved_qr_cp || 0),
+      approvedAdminPool: limits.canViewFinancialPools ? Number(r.approved_admin_pool || 0) : null,
+      pendingTopupCount: Number(r.pending_topup_count || 0),
+      walletUpdatedAt: r.wallet_updated_at,
+    })),
+  });
+}));
+
 module.exports = router;
