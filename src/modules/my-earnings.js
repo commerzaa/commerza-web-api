@@ -57,14 +57,43 @@ const ok = (res, data) => res.json([{ status: 'true', message: 'success', data }
 router.post('/api/DirectIncome', auth, asyncHandler(async (req, res) => {
   const a = prep(req, res, 'Invalid user'); if (!a) return;
   const Plid = toInt(a.plid);
-  await memberLoginId(Plid);
-  // PORT-NOTE: @TotalCount OUT parameter is not requested (never returned).
-  const list = mapD(await proc('affiliate', 'usp_member_earning_history', {
-    plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
-    searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
-    fromdate: a.fromdate.trim(), todate: a.todate.trim(),
-    mode: '1', incometype: '1',
-  }), WalletHistoryProps, ['EarnedDate']);
+  const loginid = await memberLoginId(Plid);
+  let rows = null;
+  try {
+    rows = await proc('affiliate', 'usp_member_earning_history', {
+      plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
+      searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
+      fromdate: a.fromdate.trim(), todate: a.todate.trim(),
+      mode: '1', incometype: '1',
+    });
+  } catch {
+    rows = null;
+  }
+  if (!rows) {
+    rows = await query(
+      'affiliate',
+      `SELECT ROW_NUMBER() OVER (ORDER BY d.diid DESC) AS rownumber,
+              d.date AS earneddate,
+              0 AS earnedmatchingpoints,
+              COALESCE(d.income, 0) AS earneddirectpoints,
+              0 AS earnedlevelpoints,
+              0 AS earnedtasklevelpoints,
+              0 AS earnedgrowthlevelpoints,
+              COALESCE(d.income, 0) AS totalearnedpoints,
+              0 AS royality,
+              0 AS cashreward,
+              CASE WHEN d.status THEN 'Credited In Wallet' ELSE 'Pending' END AS status,
+              COALESCE(d.payid, 0) AS payid,
+              d.diid AS id
+         FROM dbo.directincomes d
+        WHERE lower(COALESCE(d.toid, '')) = lower(@lid)
+          AND COALESCE(d.isskip, false) = false
+        ORDER BY d.diid DESC
+        LIMIT 500`,
+      { lid: loginid || '' }
+    );
+  }
+  const list = mapD(rows, WalletHistoryProps, ['EarnedDate']);
   ok(res, list);
 }));
 
@@ -72,13 +101,53 @@ router.post('/api/DirectIncome', auth, asyncHandler(async (req, res) => {
 router.post('/api/ReferralIncome', auth, asyncHandler(async (req, res) => {
   const a = prep(req, res, 'Invalid User'); if (!a) return;
   const Plid = toInt(a.plid);
-  await memberLoginId(Plid);
-  const list = mapD(await proc('affiliate', 'usp_refferalincome', {
-    plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
-    searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
-    fromdate: a.fromdate.trim(), todate: a.todate.trim(),
-    incometype: 2,
-  }), ReferralProps, ['ORDERDATE', 'DATE']);
+  const loginid = await memberLoginId(Plid);
+  let rows = null;
+  try {
+    rows = await proc('affiliate', 'usp_refferalincome', {
+      plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
+      searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
+      fromdate: a.fromdate.trim(), todate: a.todate.trim(),
+      incometype: 2,
+    });
+  } catch {
+    rows = null;
+  }
+  if (!rows) {
+    rows = await query(
+      'affiliate',
+      `SELECT ROW_NUMBER() OVER (ORDER BY d.diid DESC) AS rownumber,
+              d.diid AS rdid,
+              d.opid,
+              d.toid AS tousername,
+              COALESCE(TRIM(CONCAT(COALESCE(mt.fname, ''), ' ', COALESCE(mt.lname, ''))), d.toid, '') AS toname,
+              COALESCE(mt.mobile, '') AS tomobile,
+              d.fromid AS fromusername,
+              COALESCE(TRIM(CONCAT(COALESCE(mf.fname, ''), ' ', COALESCE(mf.lname, ''))), d.fromid, '') AS fromname,
+              COALESCE(mf.mobile, '') AS frommobile,
+              d.date AS orderdate,
+              COALESCE(d.opid, '') AS orderno,
+              COALESCE(d.kit_price, d.amount, 0) AS orderamount,
+              d.date,
+              COALESCE(d.amount, 0) AS amount,
+              COALESCE(d.admin_amt, 0) AS admin_amt,
+              COALESCE(d.tds_amt, 0) AS tds_amt,
+              COALESCE(d.income, 0) AS income,
+              COALESCE(split_part(d.remark, '|', 1), 'Commerzaa') AS merchantname,
+              ''::text AS merchantmobile,
+              ''::text AS merchantaddress,
+              COALESCE(d.comm_per, 20) AS comm_per
+         FROM dbo.directincomes d
+         LEFT JOIN dbo.member_master mt ON lower(mt.loginid) = lower(d.toid)
+         LEFT JOIN dbo.member_master mf ON lower(mf.loginid) = lower(d.fromid)
+        WHERE lower(COALESCE(d.toid, '')) = lower(@lid)
+          AND COALESCE(d.isskip, false) = false
+        ORDER BY d.diid DESC
+        LIMIT 500`,
+      { lid: loginid || '' }
+    );
+  }
+  const list = mapD(rows, ReferralProps, ['ORDERDATE', 'DATE']);
   ok(res, list);
 }));
 
@@ -123,7 +192,7 @@ router.post('/api/cashBackGenerationDistribution', auth, asyncHandler(async (req
          LEFT JOIN dbo.member_master mm1 ON lower(mm1.loginid) = lower(li.fromid)
         WHERE COALESCE(li.ishold, 0) = 0
           AND COALESCE(li.levelincometype, 0) = 1
-          AND (lower(li.fromid) = lower(@lid) OR lower(li.toid) = lower(@lid))
+          AND lower(COALESCE(li.toid, '')) = lower(@lid)
         ORDER BY li.liid DESC
         LIMIT 500`,
       { lid: loginid || '' }

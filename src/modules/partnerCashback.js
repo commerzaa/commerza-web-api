@@ -134,6 +134,11 @@ function ensureCashbackSchema() {
           ADD COLUMN IF NOT EXISTS tds_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS self_net NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS generation_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_net NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_member_regno BIGINT NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS direct_member_loginid VARCHAR(80) NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS unallocated_admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS purchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS repurchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0;
@@ -416,17 +421,18 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
     shopName: shopRow?.companyname || `Shop #${pmid}`,
     orderNo: orderId,
     totalCp: cpPoints,
-    selfMemberRegno: targetRegno,
+    selfMemberRegno: cust ? targetRegno : 0,
+    directReferrerRegno: !cust ? targetRegno : 0,
     creditSelfToMember: Boolean(cust),
-    generationStartRegno: targetRegno,
     startAtSelf: !cust && targetRegno > 0,
     fromLabel: cust ? (cust.loginid || cust.username) : (custLogin?.phone || custLogin?.loginid),
   });
   res.json({
     status: 'true',
-    message: `Transferred ${cpPoints} CP (Self Net: ₹${split.selfNet.toFixed(2)}, Generation Pool: ${split.generationPool.toFixed(2)}, Levels credited: ${affRes.levelsCredited.length}).`,
+    message: `Transferred ${cpPoints} CP (Self Net: ₹${affRes.split.selfNet.toFixed(2)}, Direct Referral: ₹${affRes.split.directCreditedAmount.toFixed(2)}, Generation: ${affRes.levelsCredited.length} level(s), Admin Pool: ${affRes.split.adminPool.toFixed(2)}).`,
     availableCp: Number(updated.available_cp),
-    split,
+    split: affRes.split,
+    directCredited: affRes.directCredited,
     levelsCredited: affRes.levelsCredited,
   });
 }));
@@ -651,7 +657,19 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
     return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet to approve this request.' });
   }
 
-  let affRes = { split, levelsCredited: [] };
+  let affRes = {
+    split: {
+      ...split,
+      directCredited: false,
+      directCreditedAmount: 0,
+      allocatedGenGross: 0,
+      unallocatedDirectToAdmin: split.directGross,
+      unallocatedGenToAdmin: split.generationPool,
+      adminPool: round2(split.baseAdminPool + split.directGross + split.generationPool),
+    },
+    directCredited: null,
+    levelsCredited: [],
+  };
   if (isCustomerRequester) {
     if (referralMemberRegno > 0) {
       affRes = await applyAffiliateCashbackSplit({
@@ -659,9 +677,9 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
         shopName,
         orderNo: row.order_no || `SQR-${id}`,
         totalCp: cpPoints,
-        selfMemberRegno: referralMemberRegno,
+        selfMemberRegno: 0,
+        directReferrerRegno: referralMemberRegno,
         creditSelfToMember: false,
-        generationStartRegno: referralMemberRegno,
         startAtSelf: true,
         fromLabel: row.customer_username || row.customer_name || `C${customerClid}`,
       });
@@ -673,17 +691,45 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       orderNo: row.order_no || `SQR-${id}`,
       totalCp: cpPoints,
       selfMemberRegno: memberRegno,
+      directReferrerRegno: 0,
       creditSelfToMember: true,
-      generationStartRegno: memberRegno,
       startAtSelf: false,
       fromLabel: row.customer_username || `M${memberRegno}`,
     });
   }
 
+  const unallocAdmin = round2(affRes.split.unallocatedDirectToAdmin + affRes.split.unallocatedGenToAdmin);
+  const finalRemark = remark || `Approved · Self Net ₹${affRes.split.selfNet.toFixed(2)} · Direct ${affRes.directCredited ? `${affRes.directCredited.loginid} ₹${affRes.split.directCreditedAmount.toFixed(2)}` : '→ Admin'} · Gen ${affRes.levelsCredited.length} lvl · Admin ${affRes.split.adminPool.toFixed(2)}`;
+  await db.query(
+    DB,
+    `UPDATE dbo.commerza_qr_cashback_requests
+     SET direct_pool = @dirPool,
+         direct_net = @dirNet,
+         direct_member_regno = @dirRegno,
+         direct_member_loginid = @dirLogin,
+         generation_pool = @genAlloc,
+         unallocated_admin_pool = @unalloc,
+         admin_pool = @admTotal,
+         admin_remark = @finalRemark
+     WHERE id = @id`,
+    {
+      id,
+      dirPool: affRes.directCredited ? affRes.split.directGross : 0,
+      dirNet: affRes.split.directCreditedAmount,
+      dirRegno: Number(affRes.directCredited?.regno || 0),
+      dirLogin: String(affRes.directCredited?.loginid || ''),
+      genAlloc: affRes.split.allocatedGenGross,
+      unalloc: unallocAdmin,
+      admTotal: affRes.split.adminPool,
+      finalRemark,
+    }
+  );
+
   res.json({
     status: 'true',
-    message: `Approved! Total ${cpPoints.toFixed(2)} CP → Self Net ₹${split.selfNet.toFixed(2)} credited, Generation distributed to ${affRes.levelsCredited.length} upline level(s).`,
-    split,
+    message: `Approved! Total ${cpPoints.toFixed(2)} CP → Self Net ₹${affRes.split.selfNet.toFixed(2)}, Direct Net ₹${affRes.split.directCreditedAmount.toFixed(2)}, Gen ${affRes.levelsCredited.length} level(s), Admin ${affRes.split.adminPool.toFixed(2)} CP.`,
+    split: affRes.split,
+    directCredited: affRes.directCredited,
     levelsCredited: affRes.levelsCredited,
   });
 }));
@@ -813,12 +859,14 @@ router.get('/api/storefront/shop-qr/:shopCode', asyncHandler(async (req, res) =>
       selfPercent: 50,
       adminChargePercent: 5,
       tdsPercent: 5,
+      directPercent: 20,
       generationPercent: 20,
       generationLevels: 10,
       perLevelPercent: 2,
-      purchasePercent: 10,
-      repurchasePercent: 10,
+      purchasePercent: 0,
+      repurchasePercent: 0,
       adminPercent: 10,
+      unallocatedToAdmin: true,
     },
   });
 }));
@@ -964,13 +1012,13 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
         customer_username, customer_name, customer_mobile, customer_email,
         order_no, bill_amount, cp_points,
         self_gross, admin_charge, tds_amount, self_net,
-        generation_pool, purchase_pool, repurchase_pool, admin_pool,
+        direct_pool, direct_net, generation_pool, purchase_pool, repurchase_pool, admin_pool,
         receipt_url, note, status)
      VALUES (@pmid, @shopCode, @regno, @clid, @reqType, @refRegno,
              @uname, @name, @mobile, @email,
              @orderNo, @bill, @cp,
              @selfGross, @adm, @tds, @selfNet,
-             @genPool, @purPool, @repPool, @admPool,
+             @dirPool, @dirNet, @genPool, 0, 0, @admPool,
              @rcpt, @note, 'Pending')
      RETURNING *`,
     {
@@ -991,10 +1039,10 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
       adm: split.adminCharge,
       tds: split.tdsAmount,
       selfNet: split.selfNet,
+      dirPool: split.directGross,
+      dirNet: split.directNet,
       genPool: split.generationPool,
-      purPool: split.purchasePool,
-      repPool: split.repurchasePool,
-      admPool: split.adminPool,
+      admPool: split.baseAdminPool,
       rcpt: receiptUrl,
       note,
     }
