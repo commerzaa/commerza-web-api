@@ -1982,8 +1982,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
     return res.status(400).json({ status: 'false', message: 'Invalid order id or status' });
   }
   const result = await db.tx(DB, async (t) => {
-    const order = await t.queryOne('SELECT fulfillment_status AS st, payment_status, referral_member_regno FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
-    const order = await t.queryOne('SELECT fulfillment_status AS st, delivery_method AS method FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
+    const order = await t.queryOne('SELECT fulfillment_status AS st, delivery_method AS method, payment_status, referral_member_regno FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
     if (!order) return [404, 'Order not found'];
     if (!(ORDER_NEXT[order.st] || []).includes(status)) return [409, `An order that is "${order.st}" cannot become "${status}"`];
     // Pickup orders are collected at the shop: ready_for_pickup only for them, out for delivery / shipped never.
