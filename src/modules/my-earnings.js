@@ -88,12 +88,48 @@ router.post('/api/cashBackGenerationDistribution', auth, asyncHandler(async (req
   const Plid = toInt(a.plid);
   const loginid = await memberLoginId(Plid);
   const mode = I(req.p.mode) ?? 1;
-  const list = mapD(await proc('affiliate', 'usp_distibute_level_incomehistory', {
-    loginid, startrowindex: a.page, maxrows: a.MaxRows,
-    searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
-    fromdate: a.fromdate.trim(), todate: a.todate.trim(),
-    mode, levelincometype: 1,
-  }), LevelHistoryProps, ['DATE']);
+  let rows = null;
+  try {
+    rows = await proc('affiliate', 'usp_distibute_level_incomehistory', {
+      loginid, startrowindex: a.page, maxrows: a.MaxRows,
+      searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
+      fromdate: a.fromdate.trim(), todate: a.todate.trim(),
+      mode, levelincometype: 1,
+    });
+  } catch {
+    rows = null;
+  }
+  if (!rows) {
+    rows = await query(
+      'affiliate',
+      `SELECT ROW_NUMBER() OVER (ORDER BY li.liid DESC) AS rownumber,
+              COALESCE(mm.username, li.toid, '') AS fromusername,
+              COALESCE(li.amount, 0) AS packageamt,
+              COALESCE(li.comm_per, 0) AS commissionpercentage,
+              COALESCE(li.admin_amt, 0) + COALESCE(li.tds_amt, 0) + COALESCE(li.income, 0) AS commissionamount,
+              COALESCE(li.admin_amt, 0) AS adminch,
+              COALESCE(li.tds_amt, 0) AS tds,
+              COALESCE(li.income, 0) AS netcommission,
+              COALESCE(li.remark, '') AS particular,
+              COALESCE(li.ishold, 0) AS ishold,
+              COALESCE(li.level, 1) AS level,
+              li.date,
+              COALESCE(TRIM(CONCAT(COALESCE(mm.fname, ''), ' ', COALESCE(mm.lname, ''))), li.toid, '') AS fromname,
+              COALESCE(li.fromid, '') AS tousername,
+              COALESCE(TRIM(CONCAT(COALESCE(mm1.fname, ''), ' ', COALESCE(mm1.lname, ''))), li.fromid, '') AS toname,
+              COALESCE(NULLIF(mm.cityname, '0'), 'N/A') AS cityname
+         FROM dbo.level_income li
+         LEFT JOIN dbo.member_master mm ON lower(mm.loginid) = lower(li.toid)
+         LEFT JOIN dbo.member_master mm1 ON lower(mm1.loginid) = lower(li.fromid)
+        WHERE COALESCE(li.ishold, 0) = 0
+          AND COALESCE(li.levelincometype, 0) = 1
+          AND (lower(li.fromid) = lower(@lid) OR lower(li.toid) = lower(@lid))
+        ORDER BY li.liid DESC
+        LIMIT 500`,
+      { lid: loginid || '' }
+    );
+  }
+  const list = mapD(rows, LevelHistoryProps, ['DATE']);
   ok(res, list);
 }));
 

@@ -29,7 +29,8 @@ const toInt = (v) => {
 async function MemberLOGINLOG(LoginID, Password, ip, Status) {
   const r = await procOne('affiliate', 'usp_memberloginlog', {
     username: LoginID, password: Password, ipaddress: ip, status: Status,
-  });
+  }).catch(() => null);
+  if (!r) return '0';
   let ReturnOutPut = '';
   if (Status === 'Failed') {
     const total = col(r, 'totalcount');

@@ -4448,4 +4448,70 @@ router.patch('/api/admin/bookings/:id/status', ...guard, asyncHandler(async (req
   res.json({ status: 'true', message: 'Booking status updated', booking: updated });
 }));
 
+// ---- Seller C-Point Top-Up Requests (Admin approves -> Partner CP Wallet credited) -------
+router.get('/api/admin/cashback/cp-requests', ...guard, asyncHandler(async (req, res) => {
+  await require('./partnerCashback').ensureCashbackSchema();
+  const status = String(req.query.status || 'all').trim();
+  const where = status && status.toLowerCase() !== 'all' ? 'WHERE lower(r.status) = lower(@status)' : '';
+  const requests = await db.query(
+    DB,
+    `SELECT r.*, pm.companyname AS shop_name, pl.loginid AS shop_code
+       FROM dbo.commerza_seller_cp_requests r
+       LEFT JOIN dbo.portal_master pm ON pm.pmid = r.pmid
+       LEFT JOIN LATERAL (SELECT loginid FROM dbo.portal_login WHERE pmid = r.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+       ${where}
+      ORDER BY CASE WHEN lower(r.status) = 'pending' THEN 0 ELSE 1 END, r.id DESC
+      LIMIT 200`,
+    { status }
+  );
+  res.json({ status: 'true', requests });
+}));
+
+router.post('/api/admin/cashback/cp-requests/:id/review', ...guard, asyncHandler(async (req, res) => {
+  await require('./partnerCashback').ensureCashbackSchema();
+  const id = parseInt(req.params.id, 10);
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  const remark = String(req.body?.remark || '').trim().slice(0, 500);
+  if (!Number.isInteger(id) || id <= 0 || !['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: 'Valid request id and action (approve or reject) required' });
+  }
+
+  const result = await db.tx(DB, async (t) => {
+    const row = await t.queryOne('SELECT * FROM dbo.commerza_seller_cp_requests WHERE id = @id FOR UPDATE', { id });
+    if (!row) return { code: 404, message: 'C-Point request not found' };
+    if (String(row.status || '').toLowerCase() !== 'pending') {
+      return { code: 409, message: `Request is already ${row.status}` };
+    }
+    const nextStatus = action === 'approve' ? 'Approved' : 'Rejected';
+    await t.exec(
+      `UPDATE dbo.commerza_seller_cp_requests
+          SET status = @status, admin_remark = @remark, processed_at = NOW()
+        WHERE id = @id`,
+      { id, status: nextStatus, remark }
+    );
+    if (action === 'approve') {
+      const cp = Number(row.cp_points || 0);
+      await t.exec(
+        `INSERT INTO dbo.commerza_seller_cp_wallet (pmid, credit_cp, used_cp, available_cp, updated_at)
+         VALUES (@pmid, @cp, 0, @cp, NOW())
+         ON CONFLICT (pmid) DO UPDATE
+           SET credit_cp = dbo.commerza_seller_cp_wallet.credit_cp + @cp,
+               available_cp = dbo.commerza_seller_cp_wallet.available_cp + @cp,
+               updated_at = NOW()`,
+        { pmid: Number(row.pmid), cp }
+      );
+    }
+    return { code: 200, status: nextStatus, cpPoints: Number(row.cp_points || 0) };
+  });
+
+  if (result.code !== 200) return res.status(result.code).json({ status: 'false', message: result.message });
+  res.json({
+    status: 'true',
+    message: result.status === 'Approved'
+      ? `Approved and credited ${result.cpPoints.toFixed(2)} CP Points to Partner Wallet.`
+      : 'C-Point request rejected.',
+    ...result,
+  });
+}));
+
 module.exports = router;

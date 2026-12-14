@@ -2,7 +2,7 @@
 const express = require('express');
 const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
-const { proc } = require('../db');
+const { query, proc } = require('../db');
 const { mapRows } = require('../utils/shape');
 const UtilityClass = require('../lib/UtilityClass');
 const DataUtility = require('../lib/DataUtility');
@@ -36,15 +36,40 @@ router.post('/api/Income_WalletStatement', auth, asyncHandler(async (req, res) =
     const MaxRows = ddlcustpage;
     if (page == null) page = 1;
     const Plid = toInt64(plid);
-    const rows = await proc('affiliate', 'USP_TRANSACTIONHISTORY_Commission', {
-      plid: Plid,
-      fromdate: fromDate,
-      todate: toDate,
-      startrowindex: page,
-      maxrows: MaxRows,
-      crdrtype: CrDrType,
-      trtype: toInt32(TrType),
-    });
+    let rows = null;
+    try {
+      rows = await proc('affiliate', 'USP_TRANSACTIONHISTORY_Commission', {
+        plid: Plid,
+        fromdate: fromDate,
+        todate: toDate,
+        startrowindex: page,
+        maxrows: MaxRows,
+        crdrtype: CrDrType,
+        trtype: toInt32(TrType),
+      });
+    } catch {
+      rows = null;
+    }
+    if (!rows) {
+      rows = await query(
+        'affiliate',
+        `SELECT ROW_NUMBER() OVER (ORDER BY ms.processid DESC) AS rownumber,
+                ms.processdate,
+                COALESCE(ms.crdrtype, 'Cr') AS crdrtype,
+                COALESCE(ms.cr_amount, 0) AS cr_amount,
+                COALESCE(ms.dr_amount, 0) AS dr_amount,
+                COALESCE(ms.remarks, '') AS remark,
+                COALESCE(ms.old_bal, 0) AS old_bal,
+                COALESCE(ms.balance, 0) AS balance
+           FROM dbo.money_statements ms
+          WHERE ms.regno = @plid
+            AND COALESCE(ms.transactiontype, 2) = 2
+            AND (@crdr = '' OR lower(COALESCE(ms.crdrtype, '')) = lower(@crdr))
+          ORDER BY ms.processid DESC
+          LIMIT @lim`,
+        { plid: Plid, crdr: String(CrDrType || '').trim(), lim: MaxRows }
+      );
+    }
     // PORT-NOTE: the unused OUT values (@StrResult,@TotalCount,@cramount,...) were only converted for the (commented-out) ViewBag; not re-parsed here.
     const Obj = mapRows(rows, WALLET_PROPS);
     await UtilityClass.GridNumbersPerPage();
