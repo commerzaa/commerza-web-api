@@ -580,10 +580,10 @@ async function CheckAndSendMsgOnMobile(UserId, MobileNo, Message) {
 
 // ---------------------------------------------------------------- crypto (admin catch blocks just swallow => "")
 function Encryptword(Encryptval) {
-  try { return _Encryptword(Encryptval); } catch (e) { return ''; }
+  try { return _Encryptword(Encryptval, config.adminEncryptionKey); } catch (e) { return ''; }
 }
 function Decryptword(DecryptText) {
-  try { return _Decryptword(DecryptText); } catch (e) { return ''; }
+  try { return _Decryptword(DecryptText, config.adminEncryptionKey); } catch (e) { return ''; }
 }
 
 // ---------------------------------------------------------------- background jobs

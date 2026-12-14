@@ -136,8 +136,8 @@ franchise('unverifiedseller', 'Unverified Franchise List', 'COALESCE(f.isverifie
   { verify: act('Verify', 'UPDATE distributor_master SET isverified = 1 WHERE pmid = @id'), block: fBlock });
 franchise('blockedseller', 'Blocked Franchise List', 'NOT COALESCE(f.active,true)', { unblock: act('Unblock', 'UPDATE distributor_master SET active = true WHERE pmid = @id') });
 
-// ---- Products. isverified: 0 in progress, 1 approved, 2 failed
-const prod = (group, slug, title, where, actions = [], temp = '') => page(slug, {
+// ---- Products. isverified: 0 in progress, 1 approved, 2 failed, 3 deleted by the seller
+const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []) => page(slug, {
   title, group, where, actions, id: 's.sprid', date: 's.createddate',
   from: `ims_subproduct${temp} s JOIN ims_masterproduct${temp} p ON p.mprid = s.mprid LEFT JOIN portal_master m ON m.pmid = p.companyid LEFT JOIN product_category c ON c.catid = p.catid`,
   cols: [['id', 'ID', 's.sprid'], ['mprid', 'Product ID', 's.mprid'], ['t', 'Product', 'p.producttitle'], ['code', 'Code', 's.subprcode'],
@@ -146,8 +146,8 @@ const prod = (group, slug, title, where, actions = [], temp = '') => page(slug, 
   ['variants', 'Variants', `(SELECT COUNT(*)::int FROM ims_subproduct${temp} v WHERE v.mprid = s.mprid)`],
   ['m', 'Merchant', 'm.companyname'], ['c', 'Category', 'c.catname'],
   ['mrp', 'MRP', 's.actualprice', 'money'], ['p', 'Selling Price', 's.sellmrp', 'money'], ['q', 'Stock', 's.stocknet'],
-  ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' ELSE 'In Progress' END", 'status'],
-  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status']]
+  ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' WHEN 3 THEN 'Deleted' ELSE 'In Progress' END", 'status'],
+  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...extraCols]
 });
 const pApprove = { label: 'Approve', api: ['PATCH', '/api/admin/products/:id/review', { action: 'approve' }] };
 const pReject = { label: 'Reject', api: ['PATCH', '/api/admin/products/:id/review', { action: 'reject' }], ask: 'Reason for rejecting', askKey: 'remark', danger: true };
@@ -155,7 +155,7 @@ const pActivate = { label: 'Activate', api: ['PATCH', '/api/admin/products/:id/t
 const pDeactivate = { label: 'Deactivate', api: ['PATCH', '/api/admin/products/:id/toggle-active', { isactive: false }], danger: true };
 const RAW = 'Raw Products';
 const READY = 'Ready Products';
-prod(RAW, 'single-listing', 'Single List', '1=1', [pApprove, pReject]);
+prod(RAW, 'single-listing', 'Single List', 'COALESCE(s.isverified,0) <> 3', [pApprove, pReject]);
 page('bulk-listing', {
   title: 'Bulk List', group: RAW, from: 'excel_product e LEFT JOIN portal_master m ON m.pmid = e.branchid', id: 'e.id', date: 'e.createddate',
   cols: [['id', 'ID', 'e.id'], ['code', 'Code', 'e.code'], ['t', 'Product', 'e.producttitle'], ['m', 'Merchant', 'm.companyname'], ['p', 'Price', 'e.sellmrp', 'money'],
@@ -164,6 +164,8 @@ page('bulk-listing', {
 prod(RAW, 'draft-listing', 'Draft List', '1=1', [], '_temp');
 prod(RAW, 'unapproved-product', 'QC In-Progress List', 'COALESCE(s.isverified,0) = 0', [pApprove, pReject]);
 prod(RAW, 'qcfailed-listing', 'QC Failed List', 's.isverified = 2', [pApprove]);
+// Deleted by the seller (Product List / Upload History / file delete or replace): read only, kept for the record.
+prod(RAW, 'deleted-products', 'Deleted Products', 's.isverified = 3', [], '', [['del', 'Deleted On', 's.modifydate', 'datetime']]);
 prod(READY, 'ready-listing', 'Ready List', 's.isverified = 1', [pActivate, pDeactivate, pReject]);
 prod(READY, 'manage-products', 'Active List', 's.isverified = 1 AND s.isactive', [pDeactivate]);
 prod(READY, 'deactive-product-list', 'Incomplete List', "s.isverified = 1 AND (COALESCE(s.productimages,'') = '' OR COALESCE(s.sellmrp,0) <= 0)", [pDeactivate, pReject]);

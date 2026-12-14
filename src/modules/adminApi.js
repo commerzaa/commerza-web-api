@@ -13,6 +13,7 @@ const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { ensureFileUploadSchema, fileKind } = require('../lib/productFileUploads');
 const partnerMenus = require('../lib/partnerMenus');
 const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
@@ -135,7 +136,7 @@ router.get('/api/admin/stats', ...guard, asyncHandler(async (_req, res) => {
   ] = await Promise.all([
     db.scalar(DB, 'SELECT COUNT(*)::int FROM portal_master'),
     db.scalar(DB, 'SELECT COUNT(*)::int FROM portal_master WHERE COALESCE(isverified, 0) = 0'),
-    db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_subproduct'),
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_subproduct WHERE COALESCE(isverified, 0) <> 3'), // 3 = deleted by seller
     db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_subproduct WHERE COALESCE(isverified, 0) = 0'),
     db.scalar(DB, 'SELECT COUNT(*)::int FROM commerza_orders'),
     db.scalar(DB, "SELECT COUNT(*)::int FROM commerza_orders WHERE fulfillment_status = 'delivered'"),
@@ -994,7 +995,8 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || 25, 10) || 25));
   const offset = (page - 1) * limit;
 
-  let where = '1=1';
+  // isverified 3 = deleted by the seller: never shown to admin.
+  let where = 'COALESCE(sp.isverified, 0) <> 3';
   if (statusFilter === 'pending') where += ' AND COALESCE(sp.isverified, 0) = 0';
   else if (statusFilter === 'approved') where += ' AND COALESCE(sp.isverified, 0) = 1';
   else if (statusFilter === 'rejected') where += ' AND COALESCE(sp.isverified, 0) = 2';
@@ -1063,7 +1065,7 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
     }
   }
 
-  let statusWhere = '1=1';
+  let statusWhere = 'COALESCE(sp.isverified, 0) <> 3'; // 3 = deleted by the seller
   if (statusFilter === 'pending') statusWhere += ' AND COALESCE(sp.isverified, 0) = 0';
   else if (statusFilter === 'approved') statusWhere += ' AND COALESCE(sp.isverified, 0) = 1';
   else if (statusFilter === 'rejected') statusWhere += ' AND COALESCE(sp.isverified, 0) = 2';
@@ -1109,6 +1111,110 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
       categories: categoryFacets || [],
     },
     pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  });
+}));
+
+// ----------------------------------------------------------------------------- Product File Uploads
+// Files sellers imported through File Upload Product (partner panel): PDF, Excel or CSV, every shop.
+
+/** WHERE on the file kind (?type=pdf|excel|csv) from the file name. */
+const FILE_KIND_SQL = {
+  pdf: "LOWER(u.file_name) LIKE '%.pdf'",
+  excel: "(LOWER(u.file_name) LIKE '%.xls' OR LOWER(u.file_name) LIKE '%.xlsx')",
+  csv: "LOWER(u.file_name) LIKE '%.csv'",
+};
+
+/** Uploaded files, newest first, with the seller and the QC status of the products in each file. */
+router.get('/api/admin/product-file-uploads', ...guard, asyncHandler(async (req, res) => {
+  await Promise.all([ensureCommerzaSchema(), ensureFileUploadSchema()]);
+  const search = String(req.query.search || '').trim();
+  const type = String(req.query.type || '').toLowerCase();
+  const pmid = parseInt(req.query.pmid || 0, 10) || 0;
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+
+  const conds = ['1 = 1'];
+  if (FILE_KIND_SQL[type]) conds.push(FILE_KIND_SQL[type]);
+  if (pmid > 0) conds.push('u.pmid = @pmid');
+  if (search) conds.push('(u.file_name ILIKE @q OR pm.companyname ILIKE @q OR pm.mobileno ILIKE @q)');
+  const where = conds.join(' AND ');
+  const params = { pmid, q: `%${search}%`, limit, offset };
+
+  const [total, uploads, kinds] = await Promise.all([
+    db.scalar(
+      DB,
+      `SELECT COUNT(*)::int FROM dbo.commerza_product_file_uploads u LEFT JOIN portal_master pm ON pm.pmid = u.pmid WHERE ${where}`,
+      params
+    ),
+    db.query(
+      DB,
+      `SELECT u.id, u.pmid, u.file_name, u.product_count, u.created_at, u.deleted_at, u.replaced_by,
+              COALESCE(NULLIF(pm.companyname, ''), 'Shop ' || u.pmid::text) AS shop_name, pm.mobileno,
+              COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 0)::int AS pending,
+              COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 1)::int AS approved,
+              COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 2)::int AS rejected,
+              COUNT(sp.sprid) FILTER (WHERE COALESCE(sp.isverified, 0) = 3)::int AS deleted
+       FROM dbo.commerza_product_file_uploads u
+       LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+       LEFT JOIN commerza_product_meta m ON m.upload_id = u.id
+       LEFT JOIN ims_subproduct sp ON sp.sprid = m.sprid
+       WHERE ${where}
+       GROUP BY u.id, pm.companyname, pm.mobileno
+       ORDER BY u.id DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+    // Files per kind for the filter chips (search / shop applied, kind ignored).
+    db.queryOne(
+      DB,
+      `SELECT COUNT(*)::int AS all,
+              COUNT(*) FILTER (WHERE ${FILE_KIND_SQL.pdf})::int AS pdf,
+              COUNT(*) FILTER (WHERE ${FILE_KIND_SQL.excel})::int AS excel,
+              COUNT(*) FILTER (WHERE ${FILE_KIND_SQL.csv})::int AS csv
+       FROM dbo.commerza_product_file_uploads u LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+       WHERE ${conds.filter((c) => !Object.values(FILE_KIND_SQL).includes(c)).join(' AND ')}`,
+      params
+    ),
+  ]);
+
+  res.json({
+    status: 'true',
+    uploads: uploads.map((u) => ({ ...u, kind: fileKind(u.file_name) })),
+    counts: kinds || { all: 0, pdf: 0, excel: 0, csv: 0 },
+    pagination: buildPagination(page, limit, Number(total) || 0),
+  });
+}));
+
+/** The products imported from one uploaded file, with their QC status (deleted ones included, marked). */
+router.get('/api/admin/product-file-uploads/:id/products', ...guard, asyncHandler(async (req, res) => {
+  await Promise.all([ensureCommerzaSchema(), ensureFileUploadSchema()]);
+  const id = parseInt(req.params.id, 10) || 0;
+  const upload = await db.queryOne(
+    DB,
+    `SELECT u.id, u.pmid, u.file_name, u.product_count, u.created_at, u.deleted_at,
+            COALESCE(NULLIF(pm.companyname, ''), 'Shop ' || u.pmid::text) AS shop_name
+     FROM dbo.commerza_product_file_uploads u LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+     WHERE u.id = @id`,
+    { id }
+  );
+  if (!upload) return res.status(404).json({ status: 'false', message: 'Uploaded file not found' });
+  const products = await db.query(
+    DB,
+    `SELECT sp.sprid, mp.producttitle, COALESCE(NULLIF(sp.prskucode, ''), sp.subprcode) AS skucode,
+            pc.catname, sp.sellmrp, COALESCE(NULLIF(sp.dap, 0), NULLIF(sp.actualprice, 0), sp.sellmrp, 0) AS sellingprice,
+            COALESCE(sp.stocknet, 0) AS stock, sp.size, sp.color, sp.productimages, COALESCE(sp.isverified, 0) AS isverified,
+            COALESCE(NULLIF(sp.rejectremark, ''), m.reject_remark) AS reject_remark, mp.createddate
+     FROM commerza_product_meta m
+     JOIN ims_subproduct sp ON sp.sprid = m.sprid
+     JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN product_category pc ON pc.catid = mp.catid
+     WHERE m.upload_id = @id
+     ORDER BY sp.sprid ASC`,
+    { id }
+  );
+  res.json({
+    status: 'true',
+    upload: { ...upload, kind: fileKind(upload.file_name) },
+    products: products.map((p) => ({ ...p, thumbnail: String(p.productimages || '').split(/[\^,|]+/).map((s) => s.trim()).filter(Boolean)[0] || '' })),
   });
 }));
 
@@ -1175,7 +1281,7 @@ router.patch('/api/admin/products/:sprid/toggle-active', ...guard, asyncHandler(
   const active = Boolean(req.body?.isactive);
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isactive = @active WHERE sprid = @sprid',
+    'UPDATE ims_subproduct SET isactive = @active WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
     { sprid, active }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -1772,7 +1878,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
 
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = ANY(@ids::bigint[])',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
     { isverified, isactive, ids: targetIds }
   );
   await db.query(
@@ -1800,7 +1906,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   const isactive = action === 'approve';
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = @sprid',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
     { sprid, isverified, isactive }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -1859,7 +1965,8 @@ router.get('/api/admin/orders', ...guard, asyncHandler(async (req, res) => {
 const ORDER_NEXT = {
   pending: ['accepted', 'cancelled'],
   accepted: ['preparing', 'cancelled'],
-  preparing: ['out_for_delivery', 'shipped', 'cancelled'],
+  preparing: ['out_for_delivery', 'shipped', 'ready_for_pickup', 'cancelled'],
+  ready_for_pickup: ['delivered', 'cancelled'], // pickup orders: delivered = collected at the shop
   shipped: ['out_for_delivery', 'delivered'],
   out_for_delivery: ['delivered'],
   on_hold: ['accepted', 'cancelled'],
@@ -1876,8 +1983,13 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
   }
   const result = await db.tx(DB, async (t) => {
     const order = await t.queryOne('SELECT fulfillment_status AS st, payment_status, referral_member_regno FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
+    const order = await t.queryOne('SELECT fulfillment_status AS st, delivery_method AS method FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
     if (!order) return [404, 'Order not found'];
     if (!(ORDER_NEXT[order.st] || []).includes(status)) return [409, `An order that is "${order.st}" cannot become "${status}"`];
+    // Pickup orders are collected at the shop: ready_for_pickup only for them, out for delivery / shipped never.
+    const isPickup = String(order.method || '').toLowerCase() === 'pickup';
+    if (isPickup && ['out_for_delivery', 'shipped'].includes(status)) return [409, 'A store pickup order cannot be sent out for delivery'];
+    if (!isPickup && status === 'ready_for_pickup') return [409, 'Only store pickup orders can be marked ready for pickup'];
     // Stock is not returned: placing an order does not deduct it. Refunds are paid manually, see /refund below.
     await t.exec(
       `UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW(),
@@ -4214,6 +4326,7 @@ router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) 
 
   const conds = [
     '((sp.dap > 0 AND sp.dap < COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0)) OR COALESCE(sp.discountpercentage, 0) > 0)',
+    'COALESCE(sp.isverified, 0) <> 3', // deleted by the seller
   ];
   const params = {};
   if (q) {

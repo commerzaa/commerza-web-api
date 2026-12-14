@@ -23,17 +23,31 @@ const PARTNER_MENU_GROUPS = [
   {
     key: 'products', label: 'Product Management', feature: 'shop', items: [
       { key: 'products.add', label: 'Add Product' },
+      { key: 'products.file_upload', label: 'File Upload Product' },
       { key: 'products.list', label: 'Product List' },
       { key: 'products.history', label: 'Product Upload History' },
       { key: 'products.stock', label: 'Stock Management' },
       { key: 'products.affiliate', label: 'Affiliate Products' },
       { key: 'products.offers', label: 'Offer Products' },
+      { key: 'products.bulk', label: 'Bulk Requests' },
+      { key: 'products.bulk_orders', label: 'Bulk Orders Received' },
     ],
   },
   {
     key: 'orders', label: 'Orders', feature: 'shop', items: [
       { key: 'orders.list', label: 'Local & Shiprocket Orders' },
       { key: 'orders.delivery', label: 'Area & Delivery Settings' },
+    ],
+  },
+  {
+    key: 'cashback', label: 'Cashback Management', feature: 'seller', items: [
+      { key: 'cashback.config', label: 'Configuration Setting' },
+      { key: 'cashback.cp_request', label: 'C Point Request' },
+      { key: 'cashback.cp_request_list', label: 'C Point Request List' },
+      { key: 'cashback.transfer', label: 'Transfer Cashback' },
+      { key: 'cashback.statement', label: 'C Point Statement' },
+      { key: 'cashback.qr', label: 'Generate QR' },
+      { key: 'cashback.qr_requests', label: 'QR C Point Request' },
     ],
   },
   {
@@ -59,6 +73,8 @@ const PARTNER_MENU_GROUPS = [
   {
     key: 'bulk', label: 'Bulk Sellers', feature: 'bulk', items: [
       { key: 'bulk.home', label: 'Bulk Seller Home' },
+      { key: 'bulk.products', label: 'Bulk Product List' },
+      { key: 'bulk.orders', label: 'Bulk Orders & Payments' },
     ],
   },
   {
@@ -84,6 +100,8 @@ function featureOfType(type) {
 function defaultMenuKeys(type) {
   const feature = featureOfType(type);
   const own = feature === 'bulk' ? ['bulk', 'shop'] : [feature];
+  const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
+  if (isSeller) own.push('seller');
   return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
 }
 

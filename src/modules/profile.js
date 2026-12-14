@@ -107,7 +107,7 @@ router.post('/api/UpdateUserDetails', auth, asyncHandler(async (req, res) => {
     const Lname = s(p.Lname);
     const HighestQualification = s(p.HighestQualification);
     const Country = /^\d+$/.test(s(p.Country)) ? Number(p.Country) : 96;
-    const State = /^\d+$/.test(s(p.State)) ? Number(p.State) : 0;
+    let State = /^\d+$/.test(s(p.State)) ? Number(p.State) : 0;
     const Pincode = s(p.Pincode);
     const DOB = s(p.DOB);
     const FatherOrMotherName = s(p.FatherOrMotherName);
@@ -139,16 +139,18 @@ router.post('/api/UpdateUserDetails', auth, asyncHandler(async (req, res) => {
     let ctid = 0;
     if (/^\d+$/.test(rawCity) && Number(rawCity) > 0) {
       ctid = Number(rawCity);
-      const cityRow = await queryOne('affiliate', 'SELECT ctid_col AS city_id, cityname FROM public.city WHERE ctid_col = @ctid LIMIT 1', { ctid });
-      if (cityRow && !CTName) CTName = str(cityRow.cityname);
     } else if (!CTName && rawCity && rawCity !== '-1' && rawCity !== '0') {
       CTName = rawCity;
     }
 
     let stateName = s(p.StateName);
     if (State > 0 && !stateName) {
-      const stRow = await queryOne('affiliate', 'SELECT statename FROM public.state WHERE sid = @sid LIMIT 1', { sid: State });
+      const stRow = await queryOne('affiliate', 'SELECT statename FROM dbo.state WHERE sid = @sid LIMIT 1', { sid: State }).catch(() => null);
       if (stRow) stateName = str(stRow.statename);
+    }
+    if (!State && stateName) {
+      const stByName = await queryOne('affiliate', 'SELECT sid FROM dbo.state WHERE lower(statename) = lower(@sn) LIMIT 1', { sn: stateName }).catch(() => null);
+      if (stByName) State = Number(stByName.sid || 0);
     }
 
     await query(
@@ -158,7 +160,7 @@ router.post('/api/UpdateUserDetails', auth, asyncHandler(async (req, res) => {
            fname = @fname,
            lname = @lname,
            dob = CASE WHEN @dob <> '' THEN @dob::date ELSE dob END,
-           gender = CASE WHEN @gender = '1' THEN 1 WHEN @gender = '2' THEN 2 ELSE gender END,
+           gender = CASE WHEN @gender = '1' THEN true WHEN @gender = '2' THEN false ELSE gender END,
            qualification = @qual,
            marital_status = @marital,
            cid = @cid,

@@ -228,6 +228,27 @@ router.all(`${BASE}/SignIn{/:id}`, asyncHandler(async (req, res) => {
   }
 }));
 
+// Admin impersonation: exchanges a valid member JWT for member profile + menu.
+router.get(`${BASE}/ImpersonateSession`, auth, asyncHandler(async (req, res) => {
+  if (req.user?.userType !== 'member' || !req.user?.plid) {
+    return res.status(403).json({ result: '0', message: 'Invalid member session token' });
+  }
+  const menu = await loadMenu(Number(req.user.plid));
+  return res.json({
+    result: '1',
+    Plid: req.user.plid,
+    Pmid: req.user.pmid || 0,
+    Smdid: req.user.smdid || 0,
+    LoginID: req.user.loginid || req.user.userName,
+    UserName: req.user.username || req.user.userName,
+    Name: req.user.name || '',
+    Cid: req.user.cid || 96,
+    MOBILE: req.user.mobile || '',
+    EMAILID: req.user.emailid || '',
+    Member_User_Menu: menu,
+  });
+}));
+
 // public string MemberLOGINLOG(string LoginID, string Password, string ip, string Status): routable public method.
 // Writes login-attempt rows, so it is protected here (it is only used internally by SignIn in the legacy UI).
 // auth

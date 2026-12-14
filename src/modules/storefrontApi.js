@@ -7,6 +7,7 @@ const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
+const { sellingPrice } = require('../lib/productPrice');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const orderEmails = require('../lib/orderEmails');
@@ -61,15 +62,8 @@ function groupIcon(name) {
 }
 
 function mapProductRow(r, attrs = []) {
-  const mrp = Number(r.sellmrp || r.actualprice || 0);
-  const dap = Number(r.dap || 0);
-  const nowMs = Date.now();
-  const offerStartMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
-  const offerEndMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
-  const offerWindowActive =
-    (!offerStartMs || Number.isNaN(offerStartMs) || nowMs >= offerStartMs) &&
-    (!offerEndMs || Number.isNaN(offerEndMs) || nowMs <= offerEndMs);
-  const price = offerWindowActive && dap > 0 && dap <= mrp ? dap : mrp;
+  // Same rule as order pricing (lib/productPrice), so the order total matches what the storefront shows.
+  const { mrp, price, offerWindowActive } = sellingPrice(r);
   const originalPrice = mrp > price ? mrp : price;
   const discountPercent =
     originalPrice > price
@@ -309,6 +303,12 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
   const pmid = parseInt(req.query.pmid || req.query.storeid || 0, 10) || 0;
   const minPrice = req.query.minPrice !== undefined && req.query.minPrice !== '' ? Number(req.query.minPrice) : null;
   const maxPrice = req.query.maxPrice !== undefined && req.query.maxPrice !== '' ? Number(req.query.maxPrice) : null;
+  const minDiscount = req.query.minDiscount !== undefined && req.query.minDiscount !== '' ? Number(req.query.minDiscount) : null;
+  const maxDiscount = req.query.maxDiscount !== undefined && req.query.maxDiscount !== '' ? Number(req.query.maxDiscount) : null;
+  const productIds = String(req.query.productIds || '')
+    .split(',')
+    .map((x) => parseInt(x.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0);
   const inStock = String(req.query.inStock || '').toLowerCase() === 'true';
   const brand = String(req.query.brand || '').trim();
   const sortBy = String(req.query.sortBy || 'relevance').toLowerCase();
@@ -349,6 +349,18 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
   if (maxPrice !== null && Number.isFinite(maxPrice)) {
     conds.push('COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) <= @maxPrice');
     params.maxPrice = maxPrice;
+  }
+  if (minDiscount !== null && Number.isFinite(minDiscount)) {
+    conds.push('COALESCE(sp.discountpercentage, 0) >= @minDiscount');
+    params.minDiscount = minDiscount;
+  }
+  if (maxDiscount !== null && Number.isFinite(maxDiscount)) {
+    conds.push('COALESCE(sp.discountpercentage, 0) > 0 AND COALESCE(sp.discountpercentage, 0) <= @maxDiscount');
+    params.maxDiscount = maxDiscount;
+  }
+  if (productIds.length > 0) {
+    conds.push('sp.sprid = ANY(@productIds::bigint[])');
+    params.productIds = productIds;
   }
   if (inStock) {
     conds.push('COALESCE(sp.isoutofstock, false) = false AND COALESCE(sp.stocknet, 1) > 0');

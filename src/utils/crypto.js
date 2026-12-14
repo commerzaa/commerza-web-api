@@ -8,22 +8,22 @@
 const crypto = require('crypto');
 const config = require('../config');
 
-const key = () => crypto.createHash('md5').update(Buffer.from(config.encryptionKey, 'utf8')).digest();
+const key = (customKey) => crypto.createHash('md5').update(Buffer.from(customKey || config.encryptionKey, 'utf8')).digest();
 
-function Encryptword(value) {
+function Encryptword(value, customKey) {
   try {
-    const c = crypto.createCipheriv('des-ede', key(), null); // ECB, PKCS7 padding by default
+    const c = crypto.createCipheriv('des-ede', key(customKey), null); // ECB, PKCS7 padding by default
     let b64 = Buffer.concat([c.update(Buffer.from(String(value), 'utf8')), c.final()]).toString('base64');
     return b64.replace(/\+/g, '_plus_').replace(/ /g, '_space_').replace(/\//g, '_slash_')
       .replace(/%/g, '_modulo_').replace(/~/g, '_tild_').replace(/\./g, '_dot_');
   } catch (e) { return ''; }
 }
 
-function Decryptword(text) {
+function Decryptword(text, customKey) {
   try {
     const b64 = String(text).replace(/_plus_/g, '+').replace(/_space_/g, ' ').replace(/_slash_/g, '/')
       .replace(/_modulo_/g, '%').replace(/_tild_/g, '~').replace(/_dot_/g, '.');
-    const d = crypto.createDecipheriv('des-ede', key(), null);
+    const d = crypto.createDecipheriv('des-ede', key(customKey), null);
     return Buffer.concat([d.update(Buffer.from(b64, 'base64')), d.final()]).toString('utf8');
   } catch (e) { return ''; }
 }
