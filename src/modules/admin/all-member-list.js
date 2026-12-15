@@ -49,7 +49,7 @@ function ensureAllMemberListProc() {
                  row_number() over (order by case when v_asc then m.regdate end asc, case when not v_asc then m.regdate end desc, m.regno desc) rn, count(*) over () cnt
           from member_master m
           left join member_performance p on p.loginid = m.loginid
-          left join member_master s on s.loginid = m.sponserid
+          left join member_master s on (s.loginid = m.sponserid or ((m.sponserid is null or m.sponserid = '') and s.regno = m.introregno))
           where coalesce(m.username, '') <> ''
             and (coalesce($7, '') in ('', 'Manager') or m.active::int = cmz_int($7))
             and (coalesce($19, '') = '' or m.status::int = cmz_int($19))
@@ -67,7 +67,7 @@ function ensureAllMemberListProc() {
           case (f.m).status when false then 'DEACTIVE' when true then 'ACTIVE' end, coalesce((f.p).ppv, 0)::numeric, (f.m).leftid::text, (f.m).rightid::text, (f.m).rootid::text,
           coalesce((f.p).tlbv, 0)::numeric, coalesce((f.p).trbv, 0)::numeric, coalesce((f.p).paidbv, 0)::numeric, (f.m).active, (f.m).emailid::text, (f.m).statename::text, coalesce((f.m).kycstatus, false),
           coalesce(f.s_user, '')::text, to_char(coalesce((f.m).doc, '1900-01-01'), 'DD Mon YYYY'), (f.m).joiningtype, coalesce((f.m).address, '')::text,
-          coalesce((select r.username from member_master r where r.loginid = (f.m).rootid limit 1), 'N/A')::text, f.cnt
+          coalesce((select r.username from member_master r where r.loginid = (f.m).rootid or (((f.m).rootid is null or (f.m).rootid = '') and r.regno = (f.m).parentregno) limit 1), 'N/A')::text, f.cnt
         from f where cmz_adm_page($1, $2, f.rn) order by f.rn;
       end $function$;
     `).catch((err) => {
