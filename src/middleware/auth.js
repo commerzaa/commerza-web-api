@@ -30,7 +30,7 @@ function extract(req) {
 /** False when the token belongs to a session that has been logged out. */
 async function isSessionActive(user) {
   if (!user) return true;
-  if (user.userType === 'customer' && user.lsid !== undefined && user.lsid !== null) {
+  if ((user.userType === 'customer' || user.userType === 'member') && user.lsid !== undefined && user.lsid !== null) {
     const lsid = Number(user.lsid);
     const plid = Number(user.clid !== undefined ? user.clid : user.plid);
     if (!Number.isInteger(lsid) || !Number.isInteger(plid)) return false;

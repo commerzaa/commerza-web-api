@@ -181,6 +181,9 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS payment_reference VARCHAR(120);
     ALTER TABLE dbo.tbl_customerlogin
       ADD COLUMN IF NOT EXISTS referred_member_regno BIGINT;
+    ALTER TABLE dbo.tbl_customerlogin
+      ADD COLUMN IF NOT EXISTS member_regno BIGINT;
+    CREATE INDEX IF NOT EXISTS idx_tbl_customerlogin_member_regno ON dbo.tbl_customerlogin (member_regno);
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS last_emailed_status VARCHAR(40) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_orders
@@ -1422,6 +1425,16 @@ async function _runEnsureCommerzaSchema() {
       ('TOWN_ELITE', 'Town Franchise Elite Multi-Pin', 45000, 15.00, true, 'Multi-pincode Town Hub with Quick Delivery fleet, Trade-Table Meetings & priority district hub support.')
      ON CONFLICT (code) DO NOTHING`
   );
+
+  await db.exec(
+    'affiliate',
+    `
+    ALTER TABLE dbo.member_master
+      ADD COLUMN IF NOT EXISTS is_customer BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE dbo.member_master
+      ADD COLUMN IF NOT EXISTS customer_since TIMESTAMPTZ;
+    `
+  ).catch(() => {});
 
   initialized = true;
 }
