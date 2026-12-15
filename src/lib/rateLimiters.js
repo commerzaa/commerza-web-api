@@ -17,11 +17,13 @@ const makeLimiter = ({ windowMs, limit, message }) =>
     },
   });
 
-const authLimiter = makeLimiter({
-  windowMs: 15 * 60 * 1000,
-  limit: 20,
-  message: 'Too many login or registration attempts. Please try again in 15 minutes.',
-});
+// Disabled 15-minute login/registration rate limiter per request:
+// const authLimiter = makeLimiter({
+//   windowMs: 15 * 60 * 1000,
+//   limit: 20,
+//   message: 'Too many login or registration attempts. Please try again in 15 minutes.',
+// });
+const authLimiter = (_req, _res, next) => next();
 
 const refreshLimiter = makeLimiter({
   windowMs: 10 * 60 * 1000,

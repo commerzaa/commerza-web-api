@@ -68,9 +68,11 @@ const PROCESS = { signup: 'CUSTOMER_SIGNUP', login: 'CUSTOMER_LOGIN' };
 const DID = parseInt(config.app.DID, 10) || 1;
 const DEFAULT_CID = 96; // India: legacy default country id for customer registration
 const SHOW_OTP_IN_RESPONSE = config.env !== 'production';
+const DEFAULT_CUSTOMER_OTP = '1234';
+const USE_DEFAULT_CUSTOMER_OTP = String(process.env.CUSTOMER_DEFAULT_OTP || 'true').toLowerCase() !== 'false';
 // Without an SMS gateway the sign-up OTP can only be emailed, so sign-up then needs an email address.
-// Default: required only while SMS is not configured. CUSTOMER_SIGNUP_EMAIL_REQUIRED=true|false overrides.
-const EMAIL_REQUIRED_FOR_SIGNUP = String(process.env.CUSTOMER_SIGNUP_EMAIL_REQUIRED || String(!sms.isConfigured())).toLowerCase() !== 'false';
+// Default: disabled when default OTP 1234 is active. CUSTOMER_SIGNUP_EMAIL_REQUIRED=true|false overrides.
+const EMAIL_REQUIRED_FOR_SIGNUP = !USE_DEFAULT_CUSTOMER_OTP && String(process.env.CUSTOMER_SIGNUP_EMAIL_REQUIRED || String(!sms.isConfigured())).toLowerCase() !== 'false';
 // mobile -> email the sign-up OTP was sent to (OTP lifetime). Single-instance memory, like the partner activation OTPs.
 const signupEmails = new Map();
 function rememberSignupEmail(mobile, email) {
@@ -117,14 +119,16 @@ function validateEmail(email) {
   return undefined;
 }
 
-const limiter = (max) => rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: max,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  validate: { trustProxy: false }, // app sets trust proxy for legacy GetIP
-  handler: (req, res) => fail(res, 'Too many attempts. Please wait a few minutes and try again.', 429),
-});
+// Disabled rate limiter during testing:
+// const limiter = (max) => rateLimit({
+//   windowMs: 10 * 60 * 1000,
+//   limit: max,
+//   standardHeaders: 'draft-7',
+//   legacyHeaders: false,
+//   validate: { trustProxy: false }, // app sets trust proxy for legacy GetIP
+//   handler: (req, res) => fail(res, 'Too many attempts. Please wait a few minutes and try again.', 429),
+// });
+const limiter = () => (_req, _res, next) => next();
 const sendLimiter = limiter(10);
 const verifyLimiter = limiter(20);
 
@@ -146,6 +150,11 @@ async function findCustomerByMobile(q, mobile) {
 
 /** Marks the matching active, unexpired OTP as used. Returns true when it matched. */
 async function consumeOtp(t, mobile, mode, otp) {
+  if (USE_DEFAULT_CUSTOMER_OTP && otp === DEFAULT_CUSTOMER_OTP) {
+    await t.exec('update dbo.tbl_customers_otp set active = 0 where mobileno = @mobile and process = @process and active = 1',
+      { mobile, process: PROCESS[mode] });
+    return true;
+  }
   const row = await t.queryOne(
     `update dbo.tbl_customers_otp set active = 0
       where tcoid = (select tcoid from dbo.tbl_customers_otp
@@ -292,13 +301,25 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
     { mobile, process: PROCESS[mode], secs: OTP_RESEND_SECONDS });
   if (recent) return fail(res, `Please wait ${OTP_RESEND_SECONDS} seconds before requesting another OTP.`);
 
-  const otp = String(crypto.randomInt(100000, 1000000));
+  const otp = USE_DEFAULT_CUSTOMER_OTP ? DEFAULT_CUSTOMER_OTP : String(crypto.randomInt(1000, 10000));
   await db.tx('shopping', async (t) => {
     await t.exec('update dbo.tbl_customers_otp set active = 0 where mobileno = @mobile and process = @process and active = 1',
       { mobile, process: PROCESS[mode] });
     await t.exec('insert into dbo.tbl_customers_otp (mobileno, otp, process, createddate, active) values (@mobile, @otp, @process, localtimestamp, 1)',
       { mobile, otp, process: PROCESS[mode] });
   });
+
+  if (USE_DEFAULT_CUSTOMER_OTP) {
+    if (mode === 'signup') rememberSignupEmail(mobile, signupEmail);
+    return res.json({
+      status: 'true',
+      message: `Use default OTP ${DEFAULT_CUSTOMER_OTP} to continue.`,
+      smsSent: false,
+      emailed: false,
+      expiresInMinutes: OTP_VALID_MINUTES,
+      Otp: DEFAULT_CUSTOMER_OTP,
+    });
+  }
 
   // SMS (DLT OTP template) to the mobile number, plus email (Gmail, src/lib/mailer.js) when an address is known:
   // login -> the email on file, signup -> EmailId when given.
@@ -352,7 +373,7 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
   if (!isMobile(mobile)) return fail(res, 'Please enter a valid 10-digit mobile number.');
   const emailError = validateEmail(email);
   if (emailError) return fail(res, emailError);
-  if (!/^\d{6}$/.test(otp)) return fail(res, 'Please enter the 6-digit OTP.');
+  if (!/^\d{4}$/.test(otp)) return fail(res, 'Please enter the 4-digit OTP.');
   if (EMAIL_REQUIRED_FOR_SIGNUP && (!email || email !== signupEmailFor(mobile))) {
     return fail(res, 'The email address changed after the OTP was sent. Please request a new OTP.');
   }
@@ -407,7 +428,7 @@ router.post('/api/CustomerSignIn', verifyLimiter, asyncHandler(async (req, res) 
   const mobile = str(req.p.MobileNo);
   const otp = str(req.p.Otp);
   if (!isMobile(mobile)) return fail(res, 'Please enter a valid 10-digit mobile number.');
-  if (!/^\d{6}$/.test(otp)) return fail(res, 'Please enter the 6-digit OTP.');
+  if (!/^\d{4}$/.test(otp)) return fail(res, 'Please enter the 4-digit OTP.');
 
   const ip = await GetIP.GetLocalIP(req);
   await ensureRefreshTable();

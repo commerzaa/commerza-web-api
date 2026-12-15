@@ -50,14 +50,16 @@ function ensureTable() {
   return tableReady;
 }
 
-const limiter = (max) => rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: max,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  validate: { trustProxy: false },
-  handler: (_req, res) => fail(res, 'Too many attempts. Please wait a few minutes and try again.', 429),
-});
+// Disabled rate limiter during testing:
+// const limiter = (max) => rateLimit({
+//   windowMs: 10 * 60 * 1000,
+//   limit: max,
+//   standardHeaders: 'draft-7',
+//   legacyHeaders: false,
+//   validate: { trustProxy: false },
+//   handler: (_req, res) => fail(res, 'Too many attempts. Please wait a few minutes and try again.', 429),
+// });
+const limiter = () => (_req, _res, next) => next();
 
 async function mobileTakenMessage(account, cleanMobile) {
   if (account === 'member') {
