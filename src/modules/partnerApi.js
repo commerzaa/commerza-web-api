@@ -16,9 +16,11 @@ const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const {
-  findAffiliateMember, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
-  memberRegnoForPartner,
+  findAffiliateMember, findMemberByRegno, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
+  memberRegnoForPartner, memberShops, memberAccountLoginState,
 } = require('../lib/memberAccount');
+const DAL_RegistrationOrLogin = require('../lib/member/DAL_RegistrationOrLogin');
+const UtilityClass = require('../lib/member/UtilityClass');
 const {
   getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
@@ -804,75 +806,7 @@ router.post('/api/member/change-partner-password', auth, requireType('member'), 
 }));
 
 
-router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
-  const { email, loginId, password } = req.body || {};
-  const identifier = String(email || loginId || '').trim();
-  if (!identifier || !password) {
-    return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
-  }
-
-  // A member can hold one shop per business type (same affiliate id, a password each): the chosen type picks the shop.
-  const businessType = String(req.body?.businessType || '').trim();
-  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
-            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
-     FROM portal_login pl
-     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-     WHERE ${where}
-     LIMIT 1`;
-  let user = null;
-  const typedMember = businessType ? await findAffiliateMember(identifier) : null;
-  if (typedMember) {
-    const shop = await findPartnerAccount(typedMember, null, businessType);
-    if (!shop || !shop.activated) {
-      return res.status(403).json({
-        status: 'false',
-        code: 'PARTNER_NOT_ACTIVATED',
-        affiliateId: memberLoginId(typedMember),
-        businessType,
-        message: `No ${businessType} shop is registered for ${memberLoginId(typedMember)} yet. Use Register Shop and choose ${businessType}.`,
-      });
-    }
-    user = await db.queryOne(DB, userSql('pl.plid = @plid'), { plid: shop.plid });
-  } else {
-    user = await db.queryOne(
-      DB,
-      userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id'),
-      { id: identifier }
-    );
-  }
-
-  if (!user && await findAffiliateMember(identifier)) {
-    return res.status(403).json({
-      status: 'false',
-      code: 'PARTNER_NOT_ACTIVATED',
-      message: 'No shop registered for this Affiliate ID yet. Use Register Shop to create your partner login.',
-    });
-  }
-
-  if (!user) {
-    return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
-  }
-
-  if (Number(user.isverified || 0) !== 1) {
-    return res.status(403).json({
-      status: 'false',
-      code: 'PARTNER_NOT_ACTIVATED',
-      affiliateId: user.loginid,
-      message: 'Your shop is not registered yet. Use Register Shop (Affiliate ID + email OTP) to set your partner password.',
-    });
-  }
-
-  const enc = Encryptword(password);
-  const valid = user.password === password || (enc && user.password === enc);
-  if (!valid) {
-    return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
-  }
-
-  if (user.active === false) {
-    return res.status(403).json({ status: 'false', message: 'Account is inactive' });
-  }
-
+async function issuePartnerSessionResponse(user, identifier, extra = {}) {
   const session = await createSession({
     userType: 'merchant',
     subjectId: Number(user.plid),
@@ -891,8 +825,9 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
 
   const subState = await getPartnerSubscriptionState(Number(user.pmid || 0));
 
-  res.json({
+  return {
     status: 'true',
+    loginMode: 'partner',
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
@@ -912,7 +847,171 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
       canAddProducts: subState.canAddProducts,
     },
     subscription: subState,
+    ...extra,
+  };
+}
+
+router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { email, loginId, password } = req.body || {};
+  const identifier = String(email || loginId || '').trim();
+  if (!identifier || !password) {
+    return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
+  }
+
+  const businessType = String(req.body?.businessType || '').trim();
+  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role,
+            COALESCE(tt.name, b.business_type) AS business_type
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_package_types tt ON tt.id = b.business_type_id
+     WHERE ${where}`;
+
+  const member = await findAffiliateMember(identifier);
+  const candidatesByPlid = new Map();
+
+  // Gather all partner accounts linked to this member or matching identifier directly.
+  if (member) {
+    const shops = await memberShops(member);
+    if (shops.length > 0) {
+      const plids = shops.map((s) => Number(s.plid)).filter((n) => n > 0);
+      if (plids.length > 0) {
+        const rows = await db.query(DB, `${userSql('pl.plid = ANY(@plids::bigint[])')} ORDER BY pl.plid ASC`, { plids });
+        for (const r of rows) candidatesByPlid.set(Number(r.plid), { ...r, memberRegno: Number(member.regno) });
+      }
+    }
+  }
+  const directRows = await db.query(
+    DB,
+    `${userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id')} ORDER BY pl.plid ASC`,
+    { id: identifier }
+  );
+  for (const r of directRows) {
+    if (!candidatesByPlid.has(Number(r.plid))) {
+      candidatesByPlid.set(Number(r.plid), { ...r, memberRegno: Number(member?.regno || 0) });
+    }
+  }
+
+  const candidates = Array.from(candidatesByPlid.values());
+  const activated = candidates.filter((u) => Number(u.isverified || 0) === 1 && u.active !== false);
+  const enc = Encryptword(password);
+  const matchesPw = (u) => u.password === password || (enc && u.password === enc);
+
+  let matchingShops = activated.filter(matchesPw);
+  if (businessType && matchingShops.length > 1) {
+    const exactType = matchingShops.filter((u) => String(u.business_type || '').toLowerCase() === businessType.toLowerCase());
+    if (exactType.length > 0) matchingShops = exactType;
+  }
+
+  if (matchingShops.length > 0) {
+    const chosen = matchingShops[0];
+    const accountState = member ? await memberAccountLoginState(member) : null;
+    const availableShops = matchingShops.map((u) => ({
+      plid: Number(u.plid),
+      pmid: Number(u.pmid),
+      loginId: u.loginid,
+      companyName: u.companyname || '',
+      businessType: u.business_type || 'Partner Shop',
+    }));
+    const payload = await issuePartnerSessionResponse(chosen, identifier, {
+      accountState,
+      availableShops,
+      requiresShopSelection: availableShops.length > 1,
+    });
+    return res.json(payload);
+  }
+
+  // Fallback: if no activated partner shop matched, verify Member password so users with
+  // pending/approved packages, expired plans, or no plan yet can still sign in and see next steps.
+  if (member) {
+    let memberLogin = null;
+    try {
+      const encMemberPw = UtilityClass.Encryptword(password);
+      memberLogin = await DAL_RegistrationOrLogin.Login_Check(memberLoginId(member), encMemberPw, req.ip || '');
+    } catch {
+      memberLogin = null;
+    }
+    if (memberLogin) {
+      const accountState = await memberAccountLoginState(member);
+      const memberToken = signToken({
+        userType: 'member',
+        plid: Number(memberLogin.Plid || member.regno),
+        pmid: Number(memberLogin.Pmid || 0),
+        smdid: Number(memberLogin.Smdid || 0),
+        loginid: memberLogin.LoginID || memberLoginId(member),
+        username: memberLogin.UserName || member.username || memberLoginId(member),
+        name: memberLogin.Name || [member.fname, member.lname].filter(Boolean).join(' '),
+        cid: Number(memberLogin.Cid || 96),
+        mobile: memberLogin.MOBILE || member.mobile || '',
+        emailid: memberLogin.EMAILID || member.emailid || '',
+      });
+      return res.json({
+        status: 'true',
+        loginMode: 'member_fallback',
+        memberToken,
+        accountState,
+      });
+    }
+  }
+
+  if (candidates.length > 0 && activated.length === 0) {
+    return res.status(401).json({
+      status: 'false',
+      message: 'Invalid password. If you have not set a shop password yet, try your Member password or use Register Shop.',
+    });
+  }
+  return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
+}));
+
+router.get('/api/partner/my-shops', ...guard, asyncHandler(async (req, res) => {
+  const regno = await memberRegnoForPartner(req.user.pmid, req.user.memberRegno);
+  if (!regno) {
+    return res.json({ status: 'true', affiliateId: req.user.userName || '', currentPmid: Number(req.user.pmid), shops: [] });
+  }
+  const member = await findMemberByRegno(regno);
+  if (!member) {
+    return res.json({ status: 'true', affiliateId: '', currentPmid: Number(req.user.pmid), shops: [] });
+  }
+  const shops = (await memberShops(member)).filter((s) => s.activated && s.active !== false);
+  res.json({
+    status: 'true',
+    affiliateId: memberLoginId(member),
+    currentPmid: Number(req.user.pmid),
+    shops: shops.map((s) => ({
+      plid: s.plid,
+      pmid: s.pmid,
+      loginId: s.loginId,
+      companyName: s.companyName,
+      businessType: s.businessType || 'Partner Shop',
+    })),
   });
+}));
+
+router.post('/api/partner/switch-shop', ...guard, asyncHandler(async (req, res) => {
+  const targetPmid = Number(req.body?.pmid || 0);
+  if (!targetPmid) return res.status(400).json({ status: 'false', message: 'Target shop is required' });
+  const regno = await memberRegnoForPartner(req.user.pmid, req.user.memberRegno);
+  if (!regno) return res.status(403).json({ status: 'false', message: 'No member linked to switch shops' });
+  const member = await findMemberByRegno(regno);
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const shops = await memberShops(member);
+  const target = shops.find((s) => Number(s.pmid) === targetPmid && s.activated && s.active !== false);
+  if (!target) return res.status(404).json({ status: 'false', message: 'Shop not found or not activated' });
+
+  const user = await db.queryOne(
+    DB,
+    `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE pl.plid = @plid LIMIT 1`,
+    { plid: target.plid }
+  );
+  if (!user) return res.status(404).json({ status: 'false', message: 'Shop login not found' });
+  user.memberRegno = regno;
+  res.json(await issuePartnerSessionResponse(user, user.loginid));
 }));
 
 router.post('/api/partner/refresh', refreshLimiter, asyncHandler(async (req, res) => {

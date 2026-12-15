@@ -14,6 +14,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const { Encryptword } = require('../utils/crypto');
+const { memberRequests } = require('./businessPackages');
 
 const DB = 'shopping';
 
@@ -324,6 +325,33 @@ async function memberRegnoForPartner(pmid, sessionRegno = 0) {
   return Number(m?.regno || 0);
 }
 
+/**
+ * Full login-time snapshot of a member's eligibility, shops (activated & pending setup),
+ * and business packages (active, pending admin approval, expired).
+ */
+async function memberAccountLoginState(m) {
+  if (!m) return null;
+  const [eligibility, shops, requests] = await Promise.all([
+    evaluateMemberEligibility(m),
+    memberShops(m),
+    memberRequests(Number(m.regno)),
+  ]);
+  const activatedShops = shops.filter((s) => s.activated && s.active !== false);
+  const pendingActivationShops = shops.filter((s) => !s.activated);
+  const pendingApproval = requests.filter((r) => r.status === 'pending');
+  const activePackages = requests.filter((r) => r.active);
+  const expiredPackages = requests.filter((r) => r.status === 'approved' && !r.active);
+  return {
+    affiliateId: memberLoginId(m),
+    eligibility,
+    activatedShops,
+    pendingActivationShops,
+    pendingApproval,
+    activePackages,
+    expiredPackages,
+  };
+}
+
 module.exports = {
   findAffiliateMember,
   findMemberByRegno,
@@ -335,4 +363,5 @@ module.exports = {
   memberShops,
   ensureShopSchema,
   memberRegnoForPartner,
+  memberAccountLoginState,
 };
