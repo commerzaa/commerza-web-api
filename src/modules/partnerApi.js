@@ -16,9 +16,11 @@ const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const {
-  findAffiliateMember, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
-  memberRegnoForPartner,
+  findAffiliateMember, findMemberByRegno, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
+  memberRegnoForPartner, memberShops, memberAccountLoginState,
 } = require('../lib/memberAccount');
+const DAL_RegistrationOrLogin = require('../lib/member/DAL_RegistrationOrLogin');
+const UtilityClass = require('../lib/member/UtilityClass');
 const {
   getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
@@ -39,6 +41,7 @@ const orderEmails = require('../lib/orderEmails');
 
 const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkListings');
 const { readProductFile, suggestCategory } = require('../lib/productFileImport');
+const sharePoints = require('../lib/sharePoints');
 const router = express.Router();
 const DB = 'shopping';
 // partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
@@ -195,7 +198,18 @@ async function getPartnerSubscriptionState(pmid) {
     'SELECT is_profile_completed, kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1',
     { pmid }
   ).catch(() => null);
-  const shopCompleted = Boolean(sdRow?.is_profile_completed);
+  // Registered = the Shop Profile was saved once, or Register Shop already gave the shop its essentials
+  // (name, mobile, address, pincode). Only an incomplete shop is asked to finish its registration.
+  const shopBasics = sdRow?.is_profile_completed ? null : await db.queryOne(
+    DB,
+    `SELECT 1 AS ok FROM portal_master
+      WHERE pmid = @pmid
+        AND COALESCE(TRIM(companyname), '') <> '' AND COALESCE(TRIM(mobileno), '') <> ''
+        AND COALESCE(TRIM(address), '') <> '' AND COALESCE(TRIM(pincode), '') ~ '^[0-9]{6}$'
+      LIMIT 1`,
+    { pmid }
+  ).catch(() => null);
+  const shopCompleted = Boolean(sdRow?.is_profile_completed || shopBasics);
 
   if (!kycApproved) {
     if (sdRow?.kyc_all_status === 'APPROVED') {
@@ -792,75 +806,7 @@ router.post('/api/member/change-partner-password', auth, requireType('member'), 
 }));
 
 
-router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
-  const { email, loginId, password } = req.body || {};
-  const identifier = String(email || loginId || '').trim();
-  if (!identifier || !password) {
-    return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
-  }
-
-  // A member can hold one shop per business type (same affiliate id, a password each): the chosen type picks the shop.
-  const businessType = String(req.body?.businessType || '').trim();
-  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
-            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
-     FROM portal_login pl
-     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-     WHERE ${where}
-     LIMIT 1`;
-  let user = null;
-  const typedMember = businessType ? await findAffiliateMember(identifier) : null;
-  if (typedMember) {
-    const shop = await findPartnerAccount(typedMember, null, businessType);
-    if (!shop || !shop.activated) {
-      return res.status(403).json({
-        status: 'false',
-        code: 'PARTNER_NOT_ACTIVATED',
-        affiliateId: memberLoginId(typedMember),
-        businessType,
-        message: `No ${businessType} shop is registered for ${memberLoginId(typedMember)} yet. Use Register Shop and choose ${businessType}.`,
-      });
-    }
-    user = await db.queryOne(DB, userSql('pl.plid = @plid'), { plid: shop.plid });
-  } else {
-    user = await db.queryOne(
-      DB,
-      userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id'),
-      { id: identifier }
-    );
-  }
-
-  if (!user && await findAffiliateMember(identifier)) {
-    return res.status(403).json({
-      status: 'false',
-      code: 'PARTNER_NOT_ACTIVATED',
-      message: 'No shop registered for this Affiliate ID yet. Use Register Shop to create your partner login.',
-    });
-  }
-
-  if (!user) {
-    return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
-  }
-
-  if (Number(user.isverified || 0) !== 1) {
-    return res.status(403).json({
-      status: 'false',
-      code: 'PARTNER_NOT_ACTIVATED',
-      affiliateId: user.loginid,
-      message: 'Your shop is not registered yet. Use Register Shop (Affiliate ID + email OTP) to set your partner password.',
-    });
-  }
-
-  const enc = Encryptword(password);
-  const valid = user.password === password || (enc && user.password === enc);
-  if (!valid) {
-    return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
-  }
-
-  if (user.active === false) {
-    return res.status(403).json({ status: 'false', message: 'Account is inactive' });
-  }
-
+async function issuePartnerSessionResponse(user, identifier, extra = {}) {
   const session = await createSession({
     userType: 'merchant',
     subjectId: Number(user.plid),
@@ -879,8 +825,9 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
 
   const subState = await getPartnerSubscriptionState(Number(user.pmid || 0));
 
-  res.json({
+  return {
     status: 'true',
+    loginMode: 'partner',
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
@@ -900,7 +847,171 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
       canAddProducts: subState.canAddProducts,
     },
     subscription: subState,
+    ...extra,
+  };
+}
+
+router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { email, loginId, password } = req.body || {};
+  const identifier = String(email || loginId || '').trim();
+  if (!identifier || !password) {
+    return res.status(400).json({ status: 'false', message: 'Email/Login ID and password are required' });
+  }
+
+  const businessType = String(req.body?.businessType || '').trim();
+  const userSql = (where) => `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role,
+            COALESCE(tt.name, b.business_type) AS business_type
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_package_types tt ON tt.id = b.business_type_id
+     WHERE ${where}`;
+
+  const member = await findAffiliateMember(identifier);
+  const candidatesByPlid = new Map();
+
+  // Gather all partner accounts linked to this member or matching identifier directly.
+  if (member) {
+    const shops = await memberShops(member);
+    if (shops.length > 0) {
+      const plids = shops.map((s) => Number(s.plid)).filter((n) => n > 0);
+      if (plids.length > 0) {
+        const rows = await db.query(DB, `${userSql('pl.plid = ANY(@plids::bigint[])')} ORDER BY pl.plid ASC`, { plids });
+        for (const r of rows) candidatesByPlid.set(Number(r.plid), { ...r, memberRegno: Number(member.regno) });
+      }
+    }
+  }
+  const directRows = await db.query(
+    DB,
+    `${userSql('lower(pl.loginid) = lower(@id) OR lower(pl.emailid) = lower(@id) OR pl.phone = @id')} ORDER BY pl.plid ASC`,
+    { id: identifier }
+  );
+  for (const r of directRows) {
+    if (!candidatesByPlid.has(Number(r.plid))) {
+      candidatesByPlid.set(Number(r.plid), { ...r, memberRegno: Number(member?.regno || 0) });
+    }
+  }
+
+  const candidates = Array.from(candidatesByPlid.values());
+  const activated = candidates.filter((u) => Number(u.isverified || 0) === 1 && u.active !== false);
+  const enc = Encryptword(password);
+  const matchesPw = (u) => u.password === password || (enc && u.password === enc);
+
+  let matchingShops = activated.filter(matchesPw);
+  if (businessType && matchingShops.length > 1) {
+    const exactType = matchingShops.filter((u) => String(u.business_type || '').toLowerCase() === businessType.toLowerCase());
+    if (exactType.length > 0) matchingShops = exactType;
+  }
+
+  if (matchingShops.length > 0) {
+    const chosen = matchingShops[0];
+    const accountState = member ? await memberAccountLoginState(member) : null;
+    const availableShops = matchingShops.map((u) => ({
+      plid: Number(u.plid),
+      pmid: Number(u.pmid),
+      loginId: u.loginid,
+      companyName: u.companyname || '',
+      businessType: u.business_type || 'Partner Shop',
+    }));
+    const payload = await issuePartnerSessionResponse(chosen, identifier, {
+      accountState,
+      availableShops,
+      requiresShopSelection: availableShops.length > 1,
+    });
+    return res.json(payload);
+  }
+
+  // Fallback: if no activated partner shop matched, verify Member password so users with
+  // pending/approved packages, expired plans, or no plan yet can still sign in and see next steps.
+  if (member) {
+    let memberLogin = null;
+    try {
+      const encMemberPw = UtilityClass.Encryptword(password);
+      memberLogin = await DAL_RegistrationOrLogin.Login_Check(memberLoginId(member), encMemberPw, req.ip || '');
+    } catch {
+      memberLogin = null;
+    }
+    if (memberLogin) {
+      const accountState = await memberAccountLoginState(member);
+      const memberToken = signToken({
+        userType: 'member',
+        plid: Number(memberLogin.Plid || member.regno),
+        pmid: Number(memberLogin.Pmid || 0),
+        smdid: Number(memberLogin.Smdid || 0),
+        loginid: memberLogin.LoginID || memberLoginId(member),
+        username: memberLogin.UserName || member.username || memberLoginId(member),
+        name: memberLogin.Name || [member.fname, member.lname].filter(Boolean).join(' '),
+        cid: Number(memberLogin.Cid || 96),
+        mobile: memberLogin.MOBILE || member.mobile || '',
+        emailid: memberLogin.EMAILID || member.emailid || '',
+      });
+      return res.json({
+        status: 'true',
+        loginMode: 'member_fallback',
+        memberToken,
+        accountState,
+      });
+    }
+  }
+
+  if (candidates.length > 0 && activated.length === 0) {
+    return res.status(401).json({
+      status: 'false',
+      message: 'Invalid password. If you have not set a shop password yet, try your Member password or use Register Shop.',
+    });
+  }
+  return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
+}));
+
+router.get('/api/partner/my-shops', ...guard, asyncHandler(async (req, res) => {
+  const regno = await memberRegnoForPartner(req.user.pmid, req.user.memberRegno);
+  if (!regno) {
+    return res.json({ status: 'true', affiliateId: req.user.userName || '', currentPmid: Number(req.user.pmid), shops: [] });
+  }
+  const member = await findMemberByRegno(regno);
+  if (!member) {
+    return res.json({ status: 'true', affiliateId: '', currentPmid: Number(req.user.pmid), shops: [] });
+  }
+  const shops = (await memberShops(member)).filter((s) => s.activated && s.active !== false);
+  res.json({
+    status: 'true',
+    affiliateId: memberLoginId(member),
+    currentPmid: Number(req.user.pmid),
+    shops: shops.map((s) => ({
+      plid: s.plid,
+      pmid: s.pmid,
+      loginId: s.loginId,
+      companyName: s.companyName,
+      businessType: s.businessType || 'Partner Shop',
+    })),
   });
+}));
+
+router.post('/api/partner/switch-shop', ...guard, asyncHandler(async (req, res) => {
+  const targetPmid = Number(req.body?.pmid || 0);
+  if (!targetPmid) return res.status(400).json({ status: 'false', message: 'Target shop is required' });
+  const regno = await memberRegnoForPartner(req.user.pmid, req.user.memberRegno);
+  if (!regno) return res.status(403).json({ status: 'false', message: 'No member linked to switch shops' });
+  const member = await findMemberByRegno(regno);
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const shops = await memberShops(member);
+  const target = shops.find((s) => Number(s.pmid) === targetPmid && s.activated && s.active !== false);
+  if (!target) return res.status(404).json({ status: 'false', message: 'Shop not found or not activated' });
+
+  const user = await db.queryOne(
+    DB,
+    `SELECT pl.plid, pl.pmid, pl.loginid, pl.password, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname, 'owner'::text AS role
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE pl.plid = @plid LIMIT 1`,
+    { plid: target.plid }
+  );
+  if (!user) return res.status(404).json({ status: 'false', message: 'Shop login not found' });
+  user.memberRegno = regno;
+  res.json(await issuePartnerSessionResponse(user, user.loginid));
 }));
 
 router.post('/api/partner/refresh', refreshLimiter, asyncHandler(async (req, res) => {
@@ -2098,6 +2209,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(pm_meta.model_name, '') AS model_name,
             COALESCE(pm_meta.model_number, '') AS model_number,
             COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
+            COALESCE(pm_meta.cashback_points, 0)::float AS cashback_points,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -2182,6 +2294,10 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   }
   const discountPct = mrp > 0 && price <= mrp ? Number((((mrp - price) / mrp) * 100).toFixed(2)) : 0;
   const imagesStr = buildImagesString(v.thumbnailUrl, v.galleryImages, v.productImages);
+  // Optional, 0 when left empty; must be a number when given.
+  const cashbackPoints = sharePoints.parseCashbackPoints(v.cashbackPoints, {
+    label: `Variant ${index + 1}: cashback points`,
+  });
 
   await t.query(
     `INSERT INTO ims_subproduct (
@@ -2233,9 +2349,11 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   await t.query(
     `INSERT INTO commerza_product_meta (
        sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
-       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box
+       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
+       cashback_points
      )
-     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box)`,
+     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
+       @cashbackPoints)`,
     {
       sprid: nextSprid,
       pmid,
@@ -2255,6 +2373,7 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       modelName: String(v.modelName || ''),
       modelNo: String(v.modelNumber || ''),
       box: String(v.whatsInBox || ''),
+      cashbackPoints,
     }
   );
 
@@ -2340,6 +2459,12 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
 
   if (!b.productTitle || variantsInput.some((v) => v.sellMrp === undefined || (v.sellingPrice === undefined && v.discountValue === undefined))) {
     return res.status(400).json({ status: 'false', message: 'productTitle and variant sellMrp / sellingPrice (or discountValue) are required' });
+  }
+  // Cashback points are optional; refuse anything that is not a number before saving.
+  try {
+    variantsInput.forEach((v, i) => sharePoints.parseCashbackPoints(v.cashbackPoints, { label: `Variant ${i + 1}: cashback points` }));
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
   }
 
   // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
@@ -2746,6 +2871,12 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
     return res.status(403).json({ status: 'false', code: 'PLAN_LIMIT_REACHED', message: 'Plan variant limit reached.' });
   }
 
+  try {
+    sharePoints.parseCashbackPoints(v.cashbackPoints);
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
+  }
+
   const master = await db.queryOne(DB, 'SELECT * FROM ims_masterproduct WHERE mprid = @mprid AND companyid = @pmid', { mprid, pmid });
   if (!master) return res.status(404).json({ status: 'false', message: 'Master product not found' });
 
@@ -2782,6 +2913,14 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     { sprid, pmid }
   );
   if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
+
+  // Not sent (or empty) keeps the stored cashback points.
+  let cashbackPoints;
+  try {
+    cashbackPoints = sharePoints.parseCashbackPoints(b.cashbackPoints, { emptyAs: null });
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
+  }
 
   const validUnit = b.unit !== undefined ? await resolveValidUnit(b.catid ?? existing.catid, b.unit) : null;
   const validSize = b.size !== undefined ? await resolveValidSize(b.catid ?? existing.catid, b.size) : null;
@@ -2885,9 +3024,10 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       `INSERT INTO commerza_product_meta (
          sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
          manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-         updated_at
+         cashback_points, updated_at
        )
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box, NOW())
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
+         COALESCE(@cashbackPoints::numeric, 0), NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
@@ -2903,6 +3043,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
          model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
          whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
+         cashback_points = COALESCE(@cashbackPoints::numeric, commerza_product_meta.cashback_points),
          reject_remark = '',
          updated_at = NOW()`,
       {
@@ -2922,6 +3063,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         modelName: b.modelName ?? '',
         modelNo: b.modelNumber ?? '',
         box: b.whatsInBox ?? '',
+        cashbackPoints,
       }
     );
   });
@@ -2993,6 +3135,14 @@ router.delete('/api/partner/products/:sprid', ...guard, asyncHandler(async (req,
 }));
 
 // ---- Partner Special Offer Products --------------------------------------------------------
+// Seller's share code for product links (Product List share icon) and the cashback points earned through them.
+router.get('/api/partner/share-points', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const points = await sharePoints.partnerSharePoints(pmid, { limit: req.query.limit });
+  res.json({ status: 'true', shareCode: sharePoints.makePartnerShareCode(pmid), storefrontUrl: sharePoints.storefrontBaseUrl(), ...points });
+}));
+
 router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -3247,6 +3397,10 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     return res.status(400).json({ status: 'false', message: 'Order items are required' });
   }
 
+  // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
+  const sharersBySprid = await sharePoints.shareRefsFromItems(items)
+    .catch((e) => { console.error('shareRefsFromItems:', e.message); return new Map(); });
+
   const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
   const createdOrders = [];
   let idx = 0;
@@ -3318,6 +3472,10 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
          VALUES (@clid, @orderId, @member, @amount, 'pending') ON CONFLICT (order_id) DO NOTHING`,
         { clid: customerClid, orderId: row.id, member: referralMemberRegno, amount: Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) });
+    }
+    if (row && sharersBySprid.size > 0) {
+      await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
+        .catch((e) => console.error('recordOrderSharePoints:', e.message));
     }
     if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
       await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
@@ -3770,9 +3928,6 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     { id, pmid, method }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  if (status === 'delivered' && ['paid', 'cod_paid'].includes(String(updatedOrder.payment_status || '').toLowerCase())) {
-    await require('../lib/referralCashback').settleReferralCashback(id);
-  }
   if (method === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
@@ -3800,6 +3955,8 @@ router.patch('/api/partner/orders/:id/payment', ...guard, requireApprovedSubscri
       message: exists.fulfillment_status === 'cancelled' ? 'This order is cancelled' : `Payment is already ${exists.payment_status}`,
     });
   }
+  // An order delivered before its payment was confirmed settles its cashback now.
+  await require('../lib/referralCashback').settleReferralCashback(id);
   res.json({ status: 'true', message: 'Payment marked as received', paymentStatus: 'paid' });
 }));
 
@@ -3824,6 +3981,11 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
     { id, pmid, status }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  // Delivered: credit the referral cashback and share CP once the order is also paid (settle checks that).
+  // Cancelled: pending share CP is reversed.
+  if (status === 'delivered' || status === 'cancelled') {
+    await require('../lib/referralCashback').settleReferralCashback(id);
+  }
   if (status === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
   if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
   orderEmails.notifyOrderStatus(id, status);

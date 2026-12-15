@@ -5,6 +5,9 @@ const { ensureCommerzaSchema } = require('./commerzaSchema');
 /** Credit referral cashback once only after a customer order is delivered and payment is settled. */
 async function settleReferralCashback(orderId) {
   await ensureCommerzaSchema();
+  // Every caller runs this when an order becomes delivered / paid, so share-link cashback points settle here too.
+  await require('./sharePoints').settleOrderSharePoints(orderId)
+    .catch((e) => console.error('settleOrderSharePoints:', e.message));
   await db.tx('shopping', async (t) => {
     const order = await t.queryOne(
       `SELECT id, customer_clid, referral_member_regno, subtotal, payment_status, fulfillment_status

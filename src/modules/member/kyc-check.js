@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
-const { queryOne, proc, procOne } = require('../../db');
+const { queryOne, exec, proc, procOne } = require('../../db');
 const { mapRow } = require('../../utils/shape');
 const config = require('../../config');
 const { auth, requireType } = require('../../middleware/auth');
@@ -121,6 +121,18 @@ const getAccessToken = async () => {
   const r = await queryOne(DB, 'SELECT access_token FROM tbl_getaccesstoken WHERE status=1 AND active=1 LIMIT 1');
   return r ? r.access_token : null;
 };
+
+/**
+ * Create the member's tbl_member_kyc_details row if it is missing.
+ * usp_member_kyc_details (and older callers) insert MAX(mkdid)+1 themselves without moving the mkdid identity, so the identity
+ * can fall behind and cmz_ensure_kyc_row then fails with a duplicate pk_tbl_member_kyc_details. Bring it up to MAX first.
+ */
+async function ensureKycRow(plid) {
+  if (await queryOne(DB, 'SELECT 1 AS v FROM dbo.tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid })) return;
+  await queryOne(DB, `SELECT setval(pg_get_serial_sequence('dbo.tbl_member_kyc_details', 'mkdid'),
+                                    GREATEST((SELECT COALESCE(MAX(mkdid), 0) FROM dbo.tbl_member_kyc_details), 1)) AS v`);
+  await proc(DB, 'cmz_ensure_kyc_row', { p_regno: plid });
+}
 
 // route-config: referral/kyc -> Index (id optional)
 // auth
@@ -280,7 +292,7 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   const fail = (message) => res.status(400).json({ status: 'false', message });
 
   if (!['1', '2', '3', '4'].includes(MODE)) return fail('Unknown KYC document type.');
-  await proc(DB, 'cmz_ensure_kyc_row', { p_regno: Plid });
+  await ensureKycRow(Plid);
   const cur = await queryOne(DB, 'SELECT * FROM tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid: Plid });
   // [status, image, optional second image]. Each document needs ONE photo; a second (back) photo is still stored if sent,
   // but is not required (PAN / bank second-image columns come from kyc_back_images.sql).
@@ -315,7 +327,10 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
     IFSC = IFSC.trim().toUpperCase();
     if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(IFSC)) return fail('Enter a valid IFSC: 4 letters, then 0, then 6 letters or digits (e.g. SBIN0001234).');
     if (!/^\d{9,18}$/.test(AccountNo)) return fail('Enter a 9 to 18 digit account number.');
-    for (const v of [Accountholdername, bankname, branchname]) if (!v.trim() || v.length > 100) return fail('Fill in all the bank details.');
+    for (const [v, label] of [[Accountholdername, 'Account Holder Name'], [bankname, 'Bank Name'], [branchname, 'Branch Name']]) {
+      if (!v.trim()) return fail(`Enter the ${label}.`);
+      if (v.length > 100) return fail(`${label} must be 100 characters or less.`);
+    }
   }
   for (const f of [FileUploader, FileUploaderBack]) if (f !== null && kycImageExt(f.buffer) === null) return fail('Upload a JPG or PNG image.');
 
@@ -365,6 +380,65 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
     sessionStore.set(req, 'TempData.Success', result);
   }
   return res.json({ redirect: '/member/KYCCheck/Index', TempData }); // RedirectToAction("Index", "KYCCheck")
+}));
+
+// ----- GST (optional) -----
+// Kept in its own columns and never passed to usp_member_kyc_details, so it plays no part in the KYC status or approval.
+let gstColumnsReady = null;
+function ensureGstColumns() {
+  if (!gstColumnsReady) {
+    gstColumnsReady = exec(DB, `
+      ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstno VARCHAR(15);
+      ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstimg VARCHAR(200);
+    `).catch((e) => { gstColumnsReady = null; throw e; });
+  }
+  return gstColumnsReady;
+}
+
+const GSTIN_RE = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const GST_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+/** Format plus the 15th-character checksum, so a mistyped GSTIN is caught. */
+function isValidGstin(g) {
+  if (!GSTIN_RE.test(g)) return false;
+  let sum = 0;
+  for (let i = 0; i < 14; i += 1) {
+    const p = GST_CHARS.indexOf(g[i]) * (i % 2 === 0 ? 1 : 2);
+    sum += Math.floor(p / 36) + (p % 36);
+  }
+  return GST_CHARS[(36 - (sum % 36)) % 36] === g[14];
+}
+
+// auth. multipart: GstNo (blank = remove the GST details), optional FileUploader (GST certificate, JPG / PNG)
+router.post('/member/KYCCheck/SaveGST', auth, requireType('member'), uploadKyc, asyncHandler(async (req, res) => {
+  req.p = paramsMw.build(req);
+  const fail = (message) => res.status(400).json({ status: 'false', message });
+  const Plid = Number(req.user.plid);
+  const gst = str(req.p.GstNo).toUpperCase().replace(/\s+/g, '');
+  const file = (req.files || []).find((f) => f.fieldname.toLowerCase() === 'fileuploader' && f.size > 0) || null;
+
+  if (gst && !GSTIN_RE.test(gst)) return fail('Enter a valid 15-character GSTIN, e.g. 32ABCDE1234F1Z9.');
+  if (gst && !isValidGstin(gst)) return fail('This GSTIN is not valid: its last character does not match. Copy the number exactly from your GST certificate.');
+  if (!gst && file) return fail('Enter the GST number for this certificate.');
+  if (file && kycImageExt(file.buffer) === null) return fail('Upload a JPG or PNG image.');
+
+  await ensureGstColumns();
+  await ensureKycRow(Plid);
+
+  let img = null;
+  if (file) {
+    const saveDir = path.join(config.uploadDir, str((config.app && config.app.KYC_Images) || 'KYC_Images'));
+    img = Plid + '_gst_' + crypto.randomBytes(16).toString('hex') + kycImageExt(file.buffer);
+    fs.mkdirSync(saveDir, { recursive: true });
+    fs.writeFileSync(path.join(saveDir, img), file.buffer);
+  }
+  await exec(DB,
+    `UPDATE dbo.tbl_member_kyc_details
+        SET gstno = NULLIF(@gst::text, ''),
+            gstimg = CASE WHEN @gst::text = '' THEN NULL ELSE COALESCE(@img::text, gstimg) END,
+            updateddate = NOW()
+      WHERE regno = @plid`,
+    { gst, img, plid: Plid });
+  return res.json({ status: 'true', message: gst ? 'GST details saved.' : 'GST details removed.', gstNo: gst });
 }));
 
 // auth (legacy had no session check; the PAN usage check belongs to the member KYC form)

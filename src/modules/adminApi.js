@@ -2763,6 +2763,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.allstatus, k.idfruntimgno, k.pcidno, k.bankname, k.accountno, k.ifsccode,
             k.accountholdername, k.branchname, k.photoimage, k.fruntimg, k.backimg, k.pancardimg, k.bankimg,
             to_jsonb(k) ->> 'pancardbackimg' AS pancardbackimg, to_jsonb(k) ->> 'bankbackimg' AS bankbackimg,
+            to_jsonb(k) ->> 'gstno' AS gstno, to_jsonb(k) ->> 'gstimg' AS gstimg,
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
@@ -2806,6 +2807,8 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
       pancardbackimg: r.pancardbackimg || '',
       bankimg: r.bankimg || '',
       bankbackimg: r.bankbackimg || '',
+      gstno: r.gstno || '',
+      gstimg: r.gstimg || '',
       kyc_status: status,
       remark: r.remark || '',
       created_at: r.doc || null,
@@ -2824,7 +2827,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
       if (['PENDING', 'APPROVED', 'REJECTED'].includes(kycStatus) && item.kyc_status !== kycStatus) return false;
       if (search) {
         const q = search.toLowerCase();
-        return [item.loginid, item.fullname, item.mobile, item.emailid, item.panno, item.kycidnumber]
+        return [item.loginid, item.fullname, item.mobile, item.emailid, item.panno, item.kycidnumber, item.gstno]
           .some((v) => String(v || '').toLowerCase().includes(q));
       }
       return true;
