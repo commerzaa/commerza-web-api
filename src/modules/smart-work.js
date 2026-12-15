@@ -2,7 +2,7 @@
 const express = require('express');
 const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
-const { proc, queryOne } = require('../db');
+const { proc, query, queryOne } = require('../db');
 const { mapRows, netDate } = require('../utils/shape');
 const UtilityClass = require('../lib/UtilityClass');
 
@@ -43,7 +43,49 @@ router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
   }
   // legacy CommandTimeout = 10000s
   const rows = await proc('affiliate', 'Usp_CreateTreeView', { regno: RegNo, maxlevel: 3 });
-  res.json(mapRows(rows, TREE_PROPS));
+  const mapped = mapRows(rows, TREE_PROPS);
+  const regnos = [...new Set(mapped.map((r) => Number(r.regNo || 0)).filter((n) => n > 0))];
+  if (regnos.length > 0) {
+    const [mmRows, bizPkgRows, cpRows, qrRows] = await Promise.all([
+      query(
+        'affiliate',
+        'SELECT regno, COALESCE(kid, 0) AS kid, COALESCE(kitprice, 0) AS kitprice FROM dbo.member_master WHERE regno = ANY(@ids::bigint[])',
+        { ids: regnos }
+      ).catch(() => []),
+      query(
+        'shopping',
+        "SELECT DISTINCT member_regno AS regno FROM dbo.commerza_member_package_requests WHERE member_regno = ANY(@ids::bigint[]) AND lower(COALESCE(status, '')) = 'approved'",
+        { ids: regnos }
+      ).catch(() => []),
+      query(
+        'affiliate',
+        'SELECT regno, COALESCE(amount, 0) AS amount FROM dbo.cppoint WHERE regno = ANY(@ids::bigint[]) AND COALESCE(amount, 0) > 0',
+        { ids: regnos }
+      ).catch(() => []),
+      query(
+        'shopping',
+        "SELECT DISTINCT customer_regno AS regno FROM dbo.commerza_qr_cashback_requests WHERE customer_regno = ANY(@ids::bigint[]) AND status = 'Approved'",
+        { ids: regnos }
+      ).catch(() => []),
+    ]);
+    const pkgSet = new Set([
+      ...mmRows.filter((r) => Number(r.kid || 0) > 0 || Number(r.kitprice || 0) > 0).map((r) => Number(r.regno)),
+      ...bizPkgRows.map((r) => Number(r.regno)),
+    ]);
+    const cbSet = new Set([
+      ...cpRows.map((r) => Number(r.regno)),
+      ...qrRows.map((r) => Number(r.regno)),
+    ]);
+    for (const node of mapped) {
+      const id = Number(node.regNo || 0);
+      const hasPackage = pkgSet.has(id);
+      const hasCashback = cbSet.has(id);
+      node.hasPackage = hasPackage;
+      node.hasCashback = hasCashback;
+      node.activationType = hasPackage ? 'package' : hasCashback ? 'cashback' : 'free';
+    }
+  }
+  res.json(mapped);
 }));
 
 // auth
