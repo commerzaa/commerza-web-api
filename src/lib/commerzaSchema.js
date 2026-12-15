@@ -119,6 +119,36 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS model_number VARCHAR(120) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS whats_in_box TEXT NOT NULL DEFAULT '';
+    -- Cashback points (CP) per unit: earned by the customer whose share link brought the buyer.
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS cashback_points NUMERIC(12,2) NOT NULL DEFAULT 0;
+
+    -- One row per (order, variant) bought through the seller's share link (partner Product List). Pending until the
+    -- order is delivered and paid, then credited; the seller's balance is the sum of credited rows.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_share_points (
+      id SERIAL PRIMARY KEY,
+      sharer_pmid BIGINT,
+      buyer_clid BIGINT,
+      order_id INTEGER NOT NULL REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+      sprid BIGINT NOT NULL,
+      product_title VARCHAR(300) NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 1,
+      points_per_unit NUMERIC(12,2) NOT NULL DEFAULT 0,
+      points NUMERIC(12,2) NOT NULL CHECK (points >= 0),
+      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','credited','reversed')),
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      credited_at TIMESTAMP,
+      UNIQUE (order_id, sprid)
+    );
+    -- An earlier version of the table (customer sharers) had sharer_clid NOT NULL and no sharer_pmid.
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS sharer_pmid BIGINT;
+    DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
+                   AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid') THEN
+        ALTER TABLE dbo.commerza_share_points ALTER COLUMN sharer_clid DROP NOT NULL;
+      END IF;
+    END $$;
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_partner ON dbo.commerza_share_points (sharer_pmid, status);
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_latitude DOUBLE PRECISION;
     ALTER TABLE dbo.commerza_orders

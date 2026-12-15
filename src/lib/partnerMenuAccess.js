@@ -42,6 +42,8 @@ const RULES = [
     read: ['cashback.config', 'cashback.cp_request', 'cashback.cp_request_list', 'cashback.transfer', 'cashback.statement', 'cashback.qr', 'cashback.qr_requests'],
     write: ['cashback.config', 'cashback.cp_request', 'cashback.transfer', 'cashback.qr', 'cashback.qr_requests'],
   },
+  // Share CP Points page; the Product List also reads the seller's share code from it for its Copy link button.
+  { prefix: '/api/partner/share-points', read: ['cashback.share_points', 'products.list'], write: [] },
   // Bulk requests: any seller sends them (Add Product section 3, Bulk Requests); the approved list is for Bulk Sellers.
   { prefix: '/api/partner/bulk', read: ['products.add', 'products.bulk'], write: ['products.add', 'products.bulk'] },
   // Bulk Product List: Bulk Sellers see everyone's approved list; a seller sees its own approved bulk products.

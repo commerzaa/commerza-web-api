@@ -46,7 +46,8 @@ BEGIN
   END IF;
 
   IF NOT EXISTS (SELECT 1 FROM dbo.tbl_member_kyc_details k WHERE k.regno = v_regno) THEN
-    SELECT COALESCE(MAX(mkdid), 0) + 1 INTO v_mkdid FROM dbo.tbl_member_kyc_details;
+    -- take the id from the mkdid identity (MAX+1 left the identity behind, so later identity inserts hit a duplicate key)
+    v_mkdid := nextval(pg_get_serial_sequence('dbo.tbl_member_kyc_details', 'mkdid'));
     INSERT INTO dbo.tbl_member_kyc_details (
       mkdid, regno, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, createdate, updateddate
     ) VALUES (

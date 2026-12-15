@@ -70,7 +70,7 @@ async function evaluateMemberEligibility(m) {
     ['City', Boolean(String(m.cityname || '').trim())],
     ['State', Boolean(String(m.statename || '').trim())],
     ['Pin Code', Boolean(String(m.pincode || '').trim())],
-    ['Date of Birth', Boolean(m.dob)],
+    // Date of Birth is optional (not needed to buy a business package or get a partner login)
   ];
   const filled = checks.filter(([, ok]) => ok).length;
   const missingProfileFields = checks.filter(([, ok]) => !ok).map(([label]) => label);

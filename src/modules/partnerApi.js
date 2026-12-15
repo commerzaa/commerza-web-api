@@ -39,6 +39,7 @@ const orderEmails = require('../lib/orderEmails');
 
 const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkListings');
 const { readProductFile, suggestCategory } = require('../lib/productFileImport');
+const sharePoints = require('../lib/sharePoints');
 const router = express.Router();
 const DB = 'shopping';
 // partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
@@ -195,7 +196,18 @@ async function getPartnerSubscriptionState(pmid) {
     'SELECT is_profile_completed, kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1',
     { pmid }
   ).catch(() => null);
-  const shopCompleted = Boolean(sdRow?.is_profile_completed);
+  // Registered = the Shop Profile was saved once, or Register Shop already gave the shop its essentials
+  // (name, mobile, address, pincode). Only an incomplete shop is asked to finish its registration.
+  const shopBasics = sdRow?.is_profile_completed ? null : await db.queryOne(
+    DB,
+    `SELECT 1 AS ok FROM portal_master
+      WHERE pmid = @pmid
+        AND COALESCE(TRIM(companyname), '') <> '' AND COALESCE(TRIM(mobileno), '') <> ''
+        AND COALESCE(TRIM(address), '') <> '' AND COALESCE(TRIM(pincode), '') ~ '^[0-9]{6}$'
+      LIMIT 1`,
+    { pmid }
+  ).catch(() => null);
+  const shopCompleted = Boolean(sdRow?.is_profile_completed || shopBasics);
 
   if (!kycApproved) {
     if (sdRow?.kyc_all_status === 'APPROVED') {
@@ -2098,6 +2110,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(pm_meta.model_name, '') AS model_name,
             COALESCE(pm_meta.model_number, '') AS model_number,
             COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
+            COALESCE(pm_meta.cashback_points, 0)::float AS cashback_points,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -2182,6 +2195,10 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   }
   const discountPct = mrp > 0 && price <= mrp ? Number((((mrp - price) / mrp) * 100).toFixed(2)) : 0;
   const imagesStr = buildImagesString(v.thumbnailUrl, v.galleryImages, v.productImages);
+  // Optional, 0 when left empty; must be a number when given.
+  const cashbackPoints = sharePoints.parseCashbackPoints(v.cashbackPoints, {
+    label: `Variant ${index + 1}: cashback points`,
+  });
 
   await t.query(
     `INSERT INTO ims_subproduct (
@@ -2233,9 +2250,11 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   await t.query(
     `INSERT INTO commerza_product_meta (
        sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
-       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box
+       manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
+       cashback_points
      )
-     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box)`,
+     VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
+       @cashbackPoints)`,
     {
       sprid: nextSprid,
       pmid,
@@ -2255,6 +2274,7 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       modelName: String(v.modelName || ''),
       modelNo: String(v.modelNumber || ''),
       box: String(v.whatsInBox || ''),
+      cashbackPoints,
     }
   );
 
@@ -2340,6 +2360,12 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
 
   if (!b.productTitle || variantsInput.some((v) => v.sellMrp === undefined || (v.sellingPrice === undefined && v.discountValue === undefined))) {
     return res.status(400).json({ status: 'false', message: 'productTitle and variant sellMrp / sellingPrice (or discountValue) are required' });
+  }
+  // Cashback points are optional; refuse anything that is not a number before saving.
+  try {
+    variantsInput.forEach((v, i) => sharePoints.parseCashbackPoints(v.cashbackPoints, { label: `Variant ${i + 1}: cashback points` }));
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
   }
 
   // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
@@ -2746,6 +2772,12 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
     return res.status(403).json({ status: 'false', code: 'PLAN_LIMIT_REACHED', message: 'Plan variant limit reached.' });
   }
 
+  try {
+    sharePoints.parseCashbackPoints(v.cashbackPoints);
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
+  }
+
   const master = await db.queryOne(DB, 'SELECT * FROM ims_masterproduct WHERE mprid = @mprid AND companyid = @pmid', { mprid, pmid });
   if (!master) return res.status(404).json({ status: 'false', message: 'Master product not found' });
 
@@ -2782,6 +2814,14 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     { sprid, pmid }
   );
   if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
+
+  // Not sent (or empty) keeps the stored cashback points.
+  let cashbackPoints;
+  try {
+    cashbackPoints = sharePoints.parseCashbackPoints(b.cashbackPoints, { emptyAs: null });
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
+  }
 
   const validUnit = b.unit !== undefined ? await resolveValidUnit(b.catid ?? existing.catid, b.unit) : null;
   const validSize = b.size !== undefined ? await resolveValidSize(b.catid ?? existing.catid, b.size) : null;
@@ -2885,9 +2925,10 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       `INSERT INTO commerza_product_meta (
          sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
          manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-         updated_at
+         cashback_points, updated_at
        )
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box, NOW())
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
+         COALESCE(@cashbackPoints::numeric, 0), NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
@@ -2903,6 +2944,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
          model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
          whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
+         cashback_points = COALESCE(@cashbackPoints::numeric, commerza_product_meta.cashback_points),
          reject_remark = '',
          updated_at = NOW()`,
       {
@@ -2922,6 +2964,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         modelName: b.modelName ?? '',
         modelNo: b.modelNumber ?? '',
         box: b.whatsInBox ?? '',
+        cashbackPoints,
       }
     );
   });
@@ -2993,6 +3036,14 @@ router.delete('/api/partner/products/:sprid', ...guard, asyncHandler(async (req,
 }));
 
 // ---- Partner Special Offer Products --------------------------------------------------------
+// Seller's share code for product links (Product List share icon) and the cashback points earned through them.
+router.get('/api/partner/share-points', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const points = await sharePoints.partnerSharePoints(pmid, { limit: req.query.limit });
+  res.json({ status: 'true', shareCode: sharePoints.makePartnerShareCode(pmid), storefrontUrl: sharePoints.storefrontBaseUrl(), ...points });
+}));
+
 router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -3247,6 +3298,10 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     return res.status(400).json({ status: 'false', message: 'Order items are required' });
   }
 
+  // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
+  const sharersBySprid = await sharePoints.shareRefsFromItems(items)
+    .catch((e) => { console.error('shareRefsFromItems:', e.message); return new Map(); });
+
   const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
   const createdOrders = [];
   let idx = 0;
@@ -3318,6 +3373,10 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
          VALUES (@clid, @orderId, @member, @amount, 'pending') ON CONFLICT (order_id) DO NOTHING`,
         { clid: customerClid, orderId: row.id, member: referralMemberRegno, amount: Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) });
+    }
+    if (row && sharersBySprid.size > 0) {
+      await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
+        .catch((e) => console.error('recordOrderSharePoints:', e.message));
     }
     if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
       await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
@@ -3770,9 +3829,6 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     { id, pmid, method }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  if (status === 'delivered' && ['paid', 'cod_paid'].includes(String(updatedOrder.payment_status || '').toLowerCase())) {
-    await require('../lib/referralCashback').settleReferralCashback(id);
-  }
   if (method === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
@@ -3800,6 +3856,8 @@ router.patch('/api/partner/orders/:id/payment', ...guard, requireApprovedSubscri
       message: exists.fulfillment_status === 'cancelled' ? 'This order is cancelled' : `Payment is already ${exists.payment_status}`,
     });
   }
+  // An order delivered before its payment was confirmed settles its cashback now.
+  await require('../lib/referralCashback').settleReferralCashback(id);
   res.json({ status: 'true', message: 'Payment marked as received', paymentStatus: 'paid' });
 }));
 
@@ -3824,6 +3882,11 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
     { id, pmid, status }
   );
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  // Delivered: credit the referral cashback and share CP once the order is also paid (settle checks that).
+  // Cancelled: pending share CP is reversed.
+  if (status === 'delivered' || status === 'cancelled') {
+    await require('../lib/referralCashback').settleReferralCashback(id);
+  }
   if (status === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
   if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
   orderEmails.notifyOrderStatus(id, status);

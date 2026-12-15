@@ -46,6 +46,7 @@ const PARTNER_MENU_GROUPS = [
       { key: 'cashback.cp_request_list', label: 'C Point Request List' },
       { key: 'cashback.transfer', label: 'Transfer Cashback' },
       { key: 'cashback.statement', label: 'C Point Statement' },
+      { key: 'cashback.share_points', label: 'Share CP Points' },
       { key: 'cashback.qr', label: 'Generate QR' },
       { key: 'cashback.qr_requests', label: 'QR C Point Request' },
     ],

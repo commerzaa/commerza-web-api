@@ -264,6 +264,9 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
     // back photos of the PAN card and bank proof (database/kyc_back_images.sql); FSSAI's back is BACKIMG
     ObjKycDetatls.PANCARDBACKIMG = kycRow?.pancardbackimg || '';
     ObjKycDetatls.BANKBACKIMG = kycRow?.bankbackimg || '';
+    // optional GST (member/kyc-check.js SaveGST); not part of the KYC status or approval
+    ObjKycDetatls.GSTNO = kycRow?.gstno || '';
+    ObjKycDetatls.GSTIMG = kycRow?.gstimg || '';
   }
   if (ObjKycDetatls && mmApproved) {
     for (const f of ['PHOTOSTATUS', 'IDFRUNTIMGSTATUS', 'PANSTATUS', 'BANKSTATUS', 'ALLSTATUS']) ObjKycDetatls[f] = 'APPROVED';
