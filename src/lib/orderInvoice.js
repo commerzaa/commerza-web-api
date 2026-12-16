@@ -9,9 +9,11 @@
  * - Within the seller's state the tax is split CGST + SGST; to another state it is IGST. The seller's state comes
  *   from the first two digits of its GSTIN (else the shop's state), the buyer's from the delivery address.
  * - The delivery charge is part of the same supply, so it takes the GST rate of the main item (highest value).
- * - A seller with no GSTIN cannot charge GST: it gets a "Bill of Supply" with no tax lines.
+ * - Every order invoice is a TAX INVOICE with CGST + SGST (or IGST) lines, in Commerzaa's invoice format.
  * - Invoice numbers are given the first time the invoice is opened, in order per shop and financial year:
- *   <shop id>/<FY e.g. 2627>/<0001>.
+ *   <shop id>/<FY e.g. 26-27>/<0001>, e.g. 14/26-27/0002. Restarts at 0001 every 1 April.
+ * - Printed in the same layout as Commerzaa's own tax invoice (invoiceLayout.js): CGST @ x% / SGST @ x% lines (or IGST)
+ *   under the items.
  *
  * Shown to the shop (partner panel → Orders) and to the customer (website → My Orders) as the same printable page.
  */
@@ -115,7 +117,7 @@ async function buildInvoice(order, shop) {
   const sellerState = (registered && BY_CODE.get(gstin.slice(0, 2))) || findState(shop.state);
   const buyerState = buyerStateOf(order);
   // Unknown buyer state: treated as within the seller's state.
-  const interState = Boolean(registered && sellerState && buyerState && sellerState.code !== buyerState.code);
+  const interState = Boolean(sellerState && buyerState && sellerState.code !== buyerState.code);
 
   const items = itemsOf(order);
   const missing = items.filter((it) => it.gstRate === undefined || it.gstRate === null).map((it) => Number(it.sprid || it.id)).filter((n) => n > 0);
@@ -134,7 +136,7 @@ async function buildInvoice(order, shop) {
       else if (cur.gst_rate !== null && cur.gst_rate !== undefined) { hsn = hsn || String(cur.hsn || ''); rate = Number(cur.gst_rate); }
     }
     const known = rate !== null;
-    const r = registered && known ? rate : 0;
+    const r = known ? rate : 0;
     return {
       no: i + 1,
       sprid: Number(it.sprid || it.id || 0),
@@ -144,8 +146,8 @@ async function buildInvoice(order, shop) {
       qty,
       price,
       amount,
-      rate: registered ? (known ? rate : null) : null,
-      ...(registered ? taxLine(amount, r, interState) : { taxable: amount, tax: 0, cgst: 0, sgst: 0, igst: 0 }),
+      rate: known ? rate : null,
+      ...taxLine(amount, r, interState),
     };
   });
 
@@ -153,7 +155,7 @@ async function buildInvoice(order, shop) {
   const deliveryFee = round2(order.delivery_fee || 0);
   if (deliveryFee > 0) {
     const main = lines.reduce((best, l) => (!best || l.amount > best.amount ? l : best), null);
-    const rate = registered && main && main.rate !== null ? main.rate : 0;
+    const rate = main && main.rate !== null ? main.rate : 0;
     lines.push({
       no: lines.length + 1,
       sprid: 0,
@@ -163,9 +165,9 @@ async function buildInvoice(order, shop) {
       qty: 1,
       price: deliveryFee,
       amount: deliveryFee,
-      rate: registered ? rate : null,
+      rate,
       isDelivery: true,
-      ...(registered ? taxLine(deliveryFee, rate, interState) : { taxable: deliveryFee, tax: 0, cgst: 0, sgst: 0, igst: 0 }),
+      ...taxLine(deliveryFee, rate, interState),
     });
   }
 
@@ -185,7 +187,8 @@ async function buildInvoice(order, shop) {
   }
 
   return {
-    type: registered ? 'TAX INVOICE' : 'BILL OF SUPPLY',
+    // Always a tax invoice in Commerzaa's format: GST (from each product's HSN) shown inside the GST-inclusive price.
+    type: 'TAX INVOICE',
     registered,
     invoiceNumber: order.invoice_number || null,
     invoiceDate: order.invoice_date || null,
@@ -210,7 +213,7 @@ async function buildInvoice(order, shop) {
     },
     placeOfSupply: buyerState || sellerState,
     interState,
-    unknownRates: registered && lines.some((l) => l.rate === null),
+    unknownRates: lines.some((l) => l.rate === null),
     lines,
     hsnSummary: [...summary.values()],
     totals,
@@ -226,6 +229,11 @@ function invoiceAllowed(order) {
   return '';
 }
 
+/** (14, "2627", 2) → "14/26-27/0002". */
+function formatInvoiceNumber(pmid, fy, seq) {
+  return `${pmid}/${fy.slice(0, 2)}-${fy.slice(2)}/${String(seq).padStart(4, '0')}`;
+}
+
 /** Gives the order its invoice number (once): the shop's next number in the financial year. Returns the order. */
 async function assignInvoiceNumber(orderId) {
   return db.tx(DB, async (t) => {
@@ -239,7 +247,7 @@ async function assignInvoiceNumber(orderId) {
        RETURNING last_no`,
       { pmid: order.pmid, fy }
     );
-    const invoiceNumber = `${order.pmid}/${fy}/${String(counter.last_no).padStart(4, '0')}`;
+    const invoiceNumber = formatInvoiceNumber(order.pmid, fy, counter.last_no);
     return t.queryOne(
       'UPDATE dbo.commerza_orders SET invoice_number = @no, invoice_date = @now WHERE id = @id RETURNING *',
       { id: orderId, no: invoiceNumber, now }
@@ -301,128 +309,103 @@ function rupeesInWords(amount) {
   return `Rupees ${intWords(rupees)}${paise ? ` and ${below100(paise)} Paise` : ''} Only`;
 }
 
-// ---- Printable page -----------------------------------------------------------------------
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const money = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const date = (d) => (d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }) : '');
+/** "Rupees Seven Thousand Eighty Only" → "Seven thousand eighty rupees only" (as printed on the invoices). */
+function amountInWords(n) {
+  const m = rupeesInWords(n).match(/^Rupees (.+?)(?: and (.+) Paise)? Only$/);
+  if (!m) return rupeesInWords(n);
+  const s = `${m[1].toLowerCase()} rupees${m[2] ? ` and ${m[2].toLowerCase()} paise` : ''} only`;
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+// ---- Printable page (same look as Commerzaa's tax invoice: invoiceLayout.js) ----------------
+const L = require('./invoiceLayout');
+
 const stateText = (s) => (s ? `${s.name} (${s.code})` : '-');
 
 function renderInvoiceHtml(inv) {
-  const tax = inv.registered;
-  const split = !inv.interState;
-  const taxHead = !tax ? '' : split
-    ? '<th class="r">CGST</th><th class="r">SGST</th>'
-    : '<th class="r">IGST</th>';
-  const taxCells = (l) => {
-    if (!tax) return '';
-    const half = l.rate === null ? '-' : `${l.rate / 2}%`;
-    return split
-      ? `<td class="r">${money(l.cgst)}<div class="m">${half}</div></td><td class="r">${money(l.sgst)}<div class="m">${half}</div></td>`
-      : `<td class="r">${money(l.igst)}<div class="m">${l.rate === null ? '-' : `${l.rate}%`}</div></td>`;
-  };
-  const rows = inv.lines.map((l) => `
+  const { esc, num, ddmmyyyy, pct } = L;
+  const tax = inv.type === 'TAX INVOICE';
+  const rates = [...new Set(inv.lines.map((l) => l.rate).filter((r) => r !== null && r !== undefined))];
+  const manyRates = tax && (rates.length > 1 || inv.lines.some((l) => l.rate === null));
+  const rows = inv.lines.map((l) => {
+    const notes = [l.unit, manyRates ? (l.rate === null ? 'GST rate not on record' : `GST ${pct(l.rate)}`) : ''].filter(Boolean).join(' · ');
+    // Tax invoice: rate and amount before GST, like the PDF. Bill of supply: the price paid.
+    const value = tax ? l.taxable : l.amount;
+    return `
       <tr>
-        <td>${l.no}</td>
-        <td>${esc(l.name)}${l.unit ? `<div class="m">${esc(l.unit)}</div>` : ''}</td>
+        <td>${esc(l.name)}${notes ? `<div class="m">${esc(notes)}</div>` : ''}</td>
         <td>${esc(l.hsn) || '-'}</td>
-        <td class="r">${l.qty}</td>
-        <td class="r">${money(l.price)}</td>
-        ${tax ? `<td class="r">${money(l.taxable)}</td><td class="r">${l.rate === null ? '-' : `${l.rate}%`}</td>` : ''}
-        ${taxCells(l)}
-        <td class="r">${money(l.amount)}</td>
-      </tr>`).join('');
-  const colsBeforeTotal = tax ? (split ? 9 : 8) : 5;
-  const summaryRows = inv.hsnSummary.map((s) => `
-      <tr><td>${esc(s.hsn) || '-'}</td><td class="r">${s.rate === null ? '-' : `${s.rate}%`}</td><td class="r">${money(s.taxable)}</td>
-      ${split ? `<td class="r">${money(s.cgst)}</td><td class="r">${money(s.sgst)}</td>` : `<td class="r">${money(s.igst)}</td>`}
-      <td class="r">${money(s.tax)}</td></tr>`).join('');
+        <td>${num(l.qty)}</td>
+        <td>${num(value / (l.qty || 1))}</td>
+        <td class="r">${num(value)}</td>
+      </tr>`;
+  }).join('');
+  const taxRow = (k, v, cls = '') => `<tr class="tx ${cls}"><td></td><td></td><td colspan="2">${k}</td><td class="r">${v}</td></tr>`;
+  const taxRows = tax
+    ? `${L.taxLinesByRate(inv.lines, inv.interState).map(([k, v]) => taxRow(k, num(v))).join('')}
+      ${taxRow('Total GST', num(inv.totals.tax), 'gt')}`
+    : '';
+  const roundRow = inv.totals.roundOff ? taxRow('Round off', num(inv.totals.roundOff), tax ? 'ro' : '') : '';
+  const title = tax ? 'TAX<br>INVOICE' : 'BILL OF<br>SUPPLY';
+  const s = inv.seller;
+  const b = inv.buyer;
+  const pos = inv.placeOfSupply;
 
   return `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(inv.type === 'TAX INVOICE' ? 'Tax Invoice' : 'Bill of Supply')} ${esc(inv.invoiceNumber || '')}</title>
-<style>
-  * { box-sizing: border-box; }
-  body { font: 12px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #111; margin: 0; background: #f3f4f6; }
-  .page { max-width: 820px; margin: 16px auto; background: #fff; padding: 28px; border: 1px solid #e5e7eb; }
-  h1 { font-size: 18px; margin: 0; letter-spacing: .04em; }
-  .top { display: flex; justify-content: space-between; gap: 16px; border-bottom: 2px solid #111; padding-bottom: 12px; margin-bottom: 12px; }
-  .muted, .m { color: #6b7280; } .m { font-size: 10px; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
-  .box { border: 1px solid #e5e7eb; padding: 10px; }
-  .box b.t { display: block; font-size: 10px; text-transform: uppercase; color: #6b7280; margin-bottom: 4px; letter-spacing: .05em; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
-  th, td { border: 1px solid #e5e7eb; padding: 5px 6px; vertical-align: top; text-align: left; }
-  th { background: #f9fafb; font-size: 11px; }
-  .r { text-align: right; white-space: nowrap; }
-  tfoot td { font-weight: 600; }
-  .grand td { font-size: 14px; font-weight: 700; background: #f9fafb; }
-  .note { font-size: 11px; color: #6b7280; margin: 4px 0; }
-  .sign { text-align: right; margin-top: 36px; }
-  .bar { max-width: 820px; margin: 16px auto 0; text-align: right; }
-  .bar button { font: inherit; padding: 6px 14px; border: 0; border-radius: 6px; background: #111827; color: #fff; cursor: pointer; }
-  @media print { body { background: #fff; } .page { border: 0; margin: 0; max-width: none; padding: 0; } .bar { display: none; } }
-</style></head>
+<html lang="en"><head>${L.head(`${tax ? 'Tax Invoice' : 'Bill of Supply'} ${inv.invoiceNumber || ''}`)}</head>
 <body>
-<div class="bar"><button onclick="window.print()">Print / Save as PDF</button></div>
+${L.PRINT_BAR}
 <div class="page">
-  <div class="top">
-    <div>
-      <h1>${esc(inv.type)}</h1>
-      <div class="muted">${tax ? 'Original for recipient' : 'Seller not registered under GST: no GST charged'}</div>
+  ${L.logoBlock()}
+  <div class="head">
+    <div class="co">
+      <div class="n">${esc(s.name)}</div>
+      ${s.address ? `<div>${esc(s.address)}</div>` : ''}
+      ${s.phone ? `<div>Contact: ${esc(s.phone)}</div>` : ''}
+      ${s.gstin ? `<div class="b">GST : ${esc(s.gstin)}</div>` : ''}
+      ${s.pan ? `<div class="b">PAN : ${esc(s.pan)}</div>` : ''}
+      ${s.email ? `<div class="e">E MAIL : ${esc(s.email)}</div>` : ''}
     </div>
-    <div class="r" style="text-align:right">
-      <div><b>Invoice No:</b> ${esc(inv.invoiceNumber || '-')}</div>
-      <div><b>Invoice Date:</b> ${esc(date(inv.invoiceDate))}</div>
-      <div><b>Order No:</b> ${esc(inv.orderNumber)}</div>
-      <div><b>Order Date:</b> ${esc(date(inv.orderDate))}</div>
-    </div>
-  </div>
-  <div class="grid">
-    <div class="box"><b class="t">Sold by</b>
-      <div><b>${esc(inv.seller.name)}</b></div>
-      <div>${esc(inv.seller.address)}</div>
-      ${inv.seller.phone ? `<div>Phone: ${esc(inv.seller.phone)}</div>` : ''}
-      ${inv.seller.gstin ? `<div><b>GSTIN:</b> ${esc(inv.seller.gstin)}</div>` : ''}
-      ${inv.seller.pan ? `<div>PAN: ${esc(inv.seller.pan)}</div>` : ''}
-      <div>State: ${esc(stateText(inv.seller.state))}</div>
-    </div>
-    <div class="box"><b class="t">Bill to / Ship to</b>
-      <div><b>${esc(inv.buyer.name)}</b></div>
-      <div>${esc(inv.buyer.address)}</div>
-      ${inv.buyer.phone ? `<div>Phone: ${esc(inv.buyer.phone)}</div>` : ''}
-      <div>Place of supply: ${esc(stateText(inv.placeOfSupply))}</div>
+    <div class="ti">
+      <h1>${title}</h1>
+      ${tax ? '' : '<div class="sub">Seller not registered under GST: no GST charged</div>'}
+      <div class="no">INVOICE NO: ${esc(inv.invoiceNumber || '-')}</div>
+      <div class="dt">DATE:<span>${ddmmyyyy(inv.invoiceDate)}</span></div>
+      <div class="dt">ORDER NO:<span>${esc(inv.orderNumber)}</span></div>
+      <div class="dt">ORDER DATE:<span>${ddmmyyyy(inv.orderDate)}</span></div>
     </div>
   </div>
+  <div class="to">
+    <div class="h">ISSUED TO:</div>
+    <div class="nm">${esc(b.name)}</div>
+    <div>Address : ${esc(b.address)}</div>
+    ${b.email ? `<div>Email : ${esc(b.email)}</div>` : ''}
+    <div>Contact : ${esc(b.phone)}</div>
+    <div>Place of supply : ${esc(stateText(pos))}</div>
+  </div>
+  <div class="sd"><div class="s">PRODUCT DETAILS</div><div class="c">STATE<br>CODE - ${esc(pos ? pos.code : '-')}</div></div>
   <table>
-    <thead><tr>
-      <th>#</th><th>Item</th><th>HSN</th><th class="r">Qty</th><th class="r">Rate (incl. GST)</th>
-      ${tax ? '<th class="r">Taxable value</th><th class="r">GST %</th>' : ''}
-      ${taxHead}
-      <th class="r">Amount</th>
-    </tr></thead>
-    <tbody>${rows}</tbody>
-    <tfoot>
-      ${tax ? `<tr><td colspan="5">Total</td><td class="r">${money(inv.totals.taxable)}</td><td></td>
-        ${split ? `<td class="r">${money(inv.totals.cgst)}</td><td class="r">${money(inv.totals.sgst)}</td>` : `<td class="r">${money(inv.totals.igst)}</td>`}
-        <td class="r">${money(inv.totals.amount)}</td></tr>` : ''}
-      ${inv.totals.roundOff ? `<tr><td colspan="${colsBeforeTotal}">Round off</td><td class="r">${money(inv.totals.roundOff)}</td></tr>` : ''}
-      <tr class="grand"><td colspan="${colsBeforeTotal}">Grand total (₹)</td><td class="r">${money(inv.totals.grandTotal)}</td></tr>
-    </tfoot>
+    <thead><tr><th>DESCRIPTION</th><th>HSN CODE</th><th>QTY</th><th>RATE</th><th class="r">${tax ? 'TAXABLE<br>AMOUNT' : 'AMOUNT'}</th></tr></thead>
+    <tbody>
+      ${rows}
+      ${taxRows}
+      ${roundRow}
+      ${tax ? '' : '<tr><td colspan="5" style="padding-top:28px"></td></tr>'}
+      <tr class="grand"><td colspan="4">GRAND TOTAL</td><td class="r">${num(inv.totals.grandTotal)}-</td></tr>
+    </tbody>
   </table>
-  <div><b>Amount in words:</b> ${esc(inv.amountInWords)}</div>
-  ${tax ? `
-  <h3 style="font-size:12px;margin:14px 0 6px">HSN-wise tax summary</h3>
-  <table>
-    <thead><tr><th>HSN</th><th class="r">GST %</th><th class="r">Taxable value</th>
-      ${split ? '<th class="r">CGST</th><th class="r">SGST</th>' : '<th class="r">IGST</th>'}<th class="r">Total tax</th></tr></thead>
-    <tbody>${summaryRows}</tbody>
-  </table>
-  <div class="note">Prices include GST. ${split ? 'Supply within the state: CGST + SGST.' : 'Supply to another state: IGST.'} Delivery charges are taxed at the rate of the main item.</div>
-  ${inv.unknownRates ? '<div class="note">Items marked "-" have no HSN / GST rate on record.</div>' : ''}` : ''}
-  <div class="note">Payment: ${esc(String(inv.paymentStatus || '').replace(/_/g, ' '))}. This is a computer-generated invoice.</div>
-  <div class="sign">For <b>${esc(inv.seller.name)}</b><br><br><span class="muted">Authorised signatory</span></div>
+  <div class="tot">TOTAL&nbsp;&nbsp;${num(inv.totals.grandTotal)}/-</div>
+  <div class="words">${esc(amountInWords(inv.totals.grandTotal))}</div>
+  <div class="cg">This is computer generated invoice and do not require any stamp or signature</div>
+  <div class="note">Payment: ${esc(String(inv.paymentStatus || '').replace(/_/g, ' ') || '-')}.${
+    tax ? ` Prices include GST. ${inv.interState ? 'Supply to another state: IGST.' : 'Supply within the state: CGST + SGST.'}${
+      inv.lines.some((l) => l.isDelivery) ? ' Delivery charges are taxed at the rate of the main item.' : ''}` : ''}</div>
+  <div class="foot">Thank you for giving us the opportunity to provide you the<br>services</div>
 </div>
 </body></html>`;
 }
 
-module.exports = { buildInvoice, renderInvoiceHtml, invoiceForOrder, invoiceAllowed, assignInvoiceNumber, findState, finYear, rupeesInWords };
+module.exports = {
+  buildInvoice, renderInvoiceHtml, invoiceForOrder, invoiceAllowed, assignInvoiceNumber, findState, finYear, rupeesInWords,
+  amountInWords, formatInvoiceNumber,
+};

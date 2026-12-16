@@ -14,7 +14,7 @@
  */
 
 const db = require('../db');
-const { findState, finYear, rupeesInWords } = require('./orderInvoice');
+const { findState, finYear, amountInWords } = require('./orderInvoice');
 
 const DB = 'shopping';
 
@@ -29,7 +29,6 @@ const COMPANY = {
   cin: env('COMPANY_INVOICE_CIN', 'U82990KL2026PTC100052'),
   email: env('COMPANY_INVOICE_EMAIL', 'support@commerzaa.com'),
   website: env('COMPANY_INVOICE_WEBSITE', 'www.commerzaa.com'),
-  logoUrl: env('COMPANY_INVOICE_LOGO_URL', ''),
   prefix: env('COMPANY_INVOICE_PREFIX', 'CGPL'),
 };
 COMPANY.stateCode = COMPANY.gstin.slice(0, 2);
@@ -73,6 +72,11 @@ function ensureCompanyInvoiceSchema() {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_company_invoices_fy_seq
         ON dbo.commerza_company_invoices (fin_year, seq);
+      -- Where an automatic invoice came from ('package_request' + commerza_member_package_requests.id); manual = ''.
+      ALTER TABLE dbo.commerza_company_invoices ADD COLUMN IF NOT EXISTS source VARCHAR(30) NOT NULL DEFAULT '';
+      ALTER TABLE dbo.commerza_company_invoices ADD COLUMN IF NOT EXISTS source_id INTEGER;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_company_invoices_source
+        ON dbo.commerza_company_invoices (source, source_id) WHERE source_id IS NOT NULL;
       CREATE TABLE IF NOT EXISTS dbo.commerza_company_invoice_counters (
         fin_year VARCHAR(4) PRIMARY KEY,
         last_no INTEGER NOT NULL DEFAULT 0
@@ -178,31 +182,88 @@ function computeInvoice(body = {}) {
   };
 }
 
+/**
+ * Saves a computed invoice with the next number of its financial year, inside transaction `t`.
+ * The counter row is locked, so two invoices never get the same number and none is skipped.
+ */
+async function insertInvoice(t, inv, createdBy = '', source = { type: '', id: null }) {
+  await t.exec('INSERT INTO dbo.commerza_company_invoice_counters (fin_year, last_no) VALUES (@fy, 0) ON CONFLICT (fin_year) DO NOTHING', { fy: inv.finYear });
+  const last = await t.scalar('SELECT last_no FROM dbo.commerza_company_invoice_counters WHERE fin_year = @fy FOR UPDATE', { fy: inv.finYear });
+  // Never behind the highest number already used (e.g. rows added by hand).
+  const used = await t.scalar('SELECT COALESCE(MAX(seq), 0)::int FROM dbo.commerza_company_invoices WHERE fin_year = @fy', { fy: inv.finYear });
+  const seq = Math.max(Number(last) || 0, Number(used) || 0) + 1;
+  await t.exec('UPDATE dbo.commerza_company_invoice_counters SET last_no = @seq WHERE fin_year = @fy', { fy: inv.finYear, seq });
+  const number = formatNumber(inv.finYear, seq);
+  return t.queryOne(`
+    INSERT INTO dbo.commerza_company_invoices
+      (invoice_number, fin_year, seq, invoice_date, customer_id, customer_name, address, email, phone, gstin, state_code,
+       pmid, items, taxable_total, cgst, sgst, igst, round_off, grand_total, notes, created_by, source, source_id)
+    VALUES (@number, @fy, @seq, @date, @customerId, @customerName, @address, @email, @phone, @gstin, @stateCode,
+       @pmid, @items::jsonb, @taxable, @cgst, @sgst, @igst, @roundOff, @grand, @notes, @createdBy, @source, @sourceId)
+    RETURNING *`, {
+    number, fy: inv.finYear, seq, date: inv.invoiceDate, customerId: inv.customerId, customerName: inv.customerName,
+    address: inv.address, email: inv.email, phone: inv.phone, gstin: inv.gstin, stateCode: inv.stateCode,
+    pmid: inv.pmid, items: JSON.stringify(inv.items), taxable: inv.taxableTotal, cgst: inv.cgst, sgst: inv.sgst,
+    igst: inv.igst, roundOff: inv.roundOff, grand: inv.grandTotal, notes: inv.notes, createdBy: text(createdBy, 150),
+    source: source.type || '', sourceId: source.id || null,
+  });
+}
+
 /** Saves the invoice with the next number of its financial year. Returns the stored row. */
 async function createInvoice(body, createdBy = '') {
   await ensureCompanyInvoiceSchema();
   const inv = computeInvoice(body);
-  return db.tx(DB, async (t) => {
-    await t.exec('INSERT INTO dbo.commerza_company_invoice_counters (fin_year, last_no) VALUES (@fy, 0) ON CONFLICT (fin_year) DO NOTHING', { fy: inv.finYear });
-    const last = await t.scalar('SELECT last_no FROM dbo.commerza_company_invoice_counters WHERE fin_year = @fy FOR UPDATE', { fy: inv.finYear });
-    // Never behind the highest number already used (e.g. rows added by hand).
-    const used = await t.scalar('SELECT COALESCE(MAX(seq), 0)::int FROM dbo.commerza_company_invoices WHERE fin_year = @fy', { fy: inv.finYear });
-    const seq = Math.max(Number(last) || 0, Number(used) || 0) + 1;
-    await t.exec('UPDATE dbo.commerza_company_invoice_counters SET last_no = @seq WHERE fin_year = @fy', { fy: inv.finYear, seq });
-    const number = formatNumber(inv.finYear, seq);
-    return t.queryOne(`
-      INSERT INTO dbo.commerza_company_invoices
-        (invoice_number, fin_year, seq, invoice_date, customer_id, customer_name, address, email, phone, gstin, state_code,
-         pmid, items, taxable_total, cgst, sgst, igst, round_off, grand_total, notes, created_by)
-      VALUES (@number, @fy, @seq, @date, @customerId, @customerName, @address, @email, @phone, @gstin, @stateCode,
-         @pmid, @items::jsonb, @taxable, @cgst, @sgst, @igst, @roundOff, @grand, @notes, @createdBy)
-      RETURNING *`, {
-      number, fy: inv.finYear, seq, date: inv.invoiceDate, customerId: inv.customerId, customerName: inv.customerName,
-      address: inv.address, email: inv.email, phone: inv.phone, gstin: inv.gstin, stateCode: inv.stateCode,
-      pmid: inv.pmid, items: JSON.stringify(inv.items), taxable: inv.taxableTotal, cgst: inv.cgst, sgst: inv.sgst,
-      igst: inv.igst, roundOff: inv.roundOff, grand: inv.grandTotal, notes: inv.notes, createdBy: text(createdBy, 150),
-    });
+  return db.tx(DB, (t) => insertInvoice(t, inv, createdBy));
+}
+
+const PACKAGE_GST_RATE = RATES.includes(Number(env('PACKAGE_INVOICE_GST_RATE', '18'))) ? Number(env('PACKAGE_INVOICE_GST_RATE', '18')) : 18;
+
+/**
+ * Tax invoice for an approved Member Portal business package (commerza_member_package_requests row), issued inside
+ * the approval transaction `t` so the package and its invoice are saved together. `amountPaid` is what the member
+ * actually paid; package prices include GST, so the taxable value is backed out of it (6000 paid → 5084.75 + 18% GST).
+ * Returns the existing invoice if this request already has one, null when nothing was paid.
+ * Customer details come from the shop the package opened (pmid), falling back to the member.
+ */
+async function createPackageInvoice(t, request, member, amountPaid, createdBy = '') {
+  const amount = round2(amountPaid);
+  if (!(amount > 0)) return null;
+  const existing = await t.queryOne(
+    "SELECT * FROM dbo.commerza_company_invoices WHERE source = 'package_request' AND source_id = @id", { id: Number(request.id) }
+  );
+  if (existing) return existing;
+
+  const shop = (request.pmid && await t.queryOne(
+    `SELECT pm.companyname, pm.address, pm.pincode, pm.mobileno, pm.comemailid, sd.city, sd.state, sd.gst_number
+     FROM dbo.portal_master pm LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+     WHERE pm.pmid = @pmid`, { pmid: Number(request.pmid) }
+  )) || {};
+  const m = member || {};
+  const memberName = [m.fname, m.lname].filter(Boolean).join(' ').trim();
+  const gstin = String(shop.gst_number || '').trim().toUpperCase().replace(/\s/g, '');
+  const state = findState(shop.state) || findState(m.statename) || findState(COMPANY.stateCode);
+  const city = shop.city || m.cityname || '';
+  const pincode = shop.pincode || m.pincode || '';
+  const street = String(shop.address || m.address || '').trim();
+  const address = [street, street.toLowerCase().includes(String(city).toLowerCase()) ? '' : city, state?.name, pincode]
+    .filter(Boolean).join(', ');
+  const email = String(shop.comemailid || request.member_email || m.emailid || '').trim();
+
+  const inv = computeInvoice({
+    invoiceDate: isoDay(new Date()),
+    customerId: request.member_login || String(request.member_regno || ''),
+    customerName: String(shop.companyname || request.member_name || memberName || request.member_login || 'Customer').trim(),
+    address,
+    email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : '',
+    phone: shop.mobileno || request.member_mobile || m.mobile || '',
+    gstin: GSTIN_RE.test(gstin) ? gstin : '',
+    stateCode: state?.code || COMPANY.stateCode,
+    pmid: request.pmid,
+    pricesIncludeGst: true,
+    notes: '',
+    items: [{ description: request.package_name || `${request.business_type} package`, sac: DEFAULT_SAC, qty: 1, rate: amount, gstRate: PACKAGE_GST_RATE }],
   });
+  return insertInvoice(t, inv, createdBy, { type: 'package_request', id: Number(request.id) });
 }
 
 /** The number the next invoice dated `date` would get (for the form preview). */
@@ -216,22 +277,9 @@ async function nextNumber(date) {
   return { finYear: fy, number: formatNumber(fy, Math.max(Number(last) || 0, Number(used) || 0) + 1) };
 }
 
-// ---- Printable page -----------------------------------------------------------------------
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const num = (n) => {
-  const v = round2(n);
-  return Number.isInteger(v) ? v.toLocaleString('en-IN') : v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-};
-const ddmmyyyy = (d) => { const [y, m, day] = isoDay(d).split('-'); return `${day}-${m}-${y}`; };
-const pct = (r) => `${round2(r)}%`;
-
-/** "Rupees Seven Thousand Eighty Only" → "Seven thousand eighty rupees only". */
-function amountInWords(n) {
-  const m = rupeesInWords(n).match(/^Rupees (.+?)(?: and (.+) Paise)? Only$/);
-  if (!m) return rupeesInWords(n);
-  const s = `${m[1].toLowerCase()} rupees${m[2] ? ` and ${m[2].toLowerCase()} paise` : ''} only`;
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
+// ---- Printable page (look shared with the shop order invoices: invoiceLayout.js) -------------
+const L = require('./invoiceLayout');
+const { esc, num, ddmmyyyy, pct } = L;
 
 /** Row from commerza_company_invoices (or computeInvoice output) → the same shape. */
 function normalize(row) {
@@ -262,6 +310,11 @@ function normalize(row) {
   };
 }
 
+/** The company address as printed, one line each (COMPANY_INVOICE_ADDRESS_LINES, "|" between lines). */
+const ADDRESS_LINES = env('COMPANY_INVOICE_ADDRESS_LINES', 'Pee Vees Building,18/448|Opp: Bharat Pump, Thrissur Road|Valanchery, Malappuram,|Kerala - 676552')
+  .split('|').map((l) => l.trim()).filter(Boolean);
+
+/** Printable A4 page laid out like Commerzaa's tax invoice PDF (CGPL/26-27/01). */
 function renderCompanyInvoiceHtml(row, { preview = false } = {}) {
   const inv = normalize(row);
   const c = COMPANY;
@@ -272,107 +325,66 @@ function renderCompanyInvoiceHtml(row, { preview = false } = {}) {
     ? [[label('IGST', 1), inv.igst]]
     : [[label('CGST', 0.5), inv.cgst], [label('SGST', 0.5), inv.sgst]];
   const totalGst = round2(inv.cgst + inv.sgst + inv.igst);
-  const rows = inv.items.map((it) => `
-        <tr>
-          <td>${esc(it.description)}${oneRate === null ? `<div class="m">GST ${pct(it.gstRate)}</div>` : ''}</td>
-          <td class="c">${esc(it.sac)}</td>
-          <td class="c">${num(it.qty)}</td>
-          <td class="c">${num(it.rate)}</td>
-          <td class="c">${num(it.taxable)}</td>
-        </tr>`).join('');
-  const line = (k, v, cls = '') => `<tr class="${cls}"><td colspan="3"></td><td class="c">${k}</td><td class="c">${v}</td></tr>`;
+  const itemRows = inv.items.map((it) => `
+      <tr>
+        <td>${esc(it.description)}${oneRate === null ? `<div class="m">GST ${pct(it.gstRate)}</div>` : ''}</td>
+        <td>${esc(it.sac)}</td>
+        <td>${num(it.qty)}</td>
+        <td>${num(it.rate)}</td>
+        <td class="r">${num(it.taxable)}</td>
+      </tr>`).join('');
+  const taxRow = (k, v, cls = '') => `<tr class="tx ${cls}"><td></td><td></td><td colspan="2">${k}</td><td class="r">${v}</td></tr>`;
   const watermark = inv.status === 'cancelled' ? '<div class="wm">CANCELLED</div>' : preview ? '<div class="wm">PREVIEW</div>' : '';
-  const logo = c.logoUrl
-    ? `<img src="${esc(c.logoUrl)}" alt="" class="sq">`
-    : `<div class="sq"><span>${esc(c.brand.charAt(0))}</span></div>`;
-  const info = (k, v) => (v ? `<div><b>${k}:</b> ${esc(v)}</div>` : '');
+  const to = (k, v) => `<div>${k} : ${esc(v)}</div>`;
 
   return `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Tax Invoice ${esc(inv.number)}</title>
-<style>
-  *{box-sizing:border-box} body{margin:0;background:#eef0f4;font-family:Arial,Helvetica,sans-serif;color:#111;font-size:13px}
-  .page{position:relative;width:210mm;min-height:297mm;margin:16px auto;background:#fff;padding:14mm 14mm 12mm;overflow:hidden}
-  .top{display:flex;justify-content:space-between;align-items:center}
-  .brand{font-size:44px;font-weight:900;letter-spacing:1px;color:#1d4fd8;line-height:1}
-  .tag{font-size:12px;font-weight:700;letter-spacing:.5px;color:#1d4fd8;margin-top:6px}
-  .sq{width:64px;height:64px;border-radius:12px;background:#1d4fd8;display:flex;align-items:center;justify-content:center;object-fit:contain}
-  .sq span{color:#fff;font-size:38px;font-weight:900}
-  .head{display:flex;justify-content:space-between;gap:24px;margin-top:22px;line-height:1.55}
-  .co b.n{display:block;font-size:14px}
-  .co{max-width:62%}
-  .ti{text-align:right}
-  .ti h2{margin:0 0 6px;font-size:22px;letter-spacing:.5px}
-  .to{background:#eceef1;padding:12px 14px;margin-top:20px;line-height:1.65}
-  .to .h{font-weight:700;letter-spacing:.5px;margin-bottom:2px}
-  .sd{display:flex;justify-content:space-between;font-weight:700;margin:22px 0 8px;letter-spacing:.3px}
-  table{width:100%;border-collapse:collapse}
-  thead th{background:#1d4fd8;color:#fff;padding:9px 8px;font-size:12px;letter-spacing:.3px;text-align:center}
-  thead th:first-child{text-align:left}
-  tbody td{padding:9px 8px;border-bottom:1px solid #e3e5ea;vertical-align:top}
-  td.c{text-align:center} .m{font-size:11px;color:#666;margin-top:2px}
-  tr.sum td{border-bottom:none;padding:6px 8px}
-  tr.gst td{font-weight:700}
-  tr.grand td{font-weight:800;font-size:14px;border-top:2px solid #111;border-bottom:2px solid #111}
-  .tot{text-align:right;font-weight:800;font-size:15px;margin-top:14px}
-  .words{margin-top:10px;font-style:italic}
-  .note{margin-top:16px;padding:8px 10px;border-left:3px solid #1d4fd8;background:#f6f8fc}
-  .foot{margin-top:40px;text-align:center;color:#333;line-height:1.8;font-size:12px}
-  .wm{position:absolute;top:42%;left:0;right:0;text-align:center;font-size:110px;font-weight:900;color:rgba(220,38,38,.12);transform:rotate(-24deg);pointer-events:none}
-  .bar{width:210mm;margin:16px auto 0;text-align:right}
-  .bar button{background:#1d4fd8;color:#fff;border:0;border-radius:6px;padding:8px 16px;font-size:13px;cursor:pointer}
-  @media print{body{background:#fff}.page{margin:0;width:auto;min-height:auto}.bar{display:none}@page{size:A4;margin:0}}
-</style></head>
+<html lang="en"><head>${L.head(`Tax Invoice ${inv.number}`)}</head>
 <body>
-<div class="bar"><button onclick="window.print()">Print / Save PDF</button></div>
+${L.PRINT_BAR}
 <div class="page">
   ${watermark}
-  <div class="top">
-    <div><div class="brand">${esc(c.brand)}</div><div class="tag">${esc(c.tagline)}</div></div>
-    ${logo}
-  </div>
+  ${L.logoBlock()}
   <div class="head">
     <div class="co">
-      <b class="n">${esc(c.name)}</b>
-      <div>${esc(c.address)}</div>
-      ${info('Contact', c.phone)}
-      ${info('GST', c.gstin)}
-      ${info('CIN', c.cin)}
-      ${info('E MAIL', c.email)}
+      <div class="n">${esc(c.name)}</div>
+      ${ADDRESS_LINES.map((l) => `<div>${esc(l)}</div>`).join('')}
+      ${c.phone ? `<div>Contact: ${esc(c.phone)}</div>` : ''}
+      ${c.gstin ? `<div class="b">GST : ${esc(c.gstin)}</div>` : ''}
+      ${c.cin ? `<div class="b">CIN : ${esc(c.cin)}</div>` : ''}
+      ${c.email ? `<div class="e">E MAIL : ${esc(c.email)}</div>` : ''}
     </div>
     <div class="ti">
-      <h2>TAX INVOICE</h2>
-      <div><b>INVOICE NO:</b> ${esc(inv.number)}</div>
-      <div><b>DATE:</b> ${ddmmyyyy(inv.invoiceDate)}</div>
-      ${info('WEBSITE', c.website)}
+      <h1>TAX<br>INVOICE</h1>
+      <div class="no">INVOICE NO: ${esc(inv.number)}</div>
+      <div class="dt">DATE:<span>${ddmmyyyy(inv.invoiceDate)}</span></div>
+      ${c.website ? `<div class="ws">WEBSITE : ${esc(c.website)}</div>` : ''}
     </div>
   </div>
   <div class="to">
-    <div class="h">ISSUED TO</div>
-    ${info('CUSTOMER ID', inv.customerId)}
-    <div><b>${esc(inv.customerName)}</b></div>
-    ${info('Address', inv.address)}
-    ${info('Email', inv.email)}
-    ${info('Contact', inv.phone)}
-    ${info('GST', inv.gstin)}
+    <div class="h">ISSUED TO:</div>
+    ${inv.customerId ? `<div class="h">CUSTOMER ID : ${esc(inv.customerId)}</div>` : ''}
+    <div class="nm">${esc(inv.customerName)}</div>
+    ${to('Address', inv.address)}
+    ${to('Email', inv.email)}
+    ${to('Contact', inv.phone)}
+    ${inv.gstin ? `<div class="g">GST : ${esc(inv.gstin)}</div>` : ''}
   </div>
-  <div class="sd"><span>SERVICE DETAILS</span><span>STATE CODE - ${esc(inv.stateCode)}</span></div>
+  <div class="sd"><div class="s">SERVICE DETAILS</div><div class="c">STATE<br>CODE - ${esc(inv.stateCode)}</div></div>
   <table>
-    <thead><tr><th>DESCRIPTION</th><th>SAC CODE</th><th>QTY</th><th>RATE</th><th>TAXABLE AMOUNT</th></tr></thead>
+    <thead><tr><th>DESCRIPTION</th><th>SAC CODE</th><th>QTY</th><th>RATE</th><th class="r">TAXABLE<br>AMOUNT</th></tr></thead>
     <tbody>
-      ${rows}
-      ${taxLines.map(([k, v]) => line(k, num(v), 'sum')).join('')}
-      ${line('Total GST', num(totalGst), 'sum gst')}
-      ${inv.roundOff ? line('Round off', num(inv.roundOff), 'sum') : ''}
-      ${line('GRAND TOTAL', num(inv.grandTotal), 'grand')}
+      ${itemRows}
+      ${taxLines.map(([k, v]) => taxRow(k, num(v))).join('')}
+      ${taxRow('Total GST', num(totalGst), 'gt')}
+      ${inv.roundOff ? taxRow('Round off', num(inv.roundOff), 'ro') : ''}
+      <tr class="grand"><td colspan="4">GRAND TOTAL</td><td class="r">${num(inv.grandTotal)}-</td></tr>
     </tbody>
   </table>
-  <div class="tot">TOTAL ${num(inv.grandTotal)}/-</div>
+  <div class="tot">TOTAL&nbsp;&nbsp;${num(inv.grandTotal)}/-</div>
   <div class="words">${esc(amountInWords(inv.grandTotal))}</div>
+  <div class="cg">This is computer generated invoice and do not require any stamp or signature</div>
   ${inv.notes ? `<div class="note">${esc(inv.notes)}</div>` : ''}
-  <div class="foot">
-    <div>This is computer generated invoice and do not require any stamp or signature</div>
-    <div>Thank you for giving us the opportunity to provide you the services</div>
-  </div>
+  <div class="foot">Thank you for giving us the opportunity to provide you the<br>services</div>
 </div>
 </body></html>`;
 }
@@ -385,6 +397,7 @@ module.exports = {
   formatNumber,
   computeInvoice,
   createInvoice,
+  createPackageInvoice,
   nextNumber,
   normalize,
   amountInWords,

@@ -9,6 +9,7 @@
  *                                                         franchisePincode?, franchiseBranch?, franchisePlace?,
  *                                                         franchiseAddress? }
  *   POST     /api/member/business-packages/:id/cancel   withdraw a pending request (E-Wallet amount refunded)
+ *   GET      /api/member/business-packages/:id/invoice  { html } Commerzaa tax invoice of an approved request
  *
  * Partner (partner token)
  *   GET      /api/partner/my-packages                   the member's requests, so the panel can show pending ones
@@ -32,6 +33,7 @@ const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const P = require('../lib/primeMeetings');
+const companyInvoice = require('../lib/companyInvoice');
 const fval = require('../lib/franchiseValidation');
 const { hashStaffPassword } = require('../lib/staffPassword');
 const { str, checkText, firstError } = require('../lib/validators');
@@ -57,6 +59,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 async function ensureSchemas() {
   await ensureCommerzaSchema();
+  await companyInvoice.ensureCompanyInvoiceSchema();
   await P.ensurePrimeMeetingSchema();
   await ensureBusinessPackageSchema();
 }
@@ -450,6 +453,19 @@ router.post('/api/member/business-packages/:id/cancel', ...memberGuard, asyncHan
 
 // ---- Partner --------------------------------------------------------------------------------------------------
 
+router.get('/api/member/business-packages/:id/invoice', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const row = await db.queryOne(
+    DB,
+    `SELECT i.* FROM dbo.commerza_member_package_requests r
+     JOIN dbo.commerza_company_invoices i ON i.id = r.invoice_id
+     WHERE r.id = @id AND r.member_regno = @regno`,
+    { id: posId(req.params.id), regno: Number(req.user.plid) }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'No invoice for this package yet' });
+  res.json({ status: 'true', invoiceNumber: row.invoice_number, html: companyInvoice.renderCompanyInvoiceHtml(row) });
+}));
+
 router.get('/api/partner/my-packages', ...partnerGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();
   const regno = await memberRegnoForPartner(Number(req.user.pmid), Number(req.user.memberRegno || 0));
@@ -783,9 +799,13 @@ const approveRequest = asyncHandler(async (req, res) => {
         }
       }
 
+      // Commerzaa's tax invoice (CGPL/26-27/NN) for what was paid, numbered in this same transaction.
+      const invoice = await companyInvoice.createPackageInvoice(t, { ...row, pmid: acct.pmid }, m, pay.amount, by);
+
       return t.queryOne(
         `UPDATE dbo.commerza_member_package_requests
          SET status = 'approved', payment_status = 'paid', pmid = @pmid,
+             invoice_id = @invoiceId, invoice_number = @invoiceNumber,
              subscription_id = @subId, prime_payment_id = @payId, franchise_id = @frId,
              collected_mode = @collected, payment_reference = @ref, paid_on = COALESCE(@paidOn::date, CURRENT_DATE),
              payment_notes = @notes, reviewed_by = @by, reviewed_at = NOW(),
@@ -796,6 +816,7 @@ const approveRequest = asyncHandler(async (req, res) => {
           id, pmid: acct.pmid, subId: subscriptionId, payId: primePaymentId, frId: franchiseId,
           collected: pay.mode === 'member_ewallet' ? 'ewallet' : pay.mode, ref: pay.referenceNo, paidOn: pay.paidOn,
           notes: pay.notes || remark, by, days: effectiveDays,
+          invoiceId: invoice ? Number(invoice.id) : null, invoiceNumber: invoice?.invoice_number || '',
         }
       );
     });
@@ -820,7 +841,8 @@ const approveRequest = asyncHandler(async (req, res) => {
   res.json({
     status: 'true',
     message: `${done.package_name} (${done.business_type}) approved for ${done.member_login}.${
-      done.area === 'town_franchise' ? ` Pincode ${done.franchise_pincode} assigned.` : ''} It is now active in their partner panel.${commissionNote}`,
+      done.area === 'town_franchise' ? ` Pincode ${done.franchise_pincode} assigned.` : ''} It is now active in their partner panel.${
+      done.invoice_number ? ` Tax invoice ${done.invoice_number} issued.` : ''}${commissionNote}`,
     request: requestOut(done),
   });
 });

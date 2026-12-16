@@ -77,6 +77,9 @@ function ensureBusinessPackageSchema() {
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_place VARCHAR(100);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_address VARCHAR(300);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_id INTEGER;
+      -- Commerzaa tax invoice issued at approval (commerza_company_invoices, CGPL/26-27/01 ...).
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_id INTEGER;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(40) NOT NULL DEFAULT '';
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -128,6 +131,8 @@ function requestOut(row) {
     franchisePlace: row.franchise_place || '',
     franchiseAddress: row.franchise_address || '',
     franchiseId: row.franchise_id == null ? 0 : Number(row.franchise_id),
+    invoiceId: row.invoice_id == null ? 0 : Number(row.invoice_id),
+    invoiceNumber: row.invoice_number || '',
     status: row.status,
     active: isActive(row),
     pmid: row.pmid == null ? 0 : Number(row.pmid),

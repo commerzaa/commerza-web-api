@@ -202,6 +202,10 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS invoice_date TIMESTAMP;
     CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_orders_invoice_number
       ON dbo.commerza_orders (pmid, invoice_number) WHERE invoice_number IS NOT NULL;
+    -- Numbers are printed <shop>/<26-27>/<0002>; numbers given before that read 14/2627/0002 and are rewritten once.
+    UPDATE dbo.commerza_orders
+      SET invoice_number = regexp_replace(invoice_number, '^(\\d+)/(\\d{2})(\\d{2})/(\\d+)$', '\\1/\\2-\\3/\\4')
+      WHERE invoice_number ~ '^\\d+/\\d{4}/\\d+$';
     -- Invoice numbers run in order per shop and financial year (GST rule 46: unique, consecutive within a year).
     CREATE TABLE IF NOT EXISTS dbo.commerza_invoice_counters (
       pmid BIGINT NOT NULL,
