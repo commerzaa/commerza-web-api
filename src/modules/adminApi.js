@@ -1570,7 +1570,7 @@ router.post('/api/admin/category-groups', ...guard, asyncHandler(async (req, res
     DB,
     `INSERT INTO tbl_categorygroupmaster (gmid, groupname, status, show_in_nav, nav_order, card_style, web_icon, web_image, app_icon, app_image)
      VALUES (@gmid, @groupname, 1, true, @navOrder, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
-    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle, webIcon: webIcon || null, webImage: webImage || null, appIcon: appIcon || null, appImage: appImage || null }
+    { gmid: nextId, groupname, navOrder: nextOrder, cardStyle, webIcon: webIcon || '', webImage: webImage || '', appIcon: appIcon || '', appImage: appImage || '' }
   );
   res.status(201).json({
     status: 'true',
@@ -1665,12 +1665,12 @@ router.post('/api/admin/categories', ...guard, asyncHandler(async (req, res) => 
       catid: nextId,
       catname,
       gmid,
-      imageUrl: imageUrl || null,
+      imageUrl: imageUrl || '',
       cardStyle,
-      webIcon: webIcon || null,
-      webImage: webImage || null,
-      appIcon: appIcon || null,
-      appImage: appImage || null,
+      webIcon: webIcon || '',
+      webImage: webImage || '',
+      appIcon: appIcon || '',
+      appImage: appImage || '',
     }
   );
   res.status(201).json({
@@ -1740,12 +1740,12 @@ router.post('/api/admin/subcategories', ...guard, asyncHandler(async (req, res) 
       scatid: nextId,
       scatname,
       catid,
-      imageUrl: imageUrl || null,
+      imageUrl: imageUrl || '',
       cardStyle,
-      webIcon: webIcon || null,
-      webImage: webImage || null,
-      appIcon: appIcon || null,
-      appImage: appImage || null,
+      webIcon: webIcon || '',
+      webImage: webImage || '',
+      appIcon: appIcon || '',
+      appImage: appImage || '',
     }
   );
   res.status(201).json({
@@ -1805,18 +1805,18 @@ router.post('/api/admin/subsubcategories', ...guard, asyncHandler(async (req, re
   await db.query(
     DB,
     `INSERT INTO tbl_sub_category (subcatid, catid, maincatid, subcatname, status, isdelete, sub_cat_imgname, card_style, web_icon, web_image, app_icon, app_image)
-     VALUES (@subcatid, @catid, @maincatid, @subcatname, 1, 0, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
+     VALUES (@subcatid, @catid, @maincatid, @subcatname, true, false, @imageUrl, @cardStyle, @webIcon, @webImage, @appIcon, @appImage)`,
     {
       subcatid: nextId,
       catid,
       maincatid: maincatid || 0,
       subcatname,
-      imageUrl: imageUrl || null,
+      imageUrl: imageUrl || '',
       cardStyle,
-      webIcon: webIcon || null,
-      webImage: webImage || null,
-      appIcon: appIcon || null,
-      appImage: appImage || null,
+      webIcon: webIcon || '',
+      webImage: webImage || '',
+      appIcon: appIcon || '',
+      appImage: appImage || '',
     }
   );
   res.status(201).json({
