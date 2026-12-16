@@ -1196,4 +1196,195 @@ router.patch('/api/admin/bookings/:id/assign', ...guard, asyncHandler(async (req
   res.json({ status: 'true', message: 'Booking provider updated', booking: updated });
 }));
 
+router.loadAllProfessionalPersons = loadAllProfessionalPersons;
+router.loadAllServicePersons = async function loadAllServicePersons() {
+  await ensureServiceProfessionalSchema();
+  await ensureBusinessPackageSchema();
+
+  const [partnerRows, requestOnlyRows] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT pm.pmid, pm.companyname, pm.mobileno, pm.comemailid, pm.address, pm.pincode,
+              pm.areaname, pm.city AS pm_city, pm.state AS pm_state, pm.active AS pm_active,
+              pm.isverified, pm.doc AS pm_created_at, pm.gstno,
+              pl.plid, pl.loginid, pl.phone AS pl_phone, pl.emailid AS pl_email,
+              pl.fname, pl.lname, pl.lastlogin, pl.referalcode,
+              b.member_regno, COALESCE(pt.name, b.business_type) AS business_type,
+              sd.shop_category, sd.professional_category_id, sd.city AS sd_city, sd.state AS sd_state,
+              sd.landmark, sd.map_address, sd.latitude, sd.longitude,
+              sd.opening_time, sd.closing_time, sd.working_days,
+              sd.shop_logo_url, sd.shop_banner_url,
+              sc.id AS cat_id, sc.name AS cat_name, sc.icon_url AS cat_icon, sc.image_url AS cat_image,
+              sub.id AS sub_id, sub.package_id AS sub_package_id, sub.package_name AS sub_package_name,
+              sub.amount_expected AS sub_amount_expected, sub.amount_paid AS sub_amount_paid,
+              sub.offer_price AS sub_offer_price, sub.status AS sub_status, sub.starts_at AS sub_starts_at, sub.expires_at AS sub_expires_at,
+              COALESCE(pkg.price, rpkg.price) AS resolved_pkg_price,
+              COALESCE(pkg.offer_price, rpkg.offer_price) AS resolved_pkg_offer_price,
+              req.id AS req_id, req.status AS req_status, req.starts_at AS req_starts_at, req.expires_at AS req_expires_at,
+              (SELECT COUNT(*)::int FROM dbo.commerza_service_bookings bk
+               WHERE bk.assigned_pmid = pm.pmid) AS booking_count
+       FROM dbo.portal_master pm
+       LEFT JOIN LATERAL (
+         SELECT plid, loginid, phone, emailid, fname, lname, lastlogin, referalcode
+         FROM dbo.portal_login WHERE pmid = pm.pmid ORDER BY plid ASC LIMIT 1
+       ) pl ON TRUE
+       LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pm.pmid
+       LEFT JOIN dbo.commerza_package_types pt
+         ON pt.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(pt.name) = lower(b.business_type))
+       LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+       LEFT JOIN dbo.commerza_service_categories sc
+         ON lower(COALESCE(sd.shop_category, '')) = lower(sc.name)
+       LEFT JOIN LATERAL (
+         SELECT s.* FROM dbo.commerza_partner_subscriptions s WHERE s.pmid = pm.pmid ORDER BY s.id DESC LIMIT 1
+       ) sub ON TRUE
+       LEFT JOIN dbo.commerza_packages pkg ON pkg.id = sub.package_id
+       LEFT JOIN LATERAL (
+         SELECT r.* FROM dbo.commerza_member_package_requests r WHERE r.pmid = pm.pmid ORDER BY r.id DESC LIMIT 1
+       ) req ON TRUE
+       LEFT JOIN dbo.commerza_packages rpkg ON rpkg.id = req.package_id
+       WHERE lower(COALESCE(pt.name, b.business_type, '')) IN ('service', 'services')
+       ORDER BY pm.pmid DESC`
+    ),
+    db.query(
+      DB,
+      `SELECT r.*, pkg.code AS pkg_code, pkg.name AS pkg_name, pkg.price AS pkg_price, pkg.offer_price AS pkg_offer_price
+       FROM dbo.commerza_member_package_requests r
+       LEFT JOIN dbo.commerza_packages pkg ON pkg.id = r.package_id
+       WHERE lower(r.business_type) IN ('service', 'services')
+         AND r.status <> 'paying'
+         AND (r.pmid IS NULL OR r.pmid = 0 OR NOT EXISTS (SELECT 1 FROM dbo.portal_master pm WHERE pm.pmid = r.pmid))
+       ORDER BY r.id DESC`
+    ),
+  ]);
+
+  const list = [];
+  for (const r of partnerRows) {
+    const expiresAt = r.sub_expires_at || r.req_expires_at || null;
+    const startsAt = r.sub_starts_at || r.req_starts_at || null;
+    const effectiveStatus = computeEffectiveStatus({
+      requestStatus: r.req_status || '',
+      shopActive: r.pm_active !== false,
+      subStatus: r.sub_status || '',
+      expiresAt,
+    });
+    list.push({
+      personKey: `pm-${r.pmid}`,
+      pmid: Number(r.pmid),
+      requestId: r.req_id ? Number(r.req_id) : null,
+      companyName: r.companyname || '',
+      fullName: [r.fname, r.lname].filter(Boolean).join(' ').trim() || r.loginid || '',
+      phone: r.mobileno || r.pl_phone || '',
+      email: r.comemailid || r.pl_email || '',
+      city: r.sd_city || r.pm_city || '',
+      state: r.sd_state || r.pm_state || '',
+      pincode: r.pincode || '',
+      landmark: r.landmark || '',
+      mapAddress: r.map_address || '',
+      openingTime: r.opening_time || '',
+      closingTime: r.closing_time || '',
+      workingDays: r.working_days || '',
+      shopLogoUrl: r.shop_logo_url || '',
+      isVerified: Boolean(r.isverified),
+      businessType: r.business_type || 'service',
+      categoryId: r.cat_id ? Number(r.cat_id) : null,
+      categoryName: r.cat_name || r.shop_category || '',
+      categoryIcon: r.cat_icon || '',
+      categoryImage: r.cat_image || '',
+      packageId: r.sub_package_id ? Number(r.sub_package_id) : null,
+      packageName: r.sub_package_name || '',
+      packagePrice: r.resolved_pkg_price != null ? Number(r.resolved_pkg_price) : null,
+      packageOfferPrice: r.resolved_pkg_offer_price != null ? Number(r.resolved_pkg_offer_price) : null,
+      startsAt,
+      expiresAt,
+      effectiveStatus,
+      bookingCount: Number(r.booking_count || 0),
+      createdAt: r.pm_created_at || null,
+    });
+  }
+  for (const r of requestOnlyRows) {
+    const effectiveStatus = computeEffectiveStatus({
+      requestStatus: r.status || '',
+      shopActive: true,
+      subStatus: '',
+      expiresAt: r.expires_at,
+    });
+    list.push({
+      personKey: `req-${r.id}`,
+      pmid: null,
+      requestId: Number(r.id),
+      companyName: r.member_name || '',
+      fullName: r.member_name || r.member_login || '',
+      phone: r.member_mobile || '',
+      email: r.member_email || '',
+      city: '',
+      state: '',
+      pincode: '',
+      landmark: '',
+      mapAddress: '',
+      openingTime: '',
+      closingTime: '',
+      workingDays: '',
+      shopLogoUrl: '',
+      isVerified: false,
+      businessType: r.business_type || 'service',
+      categoryId: null,
+      categoryName: '',
+      categoryIcon: '',
+      categoryImage: '',
+      packageId: r.package_id ? Number(r.package_id) : null,
+      packageName: r.pkg_name || r.package_name || '',
+      packagePrice: r.pkg_price != null ? Number(r.pkg_price) : (r.list_price != null ? Number(r.list_price) : null),
+      packageOfferPrice: r.pkg_offer_price != null ? Number(r.pkg_offer_price) : null,
+      startsAt: r.starts_at || null,
+      expiresAt: r.expires_at || null,
+      effectiveStatus,
+      bookingCount: 0,
+      createdAt: r.created_at || null,
+    });
+  }
+  return list;
+};
+
+router.get('/api/admin/service-persons', ...guard, asyncHandler(async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+  const status = String(req.query.status || 'all').trim().toLowerCase();
+  const search = String(req.query.search || '').trim().toLowerCase();
+
+  const [allPersons, categories] = await Promise.all([
+    router.loadAllServicePersons(),
+    db.query(
+      DB,
+      `SELECT id, name, icon_url, image_url, status::int AS status
+       FROM dbo.commerza_service_categories
+       ORDER BY status DESC, sort_order ASC, id ASC`
+    ),
+  ]);
+
+  const counts = { all: allPersons.length, active: 0, pending: 0, expired: 0, suspended: 0, rejected: 0 };
+  for (const p of allPersons) {
+    if (p.effectiveStatus in counts) counts[p.effectiveStatus] += 1;
+  }
+
+  let filtered = allPersons;
+  if (status !== 'all') filtered = filtered.filter((p) => p.effectiveStatus === status);
+  if (search) {
+    filtered = filtered.filter((p) =>
+      String(p.companyName || '').toLowerCase().includes(search) ||
+      String(p.fullName || '').toLowerCase().includes(search) ||
+      String(p.phone || '').toLowerCase().includes(search) ||
+      String(p.categoryName || '').toLowerCase().includes(search)
+    );
+  }
+
+  const total = filtered.length;
+  const pageRows = filtered.slice(offset, offset + limit);
+  res.json({
+    status: 'true',
+    persons: pageRows,
+    counts,
+    categories,
+    pagination: buildPagination(page, limit, total),
+  });
+}));
+
 module.exports = router;
