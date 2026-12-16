@@ -146,7 +146,15 @@ async function pageMeta(def, role) {
     const type = ['textarea', 'number'].includes(o.type) ? o.type : 'text';
     fields.push({ key, label, type, required: Boolean(o.required), max: o.max, hint: o.hint, options });
   }
+  // Extra list filters (def.filters): dropdowns whose options are fixed or read from the database.
+  const filters = [];
+  for (const f of def.filters || []) {
+    const options = f.lookup ? (await db.query(DB, f.lookup)).map((r) => [String(r.value), String(r.label ?? r.value)]) : f.options;
+    filters.push({ key: f.key, label: f.label, options });
+  }
   return {
+    filters,
+    sorts: Object.entries(def.sorts || {}).map(([key, s]) => [key, s.label]),
     title: def.title, group: def.group, fields, list: def.list !== false, bulk: Boolean(def.bulk), ticket: Boolean(def.ticket),
     canCreate: write && canCreate(def), canEdit: write && canEdit(def), readOnly: Boolean(def.readOnly), hasDate: Boolean(def.date),
     statuses: def.status ? def.status.options : [],
@@ -193,10 +201,20 @@ router.get('/api/admin/bo/:page', ...pageGuard, handle(async (req, res) => {
     conds.push(`${def.status.sql} = @status`);
     params.status = q('status');
   }
+  // ?f_<key>=value for each def.filters entry (compared as text).
+  (def.filters || []).forEach((f, i) => {
+    const v = q(`f_${f.key}`);
+    if (!v) return;
+    if (v.length > 100 || (f.options && !f.options.some(([o]) => o === v))) throw fail(400, `Invalid ${f.label} filter`);
+    conds.push(`(${f.sql})::text = @f${i}`);
+    params[`f${i}`] = v;
+  });
+  const sort = own(def.sorts || {}, q('sort'));
+  const orderBy = sort ? `${sort.sql}, ${def.id} DESC` : `${def.id} DESC`;
   const where = conds.join(' AND ');
   const total = await db.scalar(DB, `SELECT COUNT(*)::int FROM ${def.from} WHERE ${where}`, params);
   const rows = await db.query(DB, `SELECT ${def.id} AS "_id", ${def.cols.map(([k, , sql]) => `${sql} AS "${k}"`).join(', ')}
-    FROM ${def.from} WHERE ${where} ORDER BY ${def.id} DESC LIMIT @limit OFFSET @offset`, { ...params, limit, offset: (pageNo - 1) * limit });
+    FROM ${def.from} WHERE ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, { ...params, limit, offset: (pageNo - 1) * limit });
   return res.json({ status: 'true', meta, rows, total: Number(total) });
 }));
 

@@ -15,6 +15,8 @@ const MAX_ROWS = 1000;
 const HEADER_FIELDS = [
   ['skip', /^(s\.?\s*no\.?|sl\.?\s*no\.?|sr\.?\s*no\.?|#|no\.?)$/],
   ['mrp', /\bm\.?r\.?p\b|max(imum)?\s*retail/],
+  // Before 'code': "HSN Code" / "HSN/SAC" is the HSN, not the product code.
+  ['hsn', /\bhsn\b/],
   ['price', /offer|selling|our\s*rate|our\s*price|sale\s*price|special|net\s*(rate|price)|discount(ed)?\s*price|\bsp\b|\brate\b|\bprice\b/],
   ['code', /\b(code|sku|item\s*no|product\s*id|item\s*id)\b/],
   ['brand', /\b(brand|make|company|manufacturer)\b/],
@@ -22,7 +24,6 @@ const HEADER_FIELDS = [
   ['stock', /\b(stock|available|availability|inventory|qty|quantity)\b/],
   ['category', /\b(category|type|section|group|department)\b/],
   ['description', /\b(description|details|remarks)\b/],
-  ['hsn', /\bhsn\b/],
   ['name', /\b(item|product|name|particulars|article|goods)\b/],
 ];
 
@@ -55,6 +56,12 @@ function money(v) {
   const s = clean(v).replace(/₹|rs\.?|inr|\/-|,/gi, '').trim();
   if (!/^\d+(\.\d+)?$/.test(s)) return null;
   return Number(Number(s).toFixed(2));
+}
+
+/** HSN from a cell. Excel stores 04011000 as the number 4011000: put the lost leading zero back. */
+function hsnCell(v) {
+  const s = clean(v).replace(/[\s.-]/g, '');
+  return /^\d{3}$|^\d{5}$|^\d{7}$/.test(s) ? `0${s}` : s;
 }
 
 function wholeNumber(v) {
@@ -138,7 +145,7 @@ function rowsFromGrid(grid, source) {
       stock: wholeNumber(r.stock),
       categoryText: r.category || section || '',
       description: r.description || '',
-      hsn: r.hsn || '',
+      hsn: hsnCell(r.hsn),
     });
     if (rows.length >= MAX_ROWS) break;
   }

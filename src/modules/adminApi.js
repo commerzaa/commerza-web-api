@@ -13,6 +13,7 @@ const fval = require('../lib/franchiseValidation');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const orderInvoice = require('../lib/orderInvoice');
 const { ensureFileUploadSchema, fileKind } = require('../lib/productFileUploads');
 const partnerMenus = require('../lib/partnerMenus');
 const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
@@ -1018,6 +1019,10 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
   else if (statusFilter === 'approved') where += ' AND COALESCE(sp.isverified, 0) = 1';
   else if (statusFilter === 'rejected') where += ' AND COALESCE(sp.isverified, 0) = 2';
 
+  // source=single: products added one by one (QC approval); source=file: products from a seller's Excel upload.
+  const UPLOADED = 'sp.sprid IN (SELECT sprid FROM commerza_product_meta WHERE upload_id IS NOT NULL)';
+  if (req.query.source === 'single') where += ` AND NOT ${UPLOADED}`;
+  else if (req.query.source === 'file') where += ` AND ${UPLOADED}`;
   if (pmidFilter > 0) where += ' AND mp.companyid = @pmidFilter';
   if (catidFilter > 0) where += ' AND mp.catid = @catidFilter';
   if (search) {
@@ -1254,6 +1259,9 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
             COALESCE(sp.breadth_cms, meta.breadth_cm) AS breadth_cm,
             COALESCE(sp.height_cms, meta.height_cm) AS height_cm,
             COALESCE(NULLIF(sp.hsn, ''), meta.hsn_code) AS hsn_code,
+            meta.gst_rate::float AS gst_rate,
+            COALESCE(meta.cashback_points, 0)::float AS cashback_points,
+            COALESCE(NULLIF(sp.dap, 0), NULLIF(sp.actualprice, 0), sp.sellmrp, 0) AS selling_price,
             COALESCE(NULLIF(sp.rejectremark, ''), meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -1277,10 +1285,15 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
     ).catch(() => []),
     db.query(
       DB,
-      `SELECT sprid, subprcode, prskucode, color, color_hex, size, qty, stocknet, actualprice, sellmrp, isverified, isactive, productimages
-       FROM ims_subproduct
-       WHERE mprid = @mprid
-       ORDER BY sprid ASC`,
+      `SELECT v.sprid, v.subprcode, v.prskucode, v.color, v.color_hex, v.size, v.qty, v.stocknet, v.actualprice, v.sellmrp,
+              COALESCE(NULLIF(v.dap, 0), NULLIF(v.actualprice, 0), v.sellmrp, 0) AS selling_price,
+              COALESCE(NULLIF(v.hsn, ''), vm.hsn_code, '') AS hsn_code, vm.gst_rate::float AS gst_rate,
+              COALESCE(vm.cashback_points, 0)::float AS cashback_points,
+              v.isverified, v.isactive, v.productimages
+       FROM ims_subproduct v
+       LEFT JOIN commerza_product_meta vm ON vm.sprid = v.sprid
+       WHERE v.mprid = @mprid
+       ORDER BY v.sprid ASC`,
       { mprid: row.mprid }
     ).catch(() => []),
   ]);
@@ -1937,20 +1950,87 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
 }));
 
+// ---- Order list filters (Overall Order and Website Orders pages) ---------------------------
+/** Selling-side sorts for order lists; default newest first. */
+const ORDER_SORTS = {
+  newest: 'o.created_at DESC',
+  oldest: 'o.created_at ASC',
+  amount_high: 'o.total_amount DESC',
+  amount_low: 'o.total_amount ASC',
+  customer: 'lower(o.customer_name) ASC',
+};
+
+/**
+ * WHERE conditions for an order list from the query string (table alias o, shop alias pm).
+ * search / q: order no., invoice no., customer, phone, email, pincode, state, shop
+ * status, payment (paymentStatus), delivery (deliveryMethod), source, shop (pmid), state, invoice (yes|no),
+ * from / to (order date), min / max (order total), sort.
+ */
+function orderListFilters(query) {
+  const val = (...keys) => {
+    for (const k of keys) {
+      const v = typeof query[k] === 'string' ? query[k].trim() : '';
+      if (v && v.toLowerCase() !== 'all') return v.slice(0, 120);
+    }
+    return '';
+  };
+  const conds = [];
+  const params = {};
+  const eq = (sql, key, v) => { if (v) { conds.push(`LOWER(COALESCE(${sql}, '')) = LOWER(@${key})`); params[key] = v; } };
+  eq('o.fulfillment_status', 'fStatus', val('status'));
+  eq('o.payment_status', 'fPayment', val('payment', 'paymentStatus'));
+  eq('o.delivery_method', 'fDelivery', val('delivery', 'deliveryMethod'));
+  eq('o.order_source', 'fSource', val('source'));
+  eq('o.delivery_state', 'fState', val('state'));
+  const shop = parseInt(val('shop'), 10);
+  if (shop > 0) { conds.push('o.pmid = @fShop'); params.fShop = shop; }
+  const invoice = val('invoice').toLowerCase();
+  if (invoice === 'yes') conds.push('o.invoice_number IS NOT NULL');
+  if (invoice === 'no') conds.push('o.invoice_number IS NULL');
+  const date = (k) => (/^\d{4}-\d{2}-\d{2}$/.test(val(k)) ? val(k) : '');
+  if (date('from')) { conds.push('o.created_at >= @fFrom::date'); params.fFrom = date('from'); }
+  if (date('to')) { conds.push("o.created_at < @fTo::date + interval '1 day'"); params.fTo = date('to'); }
+  const amount = (k) => { const n = Number(val(k)); return val(k) !== '' && Number.isFinite(n) && n >= 0 ? n : null; };
+  if (amount('min') !== null) { conds.push('o.total_amount >= @fMin'); params.fMin = amount('min'); }
+  if (amount('max') !== null) { conds.push('o.total_amount <= @fMax'); params.fMax = amount('max'); }
+  const q = val('search', 'q');
+  if (q) {
+    conds.push(`concat_ws(' ', o.order_number, o.invoice_number, o.customer_name, o.customer_phone, o.customer_email,
+      o.delivery_pincode, o.delivery_state, pm.companyname) ILIKE @fQ`);
+    params.fQ = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
+  }
+  const orderBy = ORDER_SORTS[val('sort')] || ORDER_SORTS.newest;
+  return { conds, params, orderBy };
+}
+
+/** Dropdown choices for the order filters: values that occur in the orders. */
+router.get('/api/admin/orders/filter-options', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const distinct = (col) => db.query(DB,
+    `SELECT DISTINCT ${col} AS v FROM commerza_orders WHERE COALESCE(${col}, '') <> '' ORDER BY 1 LIMIT 200`).then((r) => r.map((x) => x.v));
+  const [statuses, payments, deliveries, sources, states, shops] = await Promise.all([
+    distinct('fulfillment_status'), distinct('payment_status'), distinct('delivery_method'), distinct('order_source'), distinct('delivery_state'),
+    db.query(DB, `SELECT DISTINCT o.pmid AS value, COALESCE(NULLIF(pm.companyname, ''), 'Shop #' || o.pmid) AS label
+      FROM commerza_orders o LEFT JOIN portal_master pm ON pm.pmid = o.pmid ORDER BY 2 LIMIT 500`),
+  ]);
+  res.json({
+    status: 'true',
+    statuses, payments, deliveries, sources, states,
+    shops: shops.map((s) => ({ value: String(s.value), label: s.label })),
+    sorts: [['newest', 'Newest first'], ['oldest', 'Oldest first'], ['amount_high', 'Amount: high to low'], ['amount_low', 'Amount: low to high'], ['customer', 'Customer A–Z']],
+  });
+}));
+
 // ---- Orders & Disputes ---------------------------------------------------------------------
 router.get('/api/admin/orders', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const status = String(req.query.status || 'all').toLowerCase();
-  const search = String(req.query.search || '').trim();
   const page = Math.max(1, parseInt(req.query.page || 1, 10) || 1);
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || 25, 10) || 25));
   const offset = (page - 1) * limit;
 
-  let where = '1=1';
-  if (status && status !== 'all') where += ' AND o.fulfillment_status = @status';
-  if (search) where += ' AND (o.order_number ILIKE @q OR o.customer_name ILIKE @q OR o.customer_phone ILIKE @q OR pm.companyname ILIKE @q)';
-
-  const params = { status, q: `%${search}%`, limit, offset };
+  const f = orderListFilters(req.query);
+  const where = ['1=1', ...f.conds].join(' AND ');
+  const params = { ...f.params, limit, offset };
   const total = Number(await db.scalar(
     DB,
     `SELECT COUNT(*)::int FROM commerza_orders o LEFT JOIN portal_master pm ON pm.pmid = o.pmid WHERE ${where}`,
@@ -1967,7 +2047,7 @@ router.get('/api/admin/orders', ...guard, asyncHandler(async (req, res) => {
        SELECT * FROM commerza_shipments sh WHERE sh.order_id = o.id ORDER BY sh.id DESC LIMIT 1
      ) s ON TRUE
      WHERE ${where}
-     ORDER BY o.id DESC
+     ORDER BY ${f.orderBy}, o.id DESC
      LIMIT @limit OFFSET @offset`,
     params
   );
@@ -1976,6 +2056,139 @@ router.get('/api/admin/orders', ...guard, asyncHandler(async (req, res) => {
     orders,
     pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   });
+}));
+
+/**
+ * GST tax invoice of any order (the same page the shop and the customer see; src/lib/orderInvoice.js).
+ * Opening it gives the order its invoice number if it has none yet. ?format=html returns just the page.
+ */
+router.get('/api/admin/orders/:id/invoice', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const out = await orderInvoice.invoiceForOrder(parseInt(req.params.id, 10) || 0, '1=1', {});
+  if (out.error) return res.status(out.status).json({ status: 'false', message: out.error });
+  if (req.query.format === 'html') return res.type('html').send(out.html);
+  res.json({ status: 'true', invoice: out.invoice, html: out.html });
+}));
+
+// ---- Commerzaa company tax invoices (CGPL/26-27/01 ...; src/lib/companyInvoice.js) ----------------
+const companyInvoice = require('../lib/companyInvoice');
+const ciStates = () => Array.from({ length: 38 }, (_, i) => orderInvoice.findState(String(i + 1))).filter(Boolean);
+const ciView = (row) => ({ ...companyInvoice.normalize(row), createdBy: row.created_by, createdAt: row.created_at, cancelReason: row.cancel_reason, cancelledAt: row.cancelled_at, pmid: row.pmid });
+const ciError = (res, e) => {
+  if (e && e.status === 400) return res.status(400).json({ status: 'false', message: e.message });
+  throw e;
+};
+
+/** Company details, GST rates, states, financial years in use and the next number for ?date=. */
+router.get('/api/admin/company-invoices/meta', ...guard, asyncHandler(async (req, res) => {
+  await companyInvoice.ensureCompanyInvoiceSchema();
+  const [next, years] = await Promise.all([
+    companyInvoice.nextNumber(req.query.date),
+    db.query(DB, 'SELECT DISTINCT fin_year FROM dbo.commerza_company_invoices ORDER BY fin_year DESC'),
+  ]);
+  const { logoUrl, ...company } = companyInvoice.COMPANY;
+  res.json({
+    status: 'true', company, rates: companyInvoice.RATES, defaultSac: companyInvoice.DEFAULT_SAC, states: ciStates(),
+    next, finYears: years.map((r) => ({ value: r.fin_year, label: `${r.fin_year.slice(0, 2)}-${r.fin_year.slice(2)}` })),
+  });
+}));
+
+/** Shops to bill: login id (customer id), name, address, email, phone, GSTIN, state and their latest packages. */
+router.get('/api/admin/company-invoices/customers', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const q = String(req.query.q || '').trim().slice(0, 80);
+  if (q.length < 2) return res.json({ status: 'true', customers: [] });
+  const rows = await db.query(DB, `
+    SELECT pm.pmid, pm.companyname, pm.mobileno, pm.comemailid, pm.address, pm.pincode, pm.areaname,
+           COALESCE(sd.gst_number, '') AS gstin, COALESCE(sd.city, '') AS city, COALESCE(sd.state, '') AS state, pl.login_id
+      FROM portal_master pm
+      LEFT JOIN commerza_shop_details sd ON sd.pmid = pm.pmid
+      LEFT JOIN LATERAL (SELECT COALESCE(NULLIF(loginid, ''), username, '') AS login_id FROM portal_login l WHERE l.pmid = pm.pmid ORDER BY plid ASC LIMIT 1) pl ON TRUE
+     WHERE pm.companyname ILIKE @q OR pm.mobileno ILIKE @q OR pm.comemailid ILIKE @q OR pl.login_id ILIKE @q
+           OR COALESCE(sd.gst_number, '') ILIKE @q OR pm.pmid::text = @exact
+     ORDER BY pm.pmid DESC LIMIT 15`, { q: `%${q.replace(/[\\%_]/g, '\\$&')}%`, exact: q });
+  const ids = rows.map((r) => Number(r.pmid));
+  const subs = ids.length ? await db.query(DB, `
+    SELECT id, pmid, package_name, amount_paid, amount_expected, status, created_at
+      FROM commerza_partner_subscriptions WHERE pmid = ANY(@ids::bigint[]) ORDER BY id DESC`, { ids }) : [];
+  const customers = rows.map((r) => {
+    const gstin = String(r.gstin || '').toUpperCase().replace(/\s/g, '');
+    const state = orderInvoice.findState(/^\d{2}/.test(gstin) ? gstin.slice(0, 2) : r.state) || null;
+    const address = [r.address, r.areaname, r.city, r.state, r.pincode].map((s) => String(s || '').trim()).filter(Boolean)
+      .filter((s, i, a) => a.findIndex((x) => x.toLowerCase() === s.toLowerCase()) === i).join(', ');
+    return {
+      pmid: Number(r.pmid), customerId: r.login_id || '', name: r.companyname || '', address, email: r.comemailid || '',
+      phone: r.mobileno || '', gstin, stateCode: state ? state.code : '',
+      packages: subs.filter((s) => Number(s.pmid) === Number(r.pmid)).slice(0, 5).map((s) => ({
+        id: s.id, name: s.package_name, amount: Number(s.amount_paid) || Number(s.amount_expected) || 0, status: s.status, date: s.created_at,
+      })),
+    };
+  });
+  res.json({ status: 'true', customers });
+}));
+
+router.get('/api/admin/company-invoices', ...guard, asyncHandler(async (req, res) => {
+  await companyInvoice.ensureCompanyInvoiceSchema();
+  const { page, limit, offset } = parsePagination(req.query, 20, 100);
+  const conds = ['1=1'];
+  const params = { limit, offset };
+  const search = String(req.query.search || '').trim().slice(0, 80);
+  if (search) {
+    conds.push('(invoice_number ILIKE @q OR customer_name ILIKE @q OR customer_id ILIKE @q OR gstin ILIKE @q OR phone ILIKE @q OR email ILIKE @q)');
+    params.q = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+  }
+  if (/^\d{4}$/.test(String(req.query.fy || ''))) { conds.push('fin_year = @fy'); params.fy = String(req.query.fy); }
+  if (['active', 'cancelled'].includes(req.query.status)) { conds.push('status = @status'); params.status = req.query.status; }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || ''))) { conds.push('invoice_date >= @from::date'); params.from = req.query.from; }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || ''))) { conds.push('invoice_date <= @to::date'); params.to = req.query.to; }
+  const where = conds.join(' AND ');
+  const [total, rows, sums] = await Promise.all([
+    db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_company_invoices WHERE ${where}`, params),
+    db.query(DB, `SELECT * FROM dbo.commerza_company_invoices WHERE ${where} ORDER BY invoice_date DESC, fin_year DESC, seq DESC LIMIT @limit OFFSET @offset`, params),
+    db.queryOne(DB, `SELECT COALESCE(SUM(taxable_total), 0) AS taxable, COALESCE(SUM(cgst + sgst + igst), 0) AS gst, COALESCE(SUM(grand_total), 0) AS total
+                       FROM dbo.commerza_company_invoices WHERE ${where} AND status = 'active'`, params),
+  ]);
+  res.json({
+    status: 'true', invoices: rows.map(ciView), pagination: buildPagination(page, limit, total),
+    totals: { taxable: Number(sums.taxable), gst: Number(sums.gst), total: Number(sums.total) },
+  });
+}));
+
+/** Form preview: the printable page without saving or taking a number. */
+router.post('/api/admin/company-invoices/preview', ...guard, asyncHandler(async (req, res) => {
+  try {
+    const inv = companyInvoice.computeInvoice(req.body || {});
+    const next = await companyInvoice.nextNumber(inv.invoiceDate);
+    res.json({ status: 'true', invoice: { ...inv, number: next.number }, html: companyInvoice.renderCompanyInvoiceHtml({ ...inv, number: next.number }, { preview: true }) });
+  } catch (e) { ciError(res, e); }
+}));
+
+router.post('/api/admin/company-invoices', ...guard, asyncHandler(async (req, res) => {
+  try {
+    const row = await companyInvoice.createInvoice(req.body || {}, req.user?.userName || 'admin');
+    res.status(201).json({ status: 'true', message: `Invoice ${row.invoice_number} created`, invoice: ciView(row), html: companyInvoice.renderCompanyInvoiceHtml(row) });
+  } catch (e) { ciError(res, e); }
+}));
+
+router.get('/api/admin/company-invoices/:id', ...guard, asyncHandler(async (req, res) => {
+  await companyInvoice.ensureCompanyInvoiceSchema();
+  const row = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_company_invoices WHERE id = @id', { id: parseInt(req.params.id, 10) || 0 });
+  if (!row) return res.status(404).json({ status: 'false', message: 'Invoice not found' });
+  const html = companyInvoice.renderCompanyInvoiceHtml(row);
+  if (req.query.format === 'html') return res.type('html').send(html);
+  res.json({ status: 'true', invoice: ciView(row), html });
+}));
+
+/** Cancels an invoice. Its number stays used (never reissued), as GST requires. */
+router.post('/api/admin/company-invoices/:id/cancel', ...guard, asyncHandler(async (req, res) => {
+  await companyInvoice.ensureCompanyInvoiceSchema();
+  const reason = String(req.body?.reason || '').trim().slice(0, 300);
+  if (!reason) return res.status(400).json({ status: 'false', message: 'Enter the reason for cancelling' });
+  const row = await db.queryOne(DB, `
+    UPDATE dbo.commerza_company_invoices SET status = 'cancelled', cancel_reason = @reason, cancelled_at = NOW()
+     WHERE id = @id AND status = 'active' RETURNING *`, { id: parseInt(req.params.id, 10) || 0, reason });
+  if (!row) return res.status(404).json({ status: 'false', message: 'Invoice not found or already cancelled' });
+  res.json({ status: 'true', message: `Invoice ${row.invoice_number} cancelled`, invoice: ciView(row) });
 }));
 
 /** Allowed order steps. Delivered and cancelled are final. */
@@ -4161,50 +4374,23 @@ router.post('/api/admin/franchises/:id/cod/remit', ...guard, asyncHandler(async 
 router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const q = String(req.query.q || '').trim();
-  const status = String(req.query.status || 'all').trim().toLowerCase();
-  const deliveryMethod = String(req.query.deliveryMethod || 'all').trim().toLowerCase();
-  const paymentStatus = String(req.query.paymentStatus || 'all').trim().toLowerCase();
-  const from = String(req.query.from || '').trim();
-  const to = String(req.query.to || '').trim();
   const franchiseOnly = String(req.query.franchiseOnly || 'false') === 'true';
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 25));
   const offset = (page - 1) * limit;
 
-  const conds = ['1=1'];
-  const params = { limit, offset };
-
-  if (status && status !== 'all') {
-    conds.push('LOWER(COALESCE(o.fulfillment_status, \'\')) = @status');
-    params.status = status;
-  }
-  if (deliveryMethod && deliveryMethod !== 'all') {
-    conds.push('LOWER(COALESCE(o.delivery_method, \'\')) = @deliveryMethod');
-    params.deliveryMethod = deliveryMethod;
-  }
-  if (paymentStatus && paymentStatus !== 'all') {
-    conds.push('LOWER(COALESCE(o.payment_status, \'\')) = @paymentStatus');
-    params.paymentStatus = paymentStatus;
-  }
-  if (from) {
-    conds.push('o.created_at::date >= @from::date');
-    params.from = from;
-  }
-  if (to) {
-    conds.push('o.created_at::date <= @to::date');
-    params.to = to;
-  }
+  // Shared order filters (status, payment, delivery, source, shop, state, invoice, dates, amount, sort); the search
+  // here also matches the franchise AWB.
+  const f = orderListFilters({ ...req.query, q: '', search: '' });
+  const conds = ['1=1', ...f.conds];
+  const params = { ...f.params, limit, offset };
   if (q) {
     conds.push(`(
-      o.order_number ILIKE @q
-      OR o.customer_name ILIKE @q
-      OR o.customer_phone ILIKE @q
-      OR o.customer_email ILIKE @q
-      OR o.delivery_pincode ILIKE @q
-      OR COALESCE(pm.companyname, '') ILIKE @q
+      concat_ws(' ', o.order_number, o.invoice_number, o.customer_name, o.customer_phone, o.customer_email,
+        o.delivery_pincode, o.delivery_state, pm.companyname) ILIKE @q
       OR COALESCE(fs.awb, '') ILIKE @q
     )`);
-    params.q = `%${q}%`;
+    params.q = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
   }
   if (franchiseOnly) {
     conds.push('(fs.id IS NOT NULL OR tf.id IS NOT NULL)');
@@ -4241,7 +4427,7 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
               COALESCE(f.code, tf.code, '') AS franchise_code,
               COALESCE(f.name, tf.name, '') AS franchise_name
        ${fromSql}
-       ORDER BY o.created_at DESC
+       ORDER BY ${f.orderBy}, o.id DESC
        LIMIT @limit OFFSET @offset`,
       params
     ),

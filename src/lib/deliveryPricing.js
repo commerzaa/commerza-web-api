@@ -4,6 +4,14 @@ const db = require('../db');
 const { haversineKm } = require('./deliveryDispatch');
 const shiprocket = require('./shiprocket');
 const { sellingPrice, unavailableReason } = require('./productPrice');
+const gstRates = require('./gstRates');
+
+/** { hsn, gstRate } of a product at a selling price: from its HSN (apparel depends on price), else the saved rate. */
+function itemGst(meta, price) {
+  const check = gstRates.checkHsn(meta.hsn);
+  if (check.hsn) return { hsn: check.hsn, gstRate: gstRates.rateAt(check.rule, price) };
+  return { hsn: String(meta.hsn || ''), gstRate: meta.gst_rate === null || meta.gst_rate === undefined ? null : Number(meta.gst_rate) };
+}
 
 const DB = 'shopping';
 const PINCODE_CACHE = new Map();
@@ -328,10 +336,12 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(pm.companyname, 'Commerzaa Store') AS store_name,
               sp.sellmrp, sp.actualprice, sp.dap, sp.offer_start_at, sp.offer_end_at,
               sp.isverified, sp.isactive, sp.isoutofstock, sp.stocknet, sp.unit,
-              mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified
+              mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified,
+              COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
        LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+       LEFT JOIN dbo.commerza_product_meta gm ON gm.sprid = sp.sprid
        WHERE sp.sprid = ANY(@sprids::bigint[])`,
       { sprids }
     );
@@ -392,6 +402,8 @@ async function calculateStoreDeliveryQuotes({
       price,
       shippingCharges: shippingPerUnit,
       lineShippingFee: Number((shippingPerUnit * qty).toFixed(2)),
+      // GST at the time of sale, kept with the order for its tax invoice (src/lib/orderInvoice.js).
+      ...itemGst(dbMeta, price),
     });
   }
 

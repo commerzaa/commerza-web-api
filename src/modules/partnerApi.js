@@ -42,6 +42,8 @@ const orderEmails = require('../lib/orderEmails');
 const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkListings');
 const { readProductFile, suggestCategory } = require('../lib/productFileImport');
 const sharePoints = require('../lib/sharePoints');
+const gstRates = require('../lib/gstRates');
+const orderInvoice = require('../lib/orderInvoice');
 const router = express.Router();
 const DB = 'shopping';
 // partnerMenuAccess: refuses areas admin hid for this shop type (Partner Menu Access).
@@ -2279,6 +2281,19 @@ async function resolveValidSize(catid, rawSize) {
   return matched.code;
 }
 
+/**
+ * GST from an HSN code. With ?hsn= (and optional &price=, GST-inclusive selling price per piece) it returns the rate
+ * and breakup; without it, the whole HSN → GST table so the panel can show the rate as the seller types.
+ */
+router.get('/api/partner/gst', ...guard, asyncHandler(async (req, res) => {
+  if (req.query.hsn === undefined) {
+    return res.json({ status: 'true', rules: gstRates.rulesForClient(), lastHeadings: gstRates.lastHeadingsForClient(), apparel: gstRates.APPAREL });
+  }
+  const out = gstRates.gstForHsn(req.query.hsn, req.query.price);
+  if (out.error) return res.status(400).json({ status: 'false', message: out.error });
+  res.json({ status: 'true', ...out });
+}));
+
 router.get('/api/partner/catalog-meta', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const catid = parseInt(req.query.catid || 0, 10) || 0;
@@ -2442,6 +2457,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(pm_meta.model_number, '') AS model_number,
             COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
             COALESCE(pm_meta.cashback_points, 0)::float AS cashback_points,
+            pm_meta.gst_rate::float AS gst_rate,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -2530,6 +2546,8 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
   const cashbackPoints = sharePoints.parseCashbackPoints(v.cashbackPoints, {
     label: `Variant ${index + 1}: cashback points`,
   });
+  // HSN is required; the GST rate comes from it (never from the request).
+  const gst = gstRates.resolveGst(v.hsnCode, price);
 
   await t.query(
     `INSERT INTO ims_subproduct (
@@ -2572,7 +2590,7 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       l: Number(v.lengthCm ?? 15),
       br: Number(v.breadthCm ?? 15),
       h: Number(v.heightCm ?? 10),
-      hsn: String(v.hsnCode || ''),
+      hsn: gst.hsn,
       spec: String(v.specification || ''),
       mfg: String(v.manufacturerDetails || ''),
     }
@@ -2582,10 +2600,10 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
     `INSERT INTO commerza_product_meta (
        sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
        manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-       cashback_points
+       cashback_points, gst_rate
      )
      VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
-       @cashbackPoints)`,
+       @cashbackPoints, @gstRate)`,
     {
       sprid: nextSprid,
       pmid,
@@ -2593,7 +2611,8 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       l: Number(v.lengthCm ?? 15),
       br: Number(v.breadthCm ?? 15),
       h: Number(v.heightCm ?? 10),
-      hsn: String(v.hsnCode || ''),
+      hsn: gst.hsn,
+      gstRate: gst.rate,
       dType: discountType,
       dVal: discountValue,
       mfgDate: String(v.manufactureDate || ''),
@@ -2697,6 +2716,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
     variantsInput.forEach((v, i) => {
       const cp = sharePoints.parseCashbackPoints(v.cashbackPoints, { label: `Variant ${i + 1}: cashback points` });
       sharePoints.assertCashbackWithinMrp(cp, v.sellMrp, `Variant ${i + 1}: cashback points`);
+      gstRates.resolveGst(v.hsnCode ?? b.hsnCode, v.sellingPrice ?? v.sellMrp, variantsInput.length > 1 ? `Variant ${i + 1}: HSN code` : 'HSN code');
     });
   } catch (e) {
     return res.status(400).json({ status: 'false', message: e.message });
@@ -2853,12 +2873,16 @@ router.post('/api/partner/products/file-upload/preview', ...guard, requireApprov
 
   const products = rows.map((r) => {
     const cat = suggestCategory(r.categoryText, categories, subcategories);
+    const text = String(r.categoryText || '').replace(/\s+/g, ' ').trim().slice(0, 100);
     return {
       ...r,
       title: titleWithPack(r.name, r.pack),
       size: sizeCode(r.size),
       catid: cat?.catid || 0,
       subcatid: cat?.subcatid || 0,
+      // No matching subcategory: the file's category can be added as a new subcategory of the chosen category.
+      newSubcategory: !cat?.subcatid && text.length >= 2 ? text : '',
+      cashbackPoints: 0,
     };
   });
 
@@ -2926,6 +2950,8 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     const title = String(row.title || row.name || '').replace(/\s+/g, ' ').trim();
     const catid = parseInt(row.catid, 10) || 0;
     const subcatid = parseInt(row.subcatid, 10) || 0;
+    // A category from the file that is not in our list: added as a new subcategory of the chosen category.
+    const newSubcategory = subcatid ? '' : String(row.newSubcategory || '').replace(/\s+/g, ' ').trim();
     const mrp = num(row.mrp);
     const price = num(row.sellingPrice);
     const stockMissing = row.stock === '' || row.stock === null || row.stock === undefined || String(row.stock).trim() === '';
@@ -2936,16 +2962,30 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     if (subcatid && !subcategories.some((s) => Number(s.scatid) === subcatid && Number(s.catid) === catid)) {
       return fail('The sub category does not belong to the chosen category');
     }
+    if (newSubcategory && (newSubcategory.length < 2 || newSubcategory.length > 100)) {
+      return fail('New subcategory name must be 2 to 100 characters');
+    }
     if (!(mrp > 0)) return fail('MRP must be more than 0');
     if (!(price > 0)) return fail('Selling price must be more than 0');
     if (price > mrp) return fail('Selling price cannot be more than MRP');
+    let cashbackPoints;
+    try {
+      cashbackPoints = sharePoints.parseCashbackPoints(row.cashbackPoints, { label: 'CP points' }); // empty = 0
+      sharePoints.assertCashbackWithinMrp(cashbackPoints, mrp, 'CP points');
+    } catch (e) {
+      return fail(e.message);
+    }
     if (stockMissing) return fail('Enter the stock');
     if (!Number.isInteger(stock) || stock < 1) return fail('Stock must be a whole number, 1 or more');
     if (!unit) return fail(`Unknown unit '${row.unit}'. Use one of: ${units.map((u) => u.code).join(', ')}`);
+    const hsnCheck = gstRates.checkHsn(row.hsn);
+    if (hsnCheck.error) return fail(hsnCheck.error);
     return {
       title,
       catid,
       subcatid,
+      newSubcategory,
+      cashbackPoints,
       mrp: Number(mrp.toFixed(2)),
       price: Number(price.toFixed(2)),
       stock,
@@ -2955,7 +2995,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
       sku: String(row.code || '').trim().slice(0, 50),
       brand: String(row.brand || '').replace(/\s+/g, ' ').trim().slice(0, 100),
       description: String(row.description || '').trim().slice(0, 2000),
-      hsn: String(row.hsn || '').trim().slice(0, 20),
+      hsn: hsnCheck.hsn,
     };
   });
   if (errors.length) {
@@ -3015,8 +3055,32 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
       return Number(brand.id);
     };
 
+    // New subcategories from the file: reused when the name already exists under the category (any case).
+    const subIds = new Map();
+    const newSubs = [];
+    const subcategoryId = async (catid, name) => {
+      const key = `${catid}|${name.toLowerCase()}`;
+      if (subIds.has(key)) return subIds.get(key);
+      let sub = await t.queryOne(
+        'SELECT scatid FROM product_subcategory WHERE catid = @catid AND lower(trim(scatname)) = lower(@name) AND COALESCE(scatactive, true) = true ORDER BY scatid LIMIT 1',
+        { catid, name }
+      );
+      if (!sub) {
+        await t.exec("SELECT pg_advisory_xact_lock(hashtext('product_subcategory_ids'))");
+        sub = await t.queryOne(
+          `INSERT INTO product_subcategory (scatid, scatname, scatactive, catid)
+           VALUES ((SELECT COALESCE(MAX(scatid), 0) + 1 FROM product_subcategory), @name, true, @catid) RETURNING scatid`,
+          { catid, name }
+        );
+        newSubs.push(name);
+      }
+      subIds.set(key, Number(sub.scatid));
+      return Number(sub.scatid);
+    };
+
     const out = [];
     for (const r of rows) {
+      if (!r.subcatid && r.newSubcategory) r.subcatid = await subcategoryId(r.catid, r.newSubcategory);
       const b = {
         productTitle: r.title,
         catid: r.catid,
@@ -3040,20 +3104,25 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
           size: r.size,
           skuCode: r.sku,
           hsnCode: r.hsn,
+          cashbackPoints: r.cashbackPoints,
           attributes: r.pack ? [{ title: 'Pack Size', value: r.pack }] : [],
         },
       });
       await t.query('UPDATE commerza_product_meta SET upload_id = @uploadId WHERE sprid = @sprid', { uploadId, sprid });
+      // Products from an Excel upload need no admin approval: approved and live at once (Add Product still waits).
+      await t.query('UPDATE ims_subproduct SET isverified = 1, isactive = true WHERE sprid = @sprid', { sprid });
       out.push({ mprid, sprid, title: r.title });
     }
-    return { uploadId, products: out, replaced };
+    return { uploadId, products: out, replaced, newSubcategories: newSubs };
   });
 
   res.status(201).json({
     status: 'true',
-    message: `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded and sent for admin approval`
+    message: `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded and live in your shop`
+      + (created.newSubcategories.length ? `. New subcategor${created.newSubcategories.length === 1 ? 'y' : 'ies'} added: ${created.newSubcategories.join(', ')}` : '')
       + (created.replaced ? `. Replaced ${created.replaced.fileName}: its ${created.replaced.deletedProducts} product${created.replaced.deletedProducts === 1 ? '' : 's'} deleted` : ''),
     replaced: created.replaced,
+    newSubcategories: created.newSubcategories,
     count: created.products.length,
     uploadId: created.uploadId,
     products: created.products,
@@ -3116,6 +3185,15 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
   if (!master) return res.status(404).json({ status: 'false', message: 'Master product not found' });
 
   const existingCount = await db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_subproduct WHERE mprid = @mprid', { mprid });
+  // No HSN sent: use the one the product's other variants have.
+  const hsnCode = String(v.hsnCode ?? '').trim()
+    || await db.scalar(DB, "SELECT hsn FROM ims_subproduct WHERE mprid = @mprid AND COALESCE(hsn, '') <> '' ORDER BY sprid LIMIT 1", { mprid })
+    || '';
+  try {
+    gstRates.resolveGst(hsnCode, v.sellingPrice ?? v.sellMrp);
+  } catch (e) {
+    return res.status(400).json({ status: 'false', message: e.message });
+  }
   const validUnit = await resolveValidUnit(master.catid || 1, v.unit);
   const validSize = await resolveValidSize(master.catid || 1, v.size);
 
@@ -3126,7 +3204,7 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
       productCode: master.productcode,
       catid: master.catid || 1,
       subcatid: master.subcategoryid || 0,
-      v: { ...v, unit: validUnit, size: validSize },
+      v: { ...v, hsnCode, unit: validUnit, size: validSize },
       index: Number(existingCount || 0),
     })
   );
@@ -3142,8 +3220,10 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
   const existing = await db.queryOne(
     DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp FROM ims_subproduct sp
+    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
+     FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN commerza_product_meta m ON m.sprid = sp.sprid
      WHERE sp.sprid = @sprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
     { sprid, pmid }
   );
@@ -3158,6 +3238,18 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     }
   } catch (e) {
     return res.status(400).json({ status: 'false', message: e.message });
+  }
+
+  // HSN: a sent one must be valid (it cannot be cleared). The GST rate is worked out again on every save, since
+  // a new price can move apparel / footwear between slabs. Old products without an HSN keep no rate until one is set.
+  let gst = null;
+  const hsnIn = b.hsnCode !== undefined ? b.hsnCode : existing.hsn;
+  if (b.hsnCode !== undefined || gstRates.checkHsn(existing.hsn).hsn) {
+    try {
+      gst = gstRates.resolveGst(hsnIn, b.sellingPrice ?? existing.dap ?? b.sellMrp ?? existing.sellmrp);
+    } catch (e) {
+      return res.status(400).json({ status: 'false', message: e.message });
+    }
   }
 
   const validUnit = b.unit !== undefined ? await resolveValidUnit(b.catid ?? existing.catid, b.unit) : null;
@@ -3235,7 +3327,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         replacementDay: b.replacementDay !== undefined ? parseInt(b.replacementDay, 10) : null,
         sla: b.procurementSla !== undefined ? parseInt(b.procurementSla, 10) : null,
         spec: b.specification ?? null,
-        hsn: b.hsnCode ?? null,
+        hsn: gst ? gst.hsn : null,
         w: b.weightKg !== undefined ? Number(b.weightKg) : null,
         l: b.lengthCm !== undefined ? Number(b.lengthCm) : null,
         br: b.breadthCm !== undefined ? Number(b.breadthCm) : null,
@@ -3262,10 +3354,10 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       `INSERT INTO commerza_product_meta (
          sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
          manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-         cashback_points, updated_at
+         cashback_points, gst_rate, updated_at
        )
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
-         COALESCE(@cashbackPoints::numeric, 0), NOW())
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, COALESCE(@hsn, ''), '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
+         COALESCE(@cashbackPoints::numeric, 0), @gstRate::numeric, NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
@@ -3281,6 +3373,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
          model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
          whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
+         gst_rate = COALESCE(@gstRate::numeric, commerza_product_meta.gst_rate),
          cashback_points = COALESCE(@cashbackPoints::numeric, commerza_product_meta.cashback_points),
          reject_remark = '',
          updated_at = NOW()`,
@@ -3291,7 +3384,8 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         l: b.lengthCm !== undefined ? Number(b.lengthCm) : 15,
         br: b.breadthCm !== undefined ? Number(b.breadthCm) : 15,
         h: b.heightCm !== undefined ? Number(b.heightCm) : 10,
-        hsn: b.hsnCode ?? '',
+        hsn: gst ? gst.hsn : null,
+        gstRate: gst ? gst.rate : null,
         mfgDate: b.manufactureDate ?? '',
         expDate: b.expiryDate ?? '',
         batchNo: b.batchNo ?? '',
@@ -3682,12 +3776,12 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       DB,
       `INSERT INTO commerza_orders (
          order_number, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
-         delivery_address, delivery_pincode, customer_latitude, customer_longitude,
+         delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
          subtotal, total_amount, payment_status, fulfillment_status, items_json, customer_note
        ) VALUES (
          @orderNumber, @pmid, @customerClid, @referralMemberRegno, @cashbackAmount, @name, @phone, @email,
-         @addr, @pin, @lat, @lng,
+         @addr, @pin, @state, @lat, @lng,
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb, @note
        ) RETURNING *`,
@@ -3702,6 +3796,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         email: customerEmail,
         addr: address,
         pin: pincode,
+        state: String(b.state || '').trim().slice(0, 100),
         lat: quote.customerLocation.latitude,
         lng: quote.customerLocation.longitude,
         method: storeQuote.deliveryMethod,
@@ -3796,12 +3891,12 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
     DB,
     `INSERT INTO commerza_orders (
        order_number, pmid, customer_name, customer_phone, customer_email,
-       delivery_address, delivery_pincode, customer_latitude, customer_longitude,
+       delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
        delivery_method, order_source, delivery_fee, subtotal, total_amount,
        payment_status, fulfillment_status, items_json
      ) VALUES (
        @orderNumber, @pmid, @name, @phone, @email,
-       @addr, @pin, @lat, @lng,
+       @addr, @pin, @state, @lat, @lng,
        @method, @orderSource, @fee, @sub, @total,
        @payStatus, 'accepted', @items::jsonb
      ) RETURNING *`,
@@ -3813,6 +3908,7 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
       email: String(b.email || b.customerEmail || '').trim(),
       addr: address,
       pin: pincode,
+      state: String(b.state || '').trim().slice(0, 100),
       lat: b.latitude !== undefined ? Number(b.latitude) : null,
       lng: b.longitude !== undefined ? Number(b.longitude) : null,
       method,
@@ -3933,6 +4029,18 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
     pendingCount: Number(pendingCount || 0),
     pagination: { page, limit, total: Number(total || 0), totalPages: Math.max(1, Math.ceil(Number(total || 0) / limit)) },
   });
+}));
+
+/**
+ * GST tax invoice of one of the shop's orders (src/lib/orderInvoice.js): { invoice, html }. The first call gives the
+ * order its invoice number. ?format=html returns just the printable page.
+ */
+router.get('/api/partner/orders/:id/invoice', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const out = await orderInvoice.invoiceForOrder(parseInt(req.params.id, 10) || 0, 'pmid = @pmid', { pmid: Number(req.user.pmid) });
+  if (out.error) return res.status(out.status).json({ status: 'false', message: out.error });
+  if (req.query.format === 'html') return res.type('html').send(out.html);
+  res.json({ status: 'true', invoice: out.invoice, html: out.html });
 }));
 
 router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
