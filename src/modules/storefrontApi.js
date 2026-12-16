@@ -139,6 +139,8 @@ function mapProductRow(r, attrs = []) {
     cardStyle: String(r.card_style || 'normal').toLowerCase() === 'long' ? 'long' : 'normal',
     storeName: String(r.companyname || ''),
     shippingCharges: Number(r.shippingcharges || 0),
+    cashbackPoints: Number(r.cashback_points || 0),
+    isAffiliate: Boolean(r.is_affiliate),
     offerStartAt: r.offer_start_at || null,
     offerEndAt: r.offer_end_at || null,
     tags: [r.productcode, r.groupname, r.catname, r.scatname, brandName, r.color, r.size]
@@ -395,6 +397,12 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
     LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
+    LEFT JOIN LATERAL (
+      SELECT abpid, bonus_type, bonus_value, member_share_percent
+      FROM dbo.affiliate_bonus_on_product a
+      WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+      ORDER BY a.abpid DESC LIMIT 1
+    ) ab ON TRUE
   `;
 
   const [total, rows] = await Promise.all([
@@ -414,7 +422,16 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
               sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
               sp.specification, sp.replacementday, sp.cashondelivery,
               pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-              pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
+              pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+              COALESCE(
+                CASE
+                  WHEN ab.abpid IS NOT NULL THEN
+                    ((CASE WHEN UPPER(TRIM(COALESCE(ab.bonus_type, 'F'))) = 'P' THEN (COALESCE(sp.actualprice, sp.sellmrp, 0) * COALESCE(ab.bonus_value, 0)) / 100.0 ELSE COALESCE(ab.bonus_value, 0) END) * COALESCE(ab.member_share_percent, 50)) / 100.0
+                  ELSE pm_meta.cashback_points
+                END,
+                0
+              )::float AS cashback_points,
+              (ab.abpid IS NOT NULL OR COALESCE(pm_meta.cashback_points, 0) > 0) AS is_affiliate
        ${fromClause}
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -490,7 +507,16 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+            COALESCE(
+              CASE
+                WHEN ab.abpid IS NOT NULL THEN
+                  ((CASE WHEN UPPER(TRIM(COALESCE(ab.bonus_type, 'F'))) = 'P' THEN (COALESCE(sp.actualprice, sp.sellmrp, 0) * COALESCE(ab.bonus_value, 0)) / 100.0 ELSE COALESCE(ab.bonus_value, 0) END) * COALESCE(ab.member_share_percent, 50)) / 100.0
+                ELSE pm_meta.cashback_points
+              END,
+              0
+            )::float AS cashback_points,
+            (ab.abpid IS NOT NULL OR COALESCE(pm_meta.cashback_points, 0) > 0) AS is_affiliate
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -499,6 +525,12 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
      LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
+     LEFT JOIN LATERAL (
+       SELECT abpid, bonus_type, bonus_value, member_share_percent
+       FROM dbo.affiliate_bonus_on_product a
+       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+       ORDER BY a.abpid DESC LIMIT 1
+     ) ab ON TRUE
      WHERE sp.sprid = @sprid
        AND COALESCE(sp.isactive, true) = true
        AND COALESCE(sp.isverified, 0) = 1
@@ -520,7 +552,16 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+            COALESCE(
+              CASE
+                WHEN ab.abpid IS NOT NULL THEN
+                  ((CASE WHEN UPPER(TRIM(COALESCE(ab.bonus_type, 'F'))) = 'P' THEN (COALESCE(sp.actualprice, sp.sellmrp, 0) * COALESCE(ab.bonus_value, 0)) / 100.0 ELSE COALESCE(ab.bonus_value, 0) END) * COALESCE(ab.member_share_percent, 50)) / 100.0
+                ELSE pm_meta.cashback_points
+              END,
+              0
+            )::float AS cashback_points,
+            (ab.abpid IS NOT NULL OR COALESCE(pm_meta.cashback_points, 0) > 0) AS is_affiliate
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -529,6 +570,12 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
      LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN dbo.commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
+     LEFT JOIN LATERAL (
+       SELECT abpid, bonus_type, bonus_value, member_share_percent
+       FROM dbo.affiliate_bonus_on_product a
+       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+       ORDER BY a.abpid DESC LIMIT 1
+     ) ab ON TRUE
      WHERE sp.mprid = @mprid AND COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
      ORDER BY sp.sprid ASC`,
     { mprid: row.mprid }

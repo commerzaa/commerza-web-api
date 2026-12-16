@@ -56,6 +56,7 @@ const orderInvoice = require('../lib/orderInvoice');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
 const UtilityClass = require('../lib/UtilityClass');
 const { ensureShoppingCustomerForMember, markMemberAsCustomer } = require('../lib/member/shoppingAccount');
+const { makeMemberShareCode } = require('../lib/sharePoints');
 
 const router = express.Router();
 // same call shape as the db.tx() helpers, bound to db_shopping
@@ -275,6 +276,7 @@ function customerResponse(c, session, member) {
     city: str(c.cityname) || undefined,
     loginId: str(member?.loginid || c.loginid),
     referralCode: str(c.referalcode),
+    shareCode: Number.isInteger(memberRegno) && memberRegno > 0 ? makeMemberShareCode(memberRegno) : undefined,
     createdAt: c.doc ? new Date(c.doc).toISOString() : undefined,
     walletBalance: Number(c.wallet_balance || 0),
   };

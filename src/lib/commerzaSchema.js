@@ -146,6 +146,10 @@ async function _runEnsureCommerzaSchema() {
     );
     -- An earlier version of the table (customer sharers) had sharer_clid NOT NULL and no sharer_pmid.
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS sharer_pmid BIGINT;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS sharer_regno BIGINT;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS seller_offered_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS admin_share_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS member_share_percent NUMERIC(5,2) NOT NULL DEFAULT 50;
     DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
                    AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid') THEN
@@ -153,6 +157,7 @@ async function _runEnsureCommerzaSchema() {
       END IF;
     END $$;
     CREATE INDEX IF NOT EXISTS ix_commerza_share_points_partner ON dbo.commerza_share_points (sharer_pmid, status);
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_member ON dbo.commerza_share_points (sharer_regno, status);
     -- Share CP converted to money (1 CP = Rs 1) into the seller's linked member wallet. Available CP = credited CP
     -- minus every conversion that is not 'failed'.
     CREATE TABLE IF NOT EXISTS dbo.commerza_share_point_conversions (

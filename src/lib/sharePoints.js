@@ -49,6 +49,9 @@ function assertCashbackWithinMrp(points, mrp, label = 'Cashback points') {
 const sign = (pmid) => crypto.createHmac('sha256', config.jwt.secret)
   .update(`partner-share:${pmid}`).digest('base64url').slice(0, 22);
 
+const signMember = (regno) => crypto.createHmac('sha256', config.jwt.secret)
+  .update(`member-share:${regno}`).digest('base64url').slice(0, 22);
+
 /** The share code a seller's product links carry (their own products only). */
 function makePartnerShareCode(pmid) {
   const n = Number(pmid);
@@ -56,15 +59,23 @@ function makePartnerShareCode(pmid) {
   return `CMZ-SP-${n}-${sign(n)}`;
 }
 
-/** The seller's pmid for a valid share code, or null for anything forged or malformed. */
+/** The share code any member's affiliate product links carry (valid on any shop's cashback product). */
+function makeMemberShareCode(regno) {
+  const n = Number(regno);
+  if (!Number.isInteger(n) || n <= 0) return '';
+  return `CMZ-SM-${n}-${signMember(n)}`;
+}
+
+/** Parses a valid share code into { kind: 'partner' | 'member', id }, or null for anything forged or malformed. */
 function parseShareCode(code) {
-  const match = /^CMZ-SP-(\d+)-([A-Za-z0-9_-]{22})$/.exec(String(code || '').trim());
+  const match = /^CMZ-S([PM])-(\d+)-([A-Za-z0-9_-]{22})$/.exec(String(code || '').trim());
   if (!match) return null;
-  const pmid = Number(match[1]);
-  const expected = Buffer.from(sign(pmid));
-  const given = Buffer.from(match[2]);
+  const kind = match[1] === 'M' ? 'member' : 'partner';
+  const id = Number(match[2]);
+  const expected = Buffer.from(kind === 'member' ? signMember(id) : sign(id));
+  const given = Buffer.from(match[3]);
   if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
-  return pmid;
+  return { kind, id };
 }
 
 /** Storefront address used in share links (SHOPPING_SITE_URL / STOREFRONT_URL, else https://commerzaa.com). */
@@ -79,23 +90,27 @@ function productShareUrl(sprid, code) {
 }
 
 /**
- * Valid seller codes from the cart, keyed by sprid ({ sprid|id, shareRef }) → pmid. A code counts only on that
- * seller's own products.
+ * Valid share codes from the cart, keyed by sprid ({ sprid|id, shareRef }) → { kind, id }.
+ * Partner codes count only on that seller's own products; member codes count on any shop's product.
  */
 async function shareRefsFromItems(items) {
   const bySprid = new Map();
   for (const it of Array.isArray(items) ? items : []) {
     const sprid = parseInt(it?.sprid || it?.id || 0, 10) || 0;
-    const pmid = parseShareCode(it?.shareRef);
-    if (sprid && pmid && !bySprid.has(sprid)) bySprid.set(sprid, pmid);
+    const parsed = parseShareCode(it?.shareRef);
+    if (sprid && parsed && !bySprid.has(sprid)) bySprid.set(sprid, parsed);
   }
   if (bySprid.size === 0) return bySprid;
   const owners = await db.query(DB,
     `SELECT sp.sprid, mp.companyid FROM dbo.ims_subproduct sp JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
       WHERE sp.sprid = ANY(@sprids::bigint[])`, { sprids: [...bySprid.keys()] });
   const ownerBySprid = new Map(owners.map((r) => [Number(r.sprid), Number(r.companyid)]));
-  for (const [sprid, pmid] of bySprid) {
-    if (ownerBySprid.get(sprid) !== pmid) bySprid.delete(sprid);
+  for (const [sprid, ref] of bySprid) {
+    if (!ownerBySprid.has(sprid)) {
+      bySprid.delete(sprid);
+    } else if (ref.kind === 'partner' && ownerBySprid.get(sprid) !== ref.id) {
+      bySprid.delete(sprid);
+    }
   }
   return bySprid;
 }
@@ -108,34 +123,71 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
   if (!orderId || !sharersBySprid || sharersBySprid.size === 0) return 0;
   const lines = (items || []).filter((it) => sharersBySprid.has(Number(it.sprid)));
   if (lines.length === 0) return 0;
-  const metaRows = await db.query(DB,
-    'SELECT sprid, cashback_points FROM dbo.commerza_product_meta WHERE sprid = ANY(@sprids::bigint[])',
-    { sprids: lines.map((it) => Number(it.sprid)) });
+  const sprids = lines.map((it) => Number(it.sprid));
+  const [metaRows, affRows, priceRows] = await Promise.all([
+    db.query(DB, 'SELECT sprid, cashback_points FROM dbo.commerza_product_meta WHERE sprid = ANY(@sprids::bigint[])', { sprids }),
+    db.query(
+      DB,
+      `SELECT DISTINCT ON (sprid) sprid, bonus_type, bonus_value, COALESCE(member_share_percent, 50) AS member_share_percent
+       FROM dbo.affiliate_bonus_on_product
+       WHERE sprid = ANY(@sprids::bigint[]) AND UPPER(TRIM(COALESCE(status, ''))) = 'A' AND COALESCE(is_active, false) = true
+       ORDER BY sprid, abpid DESC`,
+      { sprids }
+    ),
+    db.query(DB, 'SELECT sprid, COALESCE(actualprice, sellmrp, 0) AS unit_price FROM dbo.ims_subproduct WHERE sprid = ANY(@sprids::bigint[])', { sprids }),
+  ]);
   const cpBySprid = new Map(metaRows.map((r) => [Number(r.sprid), Number(r.cashback_points || 0)]));
+  const affBySprid = new Map(affRows.map((r) => [Number(r.sprid), r]));
+  const priceBySprid = new Map(priceRows.map((r) => [Number(r.sprid), Number(r.unit_price || 0)]));
+
   let total = 0;
   for (const it of lines) {
     const sprid = Number(it.sprid);
-    const perUnit = cpBySprid.get(sprid) || 0;
     const qty = Math.max(1, parseInt(it.quantity || it.qty || 1, 10) || 1);
-    const points = Number((perUnit * qty).toFixed(2));
-    if (points <= 0) continue;
+    const aff = affBySprid.get(sprid);
+    let sellerOfferedTotal = 0;
+    let memberPoints = 0;
+    let perUnit = 0;
+
+    if (aff) {
+      const unitPrice = Number(it.price || it.unitPrice || priceBySprid.get(sprid) || 0);
+      const bVal = Number(aff.bonus_value || 0);
+      const offeredPerUnit = String(aff.bonus_type || '').toUpperCase() === 'P'
+        ? (unitPrice * bVal) / 100
+        : bVal;
+      const pct = Math.max(0, Math.min(100, Number(aff.member_share_percent ?? 50)));
+      sellerOfferedTotal = Number((offeredPerUnit * qty).toFixed(2));
+      memberPoints = Number(((sellerOfferedTotal * pct) / 100).toFixed(2));
+      perUnit = Number((memberPoints / qty).toFixed(2));
+    } else {
+      perUnit = cpBySprid.get(sprid) || 0;
+      memberPoints = Number((perUnit * qty).toFixed(2));
+      sellerOfferedTotal = memberPoints;
+    }
+
+    if (memberPoints <= 0 && sellerOfferedTotal <= 0) continue;
+    const adminShare = Number(Math.max(0, sellerOfferedTotal - memberPoints).toFixed(2));
+    const ref = sharersBySprid.get(sprid);
     await db.exec(DB,
       `INSERT INTO dbo.commerza_share_points
-         (sharer_pmid, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, status)
-       VALUES (@pmid, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, 'pending')
+         (sharer_pmid, sharer_regno, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, seller_offered_amount, admin_share_amount, status)
+       VALUES (@pmid, @regno, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, @sellerOffered, @adminShare, 'pending')
        ON CONFLICT (order_id, sprid) DO NOTHING`,
       {
-        pmid: sharersBySprid.get(sprid),
+        pmid: ref.kind === 'partner' ? ref.id : null,
+        regno: ref.kind === 'member' ? ref.id : null,
         buyer: buyerClid || null, orderId, sprid,
-        title: String(it.name || it.title || '').slice(0, 300), qty, perUnit, points,
+        title: String(it.name || it.title || '').slice(0, 300), qty, perUnit, points: memberPoints,
+        sellerOffered: sellerOfferedTotal, adminShare,
       });
-    total += points;
+    total += memberPoints;
   }
   return Number(total.toFixed(2));
 }
 
 /**
  * Credits an order's pending share points once it is delivered and paid; reverses them if it was cancelled.
+ * For member sharers (`sharer_regno`), automatically credits 1 CP = ₹1 to their affiliate commission wallet.
  * Safe to call more than once.
  */
 async function settleOrderSharePoints(orderId) {
@@ -150,9 +202,36 @@ async function settleOrderSharePoints(orderId) {
     return;
   }
   if (fulfilment !== 'delivered' || !['paid', 'cod_paid'].includes(payment)) return;
-  await db.exec(DB,
+  const creditedRows = await db.query(DB,
     `UPDATE dbo.commerza_share_points SET status = 'credited', credited_at = NOW()
-      WHERE order_id = @id AND status = 'pending'`, { id: order.id });
+      WHERE order_id = @id AND status = 'pending'
+      RETURNING id, sharer_regno, points, product_title`,
+    { id: order.id });
+
+  for (const row of creditedRows) {
+    const regno = Number(row.sharer_regno || 0);
+    const amt = Number(row.points || 0);
+    if (!regno || !(amt > 0)) continue;
+    await db.tx('affiliate', async (t) => {
+      const n = await t.exec(
+        `UPDATE dbo.member_performance
+            SET referralincome = COALESCE(referralincome, 0) + @amt,
+                availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @amt,
+                totalincome = COALESCE(totalincome, 0) + @amt,
+                currentincome = COALESCE(currentincome, 0) + @amt
+          WHERE regno = @r`,
+        { r: regno, amt }
+      );
+      if (!n) {
+        await t.exec(
+          `INSERT INTO dbo.member_performance
+             (regno, referralincome, availablecommissionwallet, totalincome, currentincome)
+           VALUES (@r, @amt, @amt, @amt, @amt)`,
+          { r: regno, amt }
+        );
+      }
+    }).catch((e) => console.error('[share-points] member wallet credit failed', regno, e.message));
+  }
 }
 
 /** A seller's share points (sales of their products through their own links): credited, pending, recent history. */
@@ -289,6 +368,7 @@ module.exports = {
   parseCashbackPoints,
   assertCashbackWithinMrp,
   makePartnerShareCode,
+  makeMemberShareCode,
   parseShareCode,
   storefrontBaseUrl,
   productShareUrl,

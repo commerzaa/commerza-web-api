@@ -555,4 +555,121 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
   res.json({ status: 'true', notifications });
 }));
 
+const sharePointsLib = require('../lib/sharePoints');
+const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+
+router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const regno = Number(req.user.plid || 0);
+  const search = String(req.p?.ProductName || '').trim();
+  const page = Math.max(1, parseInt(String(req.p?.page || '1'), 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(String(req.p?.ddlcustpage || '24'), 10) || 24));
+  const offset = (page - 1) * limit;
+
+  const where = [
+    'COALESCE(sp.isactive, true) = true',
+    'COALESCE(sp.isverified, 0) = 1',
+    'COALESCE(pm.active, true) = true',
+    'COALESCE(pm.isverified, 0) = 1',
+    "(COALESCE(meta.cashback_points, 0) > 0 OR ab.abpid IS NOT NULL)",
+  ];
+  const params = { limit, offset };
+  if (search) {
+    where.push('(mp.producttitle ILIKE @like OR COALESCE(pm.companyname, \'\') ILIKE @like)');
+    params.like = `%${search}%`;
+  }
+
+  const rows = await query(
+    'shopping',
+    `SELECT sp.sprid,
+            mp.producttitle,
+            COALESCE(sp.actualprice, sp.sellmrp, 0) AS sell_mrp,
+            COALESCE(meta.cashback_points, 0) AS cashback_points,
+            ab.bonus_type, ab.bonus_value, ab.redeem_after_days, COALESCE(ab.member_share_percent, 50) AS member_share_percent,
+            COALESCE(pm.companyname, '') AS store_name
+       FROM dbo.ims_subproduct sp
+       JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+       JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+       LEFT JOIN dbo.commerza_product_meta meta ON meta.sprid = sp.sprid
+       LEFT JOIN LATERAL (
+         SELECT abpid, bonus_type, bonus_value, redeem_after_days, member_share_percent
+         FROM dbo.affiliate_bonus_on_product a
+         WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+         ORDER BY a.abpid DESC LIMIT 1
+       ) ab ON TRUE
+      WHERE ${where.join(' AND ')}
+      ORDER BY COALESCE(ab.bonus_value, meta.cashback_points, 0) DESC, sp.sprid DESC
+      LIMIT @limit OFFSET @offset`,
+    params
+  );
+
+  const memberCode = sharePointsLib.makeMemberShareCode(regno);
+  const data = rows.map((r) => {
+    const mrp = Number(r.sell_mrp || 0);
+    let userBonus = Number(r.cashback_points || 0);
+    if (r.bonus_value != null) {
+      const offered = String(r.bonus_type || '').toUpperCase() === 'P'
+        ? (mrp * Number(r.bonus_value)) / 100
+        : Number(r.bonus_value);
+      userBonus = Number(((offered * Number(r.member_share_percent ?? 50)) / 100).toFixed(2));
+    }
+    return {
+      SPRID: Number(r.sprid),
+      PRODUCT_TITLE: r.store_name ? `${r.producttitle} (${r.store_name})` : r.producttitle,
+      ProductTitle: r.producttitle,
+      Bonus_type: r.bonus_type ? String(r.bonus_type).toUpperCase() : 'F',
+      User_bonus: userBonus,
+      redeem_days: Number(r.redeem_after_days || 0),
+      SellMRP: mrp,
+      Share_Link: sharePointsLib.productShareUrl(Number(r.sprid), memberCode),
+    };
+  });
+
+  res.json([{ status: 'true', message: 'success', data }]);
+}));
+
+router.post('/api/member/AffiliateShare/ShareReport', auth, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const regno = Number(req.user.plid || 0);
+  const search = String(req.p?.SearchText || '').trim().toLowerCase();
+  const statusFilter = String(req.p?.SearchBy || '').trim();
+  const memberCode = sharePointsLib.makeMemberShareCode(regno);
+
+  const where = ['sp.sharer_regno = @regno'];
+  const params = { regno };
+  if (statusFilter === '3') where.push("sp.status = 'credited'");
+  else if (statusFilter === '1') where.push("sp.status = 'pending'");
+  if (search) {
+    where.push('(lower(sp.product_title) LIKE @like OR lower(COALESCE(cl.fname, \'\')) LIKE @like)');
+    params.like = `%${search}%`;
+  }
+
+  const rows = await query(
+    'shopping',
+    `SELECT sp.id, sp.order_id, sp.sprid, sp.product_title, sp.quantity, sp.points_per_unit, sp.points,
+            sp.status, sp.created_at, sp.credited_at,
+            COALESCE(NULLIF(cl.fname, ''), cl.loginid, '') AS buyer_name
+       FROM dbo.commerza_share_points sp
+       LEFT JOIN dbo.tbl_customerlogin cl ON cl.clid = sp.buyer_clid
+      WHERE ${where.join(' AND ')}
+      ORDER BY sp.id DESC
+      LIMIT 200`,
+    params
+  );
+
+  const data = rows.map((r) => ({
+    PRODUCTTITLE: `${r.product_title} (${r.quantity} × ₹${Number(r.points_per_unit || 0)})`,
+    LINK: sharePointsLib.productShareUrl(Number(r.sprid), memberCode),
+    SHARE_TO_NAME: r.buyer_name || `Order #${r.order_id}`,
+    CREATED_ON: r.created_at,
+    LAST_UPDATED_ON: r.credited_at || r.created_at,
+    COMPLETE_FLAG: r.status === 'credited' ? 3 : 1,
+    REMARK: r.status === 'reversed' ? 'Order cancelled' : r.status === 'credited' ? 'Credited to wallet' : 'Pending delivery',
+    READY_FOR_REDEEM_ON: r.status === 'credited' ? 'Credited' : r.status === 'reversed' ? 'Reversed' : 'On delivery',
+    USER_RECEIVE_AMT: Number(r.points || 0),
+  }));
+
+  res.json([{ status: 'true', message: 'success', data }]);
+}));
+
 module.exports = router;

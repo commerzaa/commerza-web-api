@@ -3475,6 +3475,237 @@ router.get('/api/partner/share-points', ...guard, asyncHandler(async (req, res) 
   res.json({ status: 'true', shareCode: sharePoints.makePartnerShareCode(pmid), storefrontUrl: sharePoints.storefrontBaseUrl(), ...points });
 }));
 
+router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const search = String(req.query.search || '').trim();
+  const statusFilter = String(req.query.status || '').trim().toUpperCase();
+  const where = [
+    'mp.companyid = @pmid',
+    'COALESCE(sp.isactive, true) = true',
+    'COALESCE(sp.isverified, 0) = 1',
+  ];
+  const params = { pmid };
+  if (search) {
+    where.push('(mp.producttitle ILIKE @like OR COALESCE(mp.productcode, \'\') ILIKE @like)');
+    params.like = `%${search}%`;
+  }
+  const rows = await db.query(
+    DB,
+    `SELECT sp.sprid, mp.producttitle, mp.productcode, pc.catname,
+            COALESCE(sp.actualprice, sp.sellmrp, 0) AS sale_price,
+            sp.stocknet,
+            ab.abpid, ab.bonus_type, ab.bonus_value, ab.redeem_after_days,
+            UPPER(TRIM(COALESCE(ab.status, ''))) AS aff_status,
+            COALESCE(ab.is_active, false) AS aff_active,
+            COALESCE(ab.member_share_percent, 50) AS member_share_percent,
+            COALESCE(ab.remark, '') AS remark,
+            ab.created_on, ab.updated_on
+       FROM dbo.ims_subproduct sp
+       JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+       LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
+       LEFT JOIN LATERAL (
+         SELECT * FROM dbo.affiliate_bonus_on_product a
+         WHERE a.sprid = sp.sprid
+         ORDER BY a.abpid DESC LIMIT 1
+       ) ab ON TRUE
+      WHERE ${where.join(' AND ')}
+      ORDER BY ab.updated_on DESC NULLS LAST, sp.sprid DESC
+      LIMIT 300`,
+    params
+  );
+
+  const filtered = statusFilter
+    ? rows.filter((r) => (r.aff_status || 'NONE') === statusFilter)
+    : rows;
+
+  res.json({
+    status: 'true',
+    items: filtered.map((r) => ({
+      sprid: Number(r.sprid),
+      productTitle: r.producttitle || '',
+      productCode: r.productcode || '',
+      category: r.catname || '',
+      salePrice: Number(r.sale_price || 0),
+      stockNet: Number(r.stocknet || 0),
+      abpid: r.abpid ? Number(r.abpid) : null,
+      bonusType: r.bonus_type ? String(r.bonus_type).toUpperCase() : '',
+      bonusValue: Number(r.bonus_value || 0),
+      redeemDays: Number(r.redeem_after_days || 0),
+      status: r.aff_status || 'NONE',
+      isActive: Boolean(r.aff_active),
+      memberSharePercent: Number(r.member_share_percent ?? 50),
+      remark: r.remark || '',
+      createdOn: r.created_on || null,
+      updatedOn: r.updated_on || null,
+    })),
+  });
+}));
+
+router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const b = req.body || {};
+  const rawIds = Array.isArray(b.sprids) ? b.sprids : [b.sprid];
+  const sprids = Array.from(new Set(rawIds.map((v) => parseInt(String(v || 0), 10) || 0).filter((v) => v > 0)));
+  const bonusType = String(b.bonusType || '').trim().toUpperCase();
+  const bonusValue = Number(b.bonusValue);
+  const redeemDays = Math.max(0, Math.min(365, parseInt(String(b.redeemDays ?? 15), 10) || 0));
+
+  if (!sprids.length) return res.status(400).json({ status: 'false', message: 'Select at least one product' });
+  if (!['F', 'P'].includes(bonusType)) return res.status(400).json({ status: 'false', message: "Bonus Type must be 'F' (Fixed ₹) or 'P' (Percentage %)" });
+  if (!Number.isFinite(bonusValue) || bonusValue <= 0) return res.status(400).json({ status: 'false', message: 'Bonus Value must be greater than 0' });
+  if (bonusType === 'P' && bonusValue > 100) return res.status(400).json({ status: 'false', message: 'Percentage bonus cannot exceed 100%' });
+
+  const prods = await db.query(
+    DB,
+    `SELECT sp.sprid, mp.producttitle, COALESCE(sp.actualprice, sp.sellmrp, 0) AS sale_price
+     FROM dbo.ims_subproduct sp
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE sp.sprid = ANY(@sprids::bigint[]) AND mp.companyid = @pmid`,
+    { sprids, pmid }
+  );
+  if (!prods.length) return res.status(404).json({ status: 'false', message: 'Products not found in your store' });
+
+  if (bonusType === 'F') {
+    const invalid = prods.find((p) => Number(p.sale_price || 0) > 0 && bonusValue > Number(p.sale_price));
+    if (invalid) {
+      return res.status(400).json({ status: 'false', message: `Fixed bonus cannot exceed sale price (₹${invalid.sale_price}) for ${invalid.producttitle}` });
+    }
+  }
+
+  let nextId = Number(await db.scalar(DB, 'SELECT COALESCE(MAX(abpid), 0) + 1 FROM dbo.affiliate_bonus_on_product'));
+  const abpids = [];
+  for (const prod of prods) {
+    await db.exec(
+      DB,
+      `INSERT INTO dbo.affiliate_bonus_on_product
+         (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent)
+       VALUES
+         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, true, @days, 'A', 'Active affiliate product', @pmid, 50)`,
+      { id: nextId, sprid: prod.sprid, type: bonusType, val: Math.round(bonusValue * 100) / 100, pmid, days: redeemDays }
+    );
+    abpids.push(nextId);
+    nextId += 1;
+  }
+
+  res.status(201).json({
+    status: 'true',
+    message: abpids.length > 1
+      ? `${abpids.length} products activated as affiliate products.`
+      : 'Affiliate bonus activated on product.',
+    abpid: abpids[0],
+    abpids,
+    count: abpids.length,
+  });
+}));
+
+router.get('/api/partner/affiliate-shares', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const page = Math.max(1, parseInt(req.query.page || 1, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || 20, 10) || 20));
+  const offset = (page - 1) * limit;
+  const search = String(req.query.search || '').trim();
+  const status = String(req.query.status || '').trim().toLowerCase();
+
+  const where = ['mp.companyid = @pmid'];
+  const params = { pmid, limit, offset };
+  if (status && ['pending', 'credited', 'reversed'].includes(status)) {
+    where.push('LOWER(COALESCE(sp.status, \'\')) = @status');
+    params.status = status;
+  }
+  if (search) {
+    where.push('(sp.product_title ILIKE @q OR o.order_number ILIKE @q OR c.fname ILIKE @q OR c.phone ILIKE @q)');
+    params.q = `%${search}%`;
+  }
+  const whereSql = where.join(' AND ');
+
+  const summary = await db.queryOne(
+    DB,
+    `SELECT COUNT(*)::int AS total_orders,
+            COALESCE(SUM(sp.quantity), 0)::int AS total_quantity,
+            COALESCE(SUM(sp.seller_offered_amount), 0)::float AS total_seller_offered,
+            COALESCE(SUM(sp.points), 0)::float AS total_member_share,
+            COALESCE(SUM(sp.admin_share_amount), 0)::float AS total_admin_share,
+            COUNT(*) FILTER (WHERE sp.status = 'credited')::int AS credited_count,
+            COUNT(*) FILTER (WHERE sp.status = 'pending')::int AS pending_count
+     FROM dbo.commerza_share_points sp
+     JOIN dbo.ims_subproduct sub ON sub.sprid = sp.sprid
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sub.mprid
+     WHERE mp.companyid = @pmid`,
+    { pmid }
+  );
+
+  const total = Number(await db.scalar(
+    DB,
+    `SELECT COUNT(*)
+     FROM dbo.commerza_share_points sp
+     JOIN dbo.ims_subproduct sub ON sub.sprid = sp.sprid
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sub.mprid
+     LEFT JOIN dbo.commerza_orders o ON o.id = sp.order_id
+     LEFT JOIN dbo.tbl_customerlogin c ON c.clid = sp.buyer_clid
+     WHERE ${whereSql}`,
+    params
+  ) || 0);
+
+  const rows = await db.query(
+    DB,
+    `SELECT sp.id, sp.order_id, sp.sprid, sp.product_title, sp.quantity,
+            sp.points_per_unit::float, sp.points::float,
+            COALESCE(sp.seller_offered_amount, sp.points)::float AS seller_offered_amount,
+            COALESCE(sp.admin_share_amount, 0)::float AS admin_share_amount,
+            sp.sharer_regno, sp.sharer_pmid, sp.buyer_clid, sp.status, sp.created_at, sp.credited_at,
+            o.order_number, o.fulfillment_status, o.payment_status,
+            COALESCE(c.fname, '') AS buyer_fname, COALESCE(c.lname, '') AS buyer_lname,
+            COALESCE(c.phone, '') AS buyer_phone
+     FROM dbo.commerza_share_points sp
+     JOIN dbo.ims_subproduct sub ON sub.sprid = sp.sprid
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sub.mprid
+     LEFT JOIN dbo.commerza_orders o ON o.id = sp.order_id
+     LEFT JOIN dbo.tbl_customerlogin c ON c.clid = sp.buyer_clid
+     WHERE ${whereSql}
+     ORDER BY sp.id DESC
+     LIMIT @limit OFFSET @offset`,
+    params
+  );
+
+  const regnos = Array.from(new Set(rows.map((r) => Number(r.sharer_regno || 0)).filter((n) => n > 0)));
+  const memberMap = new Map();
+  if (regnos.length) {
+    const members = await db.query(
+      'affiliate',
+      `SELECT regno, loginid, COALESCE(fname, '') AS fname, COALESCE(lname, '') AS lname, COALESCE(mobile, '') AS mobile
+       FROM dbo.member_master WHERE regno = ANY(@regnos::bigint[])`,
+      { regnos }
+    );
+    for (const m of members) memberMap.set(Number(m.regno), m);
+  }
+
+  const items = rows.map((r) => {
+    const mem = memberMap.get(Number(r.sharer_regno || 0));
+    const sharerName = mem ? `${mem.fname} ${mem.lname}`.trim() : '';
+    const buyerName = `${r.buyer_fname || ''} ${r.buyer_lname || ''}`.trim();
+    return {
+      ...r,
+      sharer_loginid: mem ? mem.loginid : (r.sharer_pmid ? `Partner #${r.sharer_pmid}` : '—'),
+      sharer_name: sharerName || (r.sharer_pmid ? 'Partner Share' : 'Member'),
+      sharer_phone: mem ? mem.mobile : '',
+      buyer_name: buyerName || `Customer #${r.buyer_clid || ''}`,
+    };
+  });
+
+  res.json({
+    status: 'true',
+    summary: summary || {
+      total_orders: 0, total_quantity: 0, total_seller_offered: 0,
+      total_member_share: 0, total_admin_share: 0, credited_count: 0, pending_count: 0,
+    },
+    items,
+    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  });
+}));
+
 // Convert available share CP to money (1 CP = Rs 1) in the linked member's E-Wallet or Commission Wallet.
 router.post('/api/partner/share-points/convert', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
