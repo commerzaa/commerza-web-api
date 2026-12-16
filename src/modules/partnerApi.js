@@ -3331,7 +3331,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   await orderEmails.ensureOrderEmailColumns();
   await ensureCommerzaSchema();
   const b = req.body || {};
-  const customerClid = req.user && req.user.userType === 'customer' && Number.isInteger(Number(req.user.clid))
+  const customerClid = req.user && (req.user.userType === 'customer' || req.user.userType === 'member') && Number.isInteger(Number(req.user.clid))
     ? Number(req.user.clid)
     : null;
   const items = Array.isArray(b.items) ? b.items : [];

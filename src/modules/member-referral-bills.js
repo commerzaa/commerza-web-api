@@ -8,7 +8,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 
 const router = express.Router();
-const customerGuard = [auth, requireType('customer')];
+const customerGuard = [auth, requireType('customer', 'member')];
 const memberGuard = [auth, requireType('member')];
 const memberRegno = (req) => Number(req.user?.plid);
 const customerClid = (req) => Number(req.user?.clid);

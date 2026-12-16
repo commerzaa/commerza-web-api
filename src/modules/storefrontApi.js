@@ -726,7 +726,7 @@ router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, r
     return res.status(400).json({ status: 'false', message: 'Service provider, preferred date, and time slot are required.' });
   }
 
-  const customerClid = req.user && req.user.userType === 'customer' && Number.isInteger(Number(req.user.clid))
+  const customerClid = req.user && (req.user.userType === 'customer' || req.user.userType === 'member') && Number.isInteger(Number(req.user.clid))
     ? Number(req.user.clid)
     : null;
   const bookingNumber = String(b.bookingNumber || `BK-${Date.now().toString(36).toUpperCase()}`).slice(0, 60);
@@ -781,7 +781,7 @@ router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, r
   });
 }));
 
-router.get('/api/storefront/bookings', auth, requireType('customer'), asyncHandler(async (req, res) => {
+router.get('/api/storefront/bookings', auth, requireType('customer', 'member'), asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const clid = Number(req.user.clid);
   const customer = await db.queryOne(

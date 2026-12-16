@@ -52,6 +52,9 @@ const GetIP = require('../lib/GetIP');
 const mailer = require('../lib/mailer');
 const sms = require('../lib/sms');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
+const UtilityClass = require('../lib/UtilityClass');
+const { ensureShoppingCustomerForMember, markMemberAsCustomer } = require('../lib/member/shoppingAccount');
 
 const router = express.Router();
 // same call shape as the db.tx() helpers, bound to db_shopping
@@ -200,10 +203,16 @@ function parseRefreshToken(v) {
   return m ? { lsid: Number(m[1]), hash: sha256(v) } : null;
 }
 
-/** Access token for a customer session; `expiresIn` (seconds) tells the client when it will need refreshing. */
+/** Access token for a storefront session; `expiresIn` (seconds) tells the client when it will need refreshing. */
 function issueAccessToken(c, lsid) {
-  const token = signToken({ plid: c.clid, clid: c.clid, userName: str(c.phone), userType: 'customer', lsid },
-    { expiresIn: config.jwt.customerExpiresIn });
+  const memberRegno = Number(c.member_regno);
+  const hasMember = Number.isInteger(memberRegno) && memberRegno > 0;
+  const token = signToken(
+    hasMember
+      ? { plid: memberRegno, clid: c.clid, userName: str(c.phone || c.username), loginId: str(c.loginid), userType: 'member', isCustomer: true, lsid }
+      : { plid: c.clid, clid: c.clid, userName: str(c.phone), userType: 'customer', isCustomer: true, lsid },
+    { expiresIn: config.jwt.customerExpiresIn }
+  );
   const { exp, iat } = jwt.decode(token);
   return { token, expiresIn: exp - iat };
 }
@@ -246,21 +255,24 @@ function validateDob(dob) {
   return undefined;
 }
 
-function customerResponse(c, session) {
+function customerResponse(c, session, member) {
   const name = [str(c.fname), str(c.lname)].filter(Boolean).join(' ');
   const dobStr = c.dob
     ? (c.dob instanceof Date ? c.dob.toISOString().slice(0, 10) : String(c.dob).slice(0, 10))
     : undefined;
+  const memberRegno = Number(member?.regno || c.member_regno);
   const user = {
     id: String(c.clid),
+    memberId: Number.isInteger(memberRegno) && memberRegno > 0 ? String(memberRegno) : undefined,
+    isCustomer: true,
     title: str(c.title) || undefined,
-    name: name || 'Customer',
+    name: name || 'Member',
     phone: str(c.phone),
     email: str(c.emailid) || undefined,
     dob: dobStr,
     gender: CODE_TO_GENDER[Number(c.gender)] || undefined,
     city: str(c.cityname) || undefined,
-    loginId: str(c.loginid),
+    loginId: str(member?.loginid || c.loginid),
     referralCode: str(c.referalcode),
     createdAt: c.doc ? new Date(c.doc).toISOString() : undefined,
     walletBalance: Number(c.wallet_balance || 0),
@@ -361,89 +373,102 @@ router.post('/api/CustomerSendOTP', sendLimiter, asyncHandler(async (req, res) =
   return res.json(body);
 }));
 
-// public
+// public: registers a Member in affiliate DB, sets is_customer = true, and links/creates tbl_customerlogin
 router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const fullName = str(req.p.FullName).replace(/\s+/g, ' ');
   const mobile = str(req.p.MobileNo);
   const email = str(req.p.EmailId).toLowerCase();
-  const otp = str(req.p.Otp);
+  const password = String(req.p.Password || '');
+  const sponsorId = str(req.p.SponsorId || req.p.ReferralCode);
 
-  const nameError = validateFullName(fullName);
-  if (nameError) return fail(res, nameError);
-  if (!isMobile(mobile)) return fail(res, 'Please enter a valid 10-digit mobile number.');
-  const emailError = validateEmail(email);
-  if (emailError) return fail(res, emailError);
-  if (!/^\d{4}$/.test(otp)) return fail(res, 'Please enter the 4-digit OTP.');
-  if (EMAIL_REQUIRED_FOR_SIGNUP && (!email || email !== signupEmailFor(mobile))) {
-    return fail(res, 'The email address changed after the OTP was sent. Please request a new OTP.');
+  if (!fullName) return fail(res, 'Please enter your full name.');
+  if (!mobile) return fail(res, 'Please enter your mobile number.');
+  if (!password || password.length > 64) {
+    return fail(res, 'Please enter a valid password.');
   }
 
   const ip = await GetIP.GetLocalIP(req);
   await ensureRefreshTable();
   const [fname, ...rest] = fullName.split(' ');
   const lname = rest.join(' ');
+  const encPassword = await UtilityClass.Encryptword(password);
+
+  const regResult = await DAL_RegistrationOrLogin.Registration(
+    sponsorId, email, encPassword, '', '', '', ip, mobile, 'storefront',
+    DEFAULT_CID, 0, '', fname.slice(0, 100), '', 1, '', 0, '', '', 0, lname.slice(0, 100),
+    '', '', '', '', '', '', '', 0, 0
+  );
+  const parts = str(regResult).split('^');
+  if (parts[0].toLowerCase() !== 'success' || parts.length < 3) {
+    return fail(res, parts[0] || 'Could not create account. Please try again.');
+  }
+
+  const regno = Number(parts[1]);
+  const memberLoginId = str(parts[2]);
+  await markMemberAsCustomer(regno);
+  const linked = await ensureShoppingCustomerForMember(regno, { ip });
+  if (!linked) return fail(res, 'Could not link member customer profile.');
 
   const result = await db.tx('shopping', async (t) => {
-    // serialise sign-ups for the same number (tbl_customerlogin has no unique constraint on phone)
-    await t.exec('select pg_advisory_xact_lock(hashtext(@key))', { key: 'customer-signup:' + mobile });
-    if (await findCustomerByMobile(t, mobile)) return { error: 'This mobile number is already registered. Please sign in.' };
-    if (email && await t.scalar('select 1 from dbo.tbl_customerlogin where lower(emailid) = @email and did = @did limit 1', { email, did: DID })) {
-      return { error: 'This email address is already registered.' };
-    }
-    if (!(await consumeOtp(t, mobile, 'signup', otp))) return { error: 'Invalid or expired OTP. Please request a new one.' };
-
-    const loginid = await uniqueNumber(t, 'loginid', 8);
-    const referalcode = await uniqueNumber(t, 'referalcode', 6);
-    const customer = await t.queryOne(
-      `insert into dbo.tbl_customerlogin
-         (loginid, userid, username, password, fname, lname, phone, emailid, active, isactive, doc,
-          cid, currencysymbol, currency, ipaddress, did, referalcode, pmid, defaultlandingurl, usersource)
-       values
-         (@loginid, @userid, @username, null, @fname, @lname, @mobile, @email, 1, true, localtimestamp,
-          @cid, 'Rs', 'INR', @ip, @did, @referalcode, 0, 1, 1)
-       returning clid, loginid, username, fname, lname, phone, emailid, referalcode, doc, active`,
-      { loginid, userid: loginid, username: mobile, mobile, fname: fname.slice(0, 100), lname: lname.slice(0, 100), email: email || null, cid: DEFAULT_CID,
-        ip: ip.slice(0, 100), did: DID, referalcode });
-    await t.exec('update dbo.tbl_customerlogin set regno = clid where clid = @clid', { clid: customer.clid });
-    const session = await recordLogin(t, customer.clid, ip);
+    const customer = await loadCustomer(t, linked.clid);
+    const session = await recordLogin(t, linked.clid, ip);
     return { customer, session };
   });
 
-  if (result.error) return fail(res, result.error);
   if (email && mailer.isConfigured()) {
     require('../lib/orderEmails').sendCustomerWelcomeEmail({
       email,
       name: fullName,
       phone: mobile,
-      loginId: result.customer.loginid,
+      loginId: memberLoginId || result.customer.loginid,
       referralCode: result.customer.referalcode,
     });
   }
   result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
-  return res.json({ status: 'true', message: 'Account created successfully.', ...customerResponse(result.customer, result.session) });
+  return res.json({
+    status: 'true',
+    message: 'Account created successfully.',
+    ...customerResponse(result.customer, result.session, { regno, loginid: memberLoginId }),
+  });
 }));
 
-// public
+// public: signs in using Member credentials (LoginID / Username / Mobile / Email + Password), sets is_customer = true
 router.post('/api/CustomerSignIn', verifyLimiter, asyncHandler(async (req, res) => {
-  const mobile = str(req.p.MobileNo);
-  const otp = str(req.p.Otp);
-  if (!isMobile(mobile)) return fail(res, 'Please enter a valid 10-digit mobile number.');
-  if (!/^\d{4}$/.test(otp)) return fail(res, 'Please enter the 4-digit OTP.');
+  await ensureCommerzaSchema();
+  const loginId = str(req.p.LoginID || req.p.MobileNo);
+  const password = String(req.p.Password || '');
+  if (!loginId) return fail(res, 'Please enter your Member ID, mobile number, or email.');
+  if (!password) return fail(res, 'Please enter your password.');
 
   const ip = await GetIP.GetLocalIP(req);
+  const encPassword = await UtilityClass.Encryptword(password);
+  const objLogin = await DAL_RegistrationOrLogin.Login_Check(loginId, encPassword, ip);
+  if (!objLogin || !objLogin.Plid) {
+    return fail(res, 'Invalid login ID or password.');
+  }
+
+  const regno = Number(objLogin.Plid);
+  await markMemberAsCustomer(regno);
+  const linked = await ensureShoppingCustomerForMember(regno, { ip });
+  if (!linked) return fail(res, 'Could not link member customer profile.');
+
   await ensureRefreshTable();
   const result = await db.tx('shopping', async (t) => {
-    const customer = await findCustomerByMobile(t, mobile);
-    if (!customer) return { error: 'No account found for this mobile number. Please sign up first.' };
+    const customer = await loadCustomer(t, linked.clid);
+    if (!customer) return { error: 'Account not found. Please contact support.' };
     if (customer.active !== 1) return { error: 'This account is inactive. Please contact support.' };
-    if (!(await consumeOtp(t, mobile, 'login', otp))) return { error: 'Invalid or expired OTP. Please request a new one.' };
     const session = await recordLogin(t, customer.clid, ip);
     return { customer, session };
   });
 
   if (result.error) return fail(res, result.error);
   result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
-  return res.json({ status: 'true', message: 'Signed in successfully.', ...customerResponse(result.customer, result.session) });
+  return res.json({
+    status: 'true',
+    message: 'Signed in successfully.',
+    ...customerResponse(result.customer, result.session, { regno, loginid: objLogin.LoginID }),
+  });
 }));
 
 const refreshLimiter = limiter(60);
@@ -457,7 +482,7 @@ router.post('/api/CustomerRefreshToken', refreshLimiter, asyncHandler(async (req
 
   const result = await db.tx('shopping', async (t) => {
     const session = await t.queryOne(
-      `select r.clid, h.status, (r.expires_at > localtimestamp) as live, c.active, c.clid as cid, c.phone
+      `select r.clid, h.status, (r.expires_at > localtimestamp) as live, c.active, c.clid as cid, c.phone, c.username, c.loginid, c.member_regno
          from dbo.commerza_customer_refresh_tokens r
          join dbo.tbl_customerloginhistory h on h.clhid = r.clhid and h.plid = r.clid
          join dbo.tbl_customerlogin c on c.clid = r.clid
@@ -476,7 +501,16 @@ router.post('/api/CustomerRefreshToken', refreshLimiter, asyncHandler(async (req
         where clhid = @lsid and token_hash = @hash`,
       { ...parsed, next: next.hash, days: REFRESH_DAYS });
     if (rotated !== 1) return { error: 'Invalid refresh token. Please sign in again.' };
-    return { customer: { clid: session.cid, phone: session.phone }, refreshToken: next.token };
+    return {
+      customer: {
+        clid: session.cid,
+        phone: session.phone,
+        username: session.username,
+        loginid: session.loginid,
+        member_regno: session.member_regno,
+      },
+      refreshToken: next.token,
+    };
   });
 
   if (result.error) return reject(result.error);
@@ -488,13 +522,20 @@ router.post('/api/CustomerRefreshToken', refreshLimiter, asyncHandler(async (req
 
 /* ---------------------------------------------------------------- signed-in customer: profile */
 
-const customerAuth = [auth, requireType('customer')];
+const customerAuth = [auth, requireType('customer', 'member')];
 const clidOf = (req) => {
   const clid = Number(req.user && req.user.clid);
   if (!Number.isInteger(clid) || clid <= 0) throw Object.assign(new Error('Invalid customer token'), { status: 401 });
   return clid;
 };
-const CUSTOMER_COLUMNS = 'clid, loginid, username, title, fname, lname, phone, emailid, dob, gender, cityname, referalcode, doc, active';
+const memberPlidOf = (req) => {
+  if (req.user && req.user.userType === 'member') {
+    const plid = Number(req.user.plid);
+    if (Number.isInteger(plid) && plid > 0) return plid;
+  }
+  return null;
+};
+const CUSTOMER_COLUMNS = 'clid, loginid, username, title, fname, lname, phone, emailid, dob, gender, cityname, referalcode, doc, active, member_regno';
 
 // auth (customer): ends this token's session. Older tokens without `lsid` are not tracked, so there is nothing to end.
 router.post('/api/CustomerLogout', customerAuth, asyncHandler(async (req, res) => {
@@ -628,6 +669,13 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
     return customer ? { customer } : { error: 'Account not found or inactive. Please sign in again.' };
   });
   if (result.error) return res.json({ status: 'false', message: result.error, ...(result.errors ? { errors: result.errors } : {}) });
+  if (result.customer.member_regno) {
+    await db.exec(
+      'affiliate',
+      'update dbo.member_master set fname = @fname, lname = @lname, emailid = coalesce(@email, emailid) where regno = @regno',
+      { fname: fname.slice(0, 100), lname: rest.join(' ').slice(0, 100), email: email || null, regno: Number(result.customer.member_regno) }
+    ).catch(() => {});
+  }
   result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Profile updated.', user: customerResponse(result.customer).user });
 }));
@@ -741,6 +789,7 @@ function toAddress(r) {
     area: house === line1 && suffix ? '' : area,
     landmark: str(r.landmark),
     city: str(r.cityname),
+    district: str(r.districtname),
     state: str(r.statename),
     stateId: r.stateid ? String(r.stateid) : '',
     pincode: str(r.pincode),
@@ -753,14 +802,17 @@ function validateAddress(p) {
   const clean = (v) => str(v).replace(/\s+/g, ' ');
   let phone = str(p.MobileNo).replace(/[\s()-]/g, '');
   phone = phone.replace(/^(\+?91|0)(?=\d{10}$)/, '');
+  const rawLabel = clean(p.Label).slice(0, 50);
+  const presetLabel = ADDRESS_LABELS.find((l) => l.toLowerCase() === rawLabel.toLowerCase());
   const a = {
-    label: ADDRESS_LABELS.find((l) => l.toLowerCase() === str(p.Label).toLowerCase()) || 'Home',
+    label: presetLabel || rawLabel || 'Home',
     name: clean(p.Name),
     phone,
     house: clean(p.House),
     area: clean(p.Area),
     landmark: clean(p.Landmark),
     city: clean(p.City),
+    district: clean(p.District),
     state: clean(p.State),
     stateId: str(p.StateId),
     pincode: str(p.Pincode),
@@ -793,6 +845,8 @@ function validateAddress(p) {
   if (!a.city) e.city = 'Please enter a town or city.';
   else if (a.city.length > 100 || !/^[A-Za-z][A-Za-z .'-]*$/.test(a.city)) e.city = 'Please enter a valid town or city name.';
 
+  if (a.district.length > 100) e.district = 'District must be 100 characters or fewer.';
+
   // checked against dbo.state by the caller (resolveState)
   if (!a.state && !a.stateId) e.state = 'Please select a state.';
 
@@ -800,27 +854,44 @@ function validateAddress(p) {
   return { address: a, errors: e };
 }
 
-async function listAddresses(q, clid) {
+function addressOwnerScope(clid, plid) {
+  if (plid) {
+    return {
+      where: `((tousertype = 'Member' and touserid = @plid) or (tousertype = 'Customer' and touserid = @clid))`,
+      primaryType: 'Member',
+      primaryId: plid,
+    };
+  }
+  return {
+    where: `(tousertype = 'Customer' and touserid = @clid)`,
+    primaryType: 'Customer',
+    primaryId: clid,
+  };
+}
+
+async function listAddresses(q, clid, plid = null) {
+  const scope = addressOwnerScope(clid, plid);
   const rows = await q.query(
-    `select id, addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, stateid, statename, pincode, isdefault
-       from dbo.ims_customeraddress where tousertype = 'Customer' and touserid = @clid
-      order by isdefault desc, id`, { clid });
+    `select id, addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, districtname, stateid, statename, pincode, isdefault
+       from dbo.ims_customeraddress where ${scope.where}
+      order by isdefault desc, id`, { clid, plid });
   return rows.map(toAddress);
 }
 
 /** Makes `addressId` the only default; when null, keeps the current default or promotes the oldest address. */
-async function normaliseDefault(t, clid, addressId) {
+async function normaliseDefault(t, clid, addressId, plid = null) {
+  const scope = addressOwnerScope(clid, plid);
   if (addressId) {
-    await t.exec(`update dbo.ims_customeraddress set isdefault = (id = @id) where tousertype = 'Customer' and touserid = @clid`,
-      { id: addressId, clid });
+    await t.exec(`update dbo.ims_customeraddress set isdefault = (id = @id) where ${scope.where}`,
+      { id: addressId, clid, plid });
     return;
   }
   const hasDefault = await t.scalar(
-    `select 1 from dbo.ims_customeraddress where tousertype = 'Customer' and touserid = @clid and isdefault = true limit 1`, { clid });
+    `select 1 from dbo.ims_customeraddress where ${scope.where} and isdefault = true limit 1`, { clid, plid });
   if (!hasDefault) {
     await t.exec(
       `update dbo.ims_customeraddress set isdefault = true where id = (select min(id) from dbo.ims_customeraddress
-        where tousertype = 'Customer' and touserid = @clid)`, { clid });
+        where ${scope.where})`, { clid, plid });
   }
 }
 
@@ -843,14 +914,24 @@ router.post('/api/CustomerAddressMeta', asyncHandler(async (req, res) => {
   });
 }));
 
-// auth (customer)
+// auth (customer / member)
 router.post('/api/CustomerAddressList', customerAuth, asyncHandler(async (req, res) => {
-  return res.json({ status: 'true', message: 'success', data: await listAddresses(shop, clidOf(req)) });
+  const clid = clidOf(req);
+  const plid = memberPlidOf(req);
+  if (plid) {
+    await shop.query(
+      `update dbo.ims_customeraddress set tousertype = 'Member', touserid = @plid where tousertype = 'Customer' and touserid = @clid`,
+      { plid, clid }
+    ).catch(() => {});
+  }
+  return res.json({ status: 'true', message: 'success', data: await listAddresses(shop, clid, plid) });
 }));
 
-// auth (customer)
+// auth (customer / member)
 router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, res) => {
   const clid = clidOf(req);
+  const plid = memberPlidOf(req);
+  const scope = addressOwnerScope(clid, plid);
   const p = req.p;
   const addressId = str(p.AddressId) ? addressIdOf(p.AddressId) : null;
   if (str(p.AddressId) && !addressId) return fail(res, 'Invalid address.');
@@ -868,61 +949,67 @@ router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, r
   const result = await db.tx('shopping', async (t) => {
     const params = {
       label: a.label, name: a.name, cname: a.name, phone: a.phone, line1: a.line1, area: a.area || null,
-      landmark: a.landmark || null, city: a.city, stateid: a.stateId, state: a.state, pincode: a.pincode, clid,
+      landmark: a.landmark || null, city: a.city, district: a.district || null, stateid: a.stateId, state: a.state, pincode: a.pincode, clid, plid,
       cid: country.cid, countryname: str(country.countryname),
+      primaryType: scope.primaryType, primaryId: scope.primaryId,
     };
     let id = addressId;
     if (id) {
       const updated = await t.queryOne(
         `update dbo.ims_customeraddress set addresstype = @label, name = @name, cname = @cname, phoneno1 = @phone,
-            shortaddress = @line1, villagename = @area, landmark = @landmark, cityname = @city,
-            stateid = @stateid, statename = @state, countryid = @cid, countryname = @countryname, pincode = @pincode
-          where id = @id and tousertype = 'Customer' and touserid = @clid returning id`,
+            shortaddress = @line1, villagename = @area, landmark = @landmark, cityname = @city, districtname = @district,
+            stateid = @stateid, statename = @state, countryid = @cid, countryname = @countryname, pincode = @pincode,
+            tousertype = @primaryType, touserid = @primaryId
+          where id = @id and ${scope.where} returning id`,
         { ...params, id });
       if (!updated) return { error: 'Address not found.' };
     } else {
       const inserted = await t.queryOne(
         `insert into dbo.ims_customeraddress
-           (addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, stateid, statename, pincode,
+           (addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, districtname, stateid, statename, pincode,
             countryid, countryname, isactive, isdefault, isverified, createddate, addressguid, tousertype, touserid)
-         values (@label, @name, @cname, @phone, @line1, @area, @landmark, @city, @stateid, @state, @pincode,
-            @cid, @countryname, true, false, false, localtimestamp, gen_random_uuid(), 'Customer', @clid)
+         values (@label, @name, @cname, @phone, @line1, @area, @landmark, @city, @district, @stateid, @state, @pincode,
+            @cid, @countryname, true, false, false, localtimestamp, gen_random_uuid(), @primaryType, @primaryId)
          returning id`,
         params);
       id = inserted.id;
     }
-    await normaliseDefault(t, clid, a.isDefault ? id : null);
-    return { id, list: await listAddresses(t, clid) };
+    await normaliseDefault(t, clid, a.isDefault ? id : null, plid);
+    return { id, list: await listAddresses(t, clid, plid) };
   });
   if (result.error) return fail(res, result.error);
   return res.json({ status: 'true', message: 'Address saved.', addressId: String(result.id), data: result.list });
 }));
 
-// auth (customer)
+// auth (customer / member)
 router.post('/api/CustomerDeleteAddress', customerAuth, asyncHandler(async (req, res) => {
   const clid = clidOf(req);
+  const plid = memberPlidOf(req);
+  const scope = addressOwnerScope(clid, plid);
   const id = addressIdOf(req.p.AddressId);
   if (!id) return fail(res, 'Invalid address.');
   const result = await db.tx('shopping', async (t) => {
-    const n = await t.exec(`delete from dbo.ims_customeraddress where id = @id and tousertype = 'Customer' and touserid = @clid`, { id, clid });
+    const n = await t.exec(`delete from dbo.ims_customeraddress where id = @id and ${scope.where}`, { id, clid, plid });
     if (!n) return { error: 'Address not found.' };
-    await normaliseDefault(t, clid, null);
-    return { list: await listAddresses(t, clid) };
+    await normaliseDefault(t, clid, null, plid);
+    return { list: await listAddresses(t, clid, plid) };
   });
   if (result.error) return fail(res, result.error);
   return res.json({ status: 'true', message: 'Address removed.', data: result.list });
 }));
 
-// auth (customer)
+// auth (customer / member)
 router.post('/api/CustomerSetDefaultAddress', customerAuth, asyncHandler(async (req, res) => {
   const clid = clidOf(req);
+  const plid = memberPlidOf(req);
+  const scope = addressOwnerScope(clid, plid);
   const id = addressIdOf(req.p.AddressId);
   if (!id) return fail(res, 'Invalid address.');
   const result = await db.tx('shopping', async (t) => {
-    const owned = await t.scalar(`select 1 from dbo.ims_customeraddress where id = @id and tousertype = 'Customer' and touserid = @clid`, { id, clid });
+    const owned = await t.scalar(`select 1 from dbo.ims_customeraddress where id = @id and ${scope.where}`, { id, clid, plid });
     if (!owned) return { error: 'Address not found.' };
-    await normaliseDefault(t, clid, id);
-    return { list: await listAddresses(t, clid) };
+    await normaliseDefault(t, clid, id, plid);
+    return { list: await listAddresses(t, clid, plid) };
   });
   if (result.error) return fail(res, result.error);
   return res.json({ status: 'true', message: 'Default address updated.', data: result.list });
