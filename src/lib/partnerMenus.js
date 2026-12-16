@@ -52,6 +52,12 @@ const PARTNER_MENU_GROUPS = [
     ],
   },
   {
+    key: 'services', label: 'Profession & Services', feature: 'service', items: [
+      { key: 'services.setup', label: 'Profession / Service Setup', required: true },
+      { key: 'services.bookings', label: 'My Bookings' },
+    ],
+  },
+  {
     key: 'payments', label: 'Payments', items: [
       { key: 'payments.wallet', label: 'Wallet & Payouts' },
       { key: 'payments.coupons', label: 'Coupons & Offers' },
@@ -93,7 +99,9 @@ const REQUIRED_KEYS = ALL_ITEMS.filter((i) => i.required).map((i) => i.key);
 function featureOfType(type) {
   if (type.area === 'prime_seller') return 'prime';
   if (type.area === 'town_franchise') return 'franchise';
-  if (String(type.name || '').toLowerCase().startsWith('bulk')) return 'bulk';
+  const low = String(type.name || '').trim().toLowerCase();
+  if (low.startsWith('bulk')) return 'bulk';
+  if (low === 'professional' || low === 'service' || low === 'services') return 'service';
   return 'shop';
 }
 

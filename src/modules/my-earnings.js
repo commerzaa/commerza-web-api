@@ -59,17 +59,7 @@ router.post('/api/DirectIncome', auth, asyncHandler(async (req, res) => {
   const Plid = toInt(a.plid);
   const loginid = await memberLoginId(Plid);
   let rows = null;
-  try {
-    rows = await proc('affiliate', 'usp_member_earning_history', {
-      plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
-      searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
-      fromdate: a.fromdate.trim(), todate: a.todate.trim(),
-      mode: '1', incometype: '1',
-    });
-  } catch {
-    rows = null;
-  }
-  if (!rows) {
+  if (!rows || (rows.length > 0 && rows[0].earneddate == null && rows[0].earneddirectpoints == null)) {
     rows = await query(
       'affiliate',
       `SELECT ROW_NUMBER() OVER (ORDER BY d.diid DESC) AS rownumber,
@@ -103,17 +93,7 @@ router.post('/api/ReferralIncome', auth, asyncHandler(async (req, res) => {
   const Plid = toInt(a.plid);
   const loginid = await memberLoginId(Plid);
   let rows = null;
-  try {
-    rows = await proc('affiliate', 'usp_refferalincome', {
-      plid: Plid, startrowindex: a.page, maxrows: a.MaxRows,
-      searchfield: a.SearchField.trim(), searchvalue: a.SearchValue.trim(),
-      fromdate: a.fromdate.trim(), todate: a.todate.trim(),
-      incometype: 2,
-    });
-  } catch {
-    rows = null;
-  }
-  if (!rows) {
+  if (!rows || (rows.length > 0 && rows[0].income === undefined)) {
     rows = await query(
       'affiliate',
       `SELECT ROW_NUMBER() OVER (ORDER BY d.diid DESC) AS rownumber,
@@ -133,9 +113,9 @@ router.post('/api/ReferralIncome', auth, asyncHandler(async (req, res) => {
               COALESCE(d.admin_amt, 0) AS admin_amt,
               COALESCE(d.tds_amt, 0) AS tds_amt,
               COALESCE(d.income, 0) AS income,
-              COALESCE(split_part(d.remark, '|', 1), 'Commerzaa') AS merchantname,
+              COALESCE(NULLIF(split_part(d.remark, '|', 1), ''), 'Commerzaa') AS merchantname,
               ''::text AS merchantmobile,
-              ''::text AS merchantaddress,
+              COALESCE(NULLIF(NULLIF(mf.cityname, ''), '0'), NULLIF(mf.statename, ''), 'Commerzaa') AS merchantaddress,
               COALESCE(d.comm_per, 20) AS comm_per
          FROM dbo.directincomes d
          LEFT JOIN dbo.member_master mt ON lower(mt.loginid) = lower(d.toid)
@@ -242,6 +222,37 @@ router.post('/api/GenerationIncome', auth, asyncHandler(async (req, res) => {
     mode: '1', levelincometype: 1,
   }), LevelHistoryProps, ['DATE']);
   ok(res, list);
+}));
+
+// auth
+router.post('/api/MemberBinaryPairHistory', auth, asyncHandler(async (req, res) => {
+  const a = prep(req, res, 'Invalid user'); if (!a) return;
+  const Plid = toInt(a.plid);
+  const [node, history] = await Promise.all([
+    query(
+      'shopping',
+      `SELECT regno, loginid, member_name, parent_regno, side, package_name, activated_amount, is_pair_eligible,
+              left_total, right_total, left_carry, right_carry, total_pairs_matched, total_pair_income
+       FROM dbo.commerza_binary_tree_nodes WHERE regno = @r LIMIT 1`,
+      { r: Plid }
+    ),
+    query(
+      'shopping',
+      `SELECT id, pair_date, trigger_member_loginid, trigger_side, opening_left, opening_right,
+              added_left, added_right, total_left, total_right, pairs_matched, flushed_pairs, pair_rate, pair_income,
+              closing_left_carry, closing_right_carry, paired_members_json, status, note, created_at
+       FROM dbo.commerza_binary_pair_history
+       WHERE regno = @r
+       ORDER BY id DESC LIMIT 200`,
+      { r: Plid }
+    ),
+  ]);
+  res.json([{
+    status: 'true',
+    message: 'success',
+    node: node[0] || null,
+    data: history,
+  }]);
 }));
 
 module.exports = router;

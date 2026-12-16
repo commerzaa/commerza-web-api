@@ -114,6 +114,18 @@ function ensureServiceProfessionalSchema() {
 
         ALTER TABLE dbo.commerza_shop_details
           ADD COLUMN IF NOT EXISTS professional_category_id INTEGER REFERENCES dbo.commerza_professional_categories(id) ON DELETE SET NULL;
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS service_category_id INTEGER REFERENCES dbo.commerza_service_categories(id) ON DELETE SET NULL;
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS service_details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS profile_approval_status VARCHAR(20) NOT NULL DEFAULT 'pending';
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS profile_approval_remark TEXT NOT NULL DEFAULT '';
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS profile_reviewed_at TIMESTAMP;
+        ALTER TABLE dbo.commerza_shop_details
+          ADD COLUMN IF NOT EXISTS profile_reviewed_by VARCHAR(120) NOT NULL DEFAULT '';
 
         ALTER TABLE dbo.commerza_service_bookings
           ADD COLUMN IF NOT EXISTS service_category_id INTEGER REFERENCES dbo.commerza_service_categories(id) ON DELETE SET NULL;

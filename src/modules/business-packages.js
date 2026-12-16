@@ -30,7 +30,8 @@ const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { resolveMenuKeys } = require('../lib/partnerMenus');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
-const { payReferralCommission } = require('../lib/referralCommission');
+const { payReferralCommission, getPackageCommissionBreakdown } = require('../lib/referralCommission');
+const { runDailyPairSettlement } = require('../lib/binaryPairMatching');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const P = require('../lib/primeMeetings');
 const companyInvoice = require('../lib/companyInvoice');
@@ -111,6 +112,12 @@ function packageOut(p, area) {
     bonusDays: Number(p.bonus_days || 0),
     features: Array.isArray(p.features_json) ? p.features_json : [],
     maxProducts: area === 'partner' ? Number(p.max_products || 0) : null,
+    referralCommissionType: p.referral_commission_type || null,
+    referralCommissionValue: p.referral_commission_value == null ? null : Number(p.referral_commission_value),
+    generationCommissionType: p.generation_commission_type || null,
+    generationCommissionValue: p.generation_commission_value == null ? null : Number(p.generation_commission_value),
+    buyerCashbackType: p.buyer_cashback_type || null,
+    buyerCashbackValue: p.buyer_cashback_value == null ? null : Number(p.buyer_cashback_value),
   };
 }
 
@@ -339,6 +346,27 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     if (clash) return conflict(res, `${clash}. Choose another pincode for your Town Franchise.`, { code: 'FRANCHISE_PIN_TAKEN' });
   }
 
+  // Optional Direct Member ID (gets full direct referral commission without splitting)
+  let directMemberRegno = null;
+  let directMemberLoginId = null;
+  const rawDirectId = str(b.directMemberId);
+  if (rawDirectId) {
+    const dm = await db.queryOne(
+      'affiliate',
+      `SELECT regno, COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CO' || regno::text) AS loginid
+       FROM member_master
+       WHERE lower(COALESCE(loginid, '')) = lower(@id)
+          OR lower(COALESCE(username, '')) = lower(@id)
+          OR ('CO' || regno::text) = upper(@id)
+       ORDER BY regno LIMIT 1`,
+      { id: rawDirectId }
+    );
+    if (!dm) return bad(res, `Direct Member ID "${rawDirectId}" not found.`);
+    if (Number(dm.regno) === regno) return bad(res, 'You cannot enter your own Member ID as the Direct Member.');
+    directMemberRegno = Number(dm.regno);
+    directMemberLoginId = String(dm.loginid || rawDirectId).slice(0, 60);
+  }
+
   // 1. Reserve the request. E-Wallet requests start as 'paying' until the wallet (another database) is debited.
   let reserved;
   try {
@@ -350,6 +378,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          duration_days, bonus_days, payment_mode, payment_status,
          prime_level, prime_pincode, prime_category_id, prime_category_name, prime_state_id, prime_state_name, prime_district,
          franchise_pincode, franchise_branch, franchise_place, franchise_address,
+         direct_member_regno, direct_member_loginid,
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
@@ -357,6 +386,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          @days, @bonus, @mode, @payStatus,
          @level, @pincode, @cid, @cname, @sid, @sname, @district,
          @frPin, @frBranch, @frPlace, @frAddress,
+         @directRegno, @directLogin,
          @status
        ) RETURNING *`,
       {
@@ -372,6 +402,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         district: prime?.district || null,
         frPin: franchise?.pincode || null, frBranch: franchise?.branch || null,
         frPlace: franchise?.place || null, frAddress: franchise?.address || null,
+        directRegno: directMemberRegno, directLogin: directMemberLoginId,
         status: paymentMode === 'ewallet' && amount > 0 ? 'paying' : 'pending',
       }
     );
@@ -830,13 +861,14 @@ const approveRequest = asyncHandler(async (req, res) => {
 
   let commissionNote = '';
   if (commission) {
+    commission.directMemberRegno = done.direct_member_regno ? Number(done.direct_member_regno) : 0;
     await payReferralCommission(commission);
-    const ledger = await db.queryOne(
+    const failedRow = await db.queryOne(
       DB,
-      'SELECT status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @id',
+      "SELECT status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @id AND status IN ('failed', 'pending') LIMIT 1",
       { source: commission.source, id: commission.purchaseId }
     );
-    if (['failed', 'pending'].includes(String(ledger?.status))) commissionNote = ' Referral commission needs admin attention.';
+    if (failedRow) commissionNote = ' Some commission payouts need admin attention.';
   }
   res.json({
     status: 'true',
@@ -866,6 +898,326 @@ const rejectRequest = asyncHandler(async (req, res) => {
 
 router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, approveRequest);
 router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, rejectRequest);
+
+router.get('/api/admin/member-package-requests/:id/commissions', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const id = posId(req.params.id);
+  const row = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_member_package_requests WHERE id = @id', { id });
+  if (!row) return res.status(404).json({ status: 'false', message: 'Request not found' });
+
+  let source = 'partner';
+  let purchaseId = Number(row.subscription_id || 0);
+  if (row.area === 'prime_seller') {
+    source = 'prime_seller';
+    purchaseId = Number(row.prime_payment_id || 0);
+  } else if (row.area === 'town_franchise') {
+    source = 'town_franchise';
+    if (row.franchise_id) {
+      const fp = await db.queryOne(
+        DB,
+        'SELECT id FROM dbo.commerza_franchise_purchases WHERE franchise_id = @fid AND member_regno = @regno ORDER BY id DESC LIMIT 1',
+        { fid: Number(row.franchise_id), regno: Number(row.member_regno) }
+      );
+      purchaseId = Number(fp?.id || 0);
+    }
+  }
+  const rows = purchaseId ? await getPackageCommissionBreakdown(source, purchaseId) : [];
+  res.json({ status: 'true', source, purchaseId, request: requestOut(row), rows });
+}));
+
+router.get('/api/admin/package-earnings', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const { page, limit, offset } = parsePagination(req.query, 25, 100);
+  const businessType = String(req.query.businessType || '').trim();
+  const search = String(req.query.search || '').trim();
+
+  const where = ["r.status = 'approved'"];
+  const params = { limit, offset };
+  if (businessType) {
+    where.push('lower(r.business_type) = lower(@btype)');
+    params.btype = businessType;
+  }
+  if (search) {
+    where.push(`(r.member_login ILIKE @like OR r.member_name ILIKE @like OR r.package_name ILIKE @like OR COALESCE(r.direct_member_loginid, '') ILIKE @like)`);
+    params.like = `%${search}%`;
+  }
+  const whereSql = where.join(' AND ');
+
+  const cte = `
+    WITH approved_pkgs AS (
+      SELECT r.*,
+        CASE
+          WHEN r.area = 'prime_seller' THEN 'prime_seller'
+          WHEN r.area = 'town_franchise' THEN 'town_franchise'
+          ELSE 'partner'
+        END AS comm_source,
+        CASE
+          WHEN r.area = 'prime_seller' THEN COALESCE(r.prime_payment_id, 0)
+          WHEN r.area = 'town_franchise' THEN COALESCE((
+            SELECT fp.id FROM dbo.commerza_franchise_purchases fp
+            WHERE fp.franchise_id = r.franchise_id AND fp.member_regno = r.member_regno
+            ORDER BY fp.id DESC LIMIT 1
+          ), 0)
+          ELSE COALESCE(r.subscription_id, 0)
+        END AS comm_purchase_id
+      FROM dbo.commerza_member_package_requests r
+      WHERE ${whereSql}
+    ),
+    pkg_ledger AS (
+      SELECT ap.id, ap.member_regno, ap.member_login, ap.member_name, ap.member_mobile, ap.member_email,
+             ap.business_type, ap.area, ap.package_name, ap.list_price, ap.amount, ap.payment_mode,
+             ap.direct_member_loginid, ap.reviewed_at, ap.created_at, ap.comm_source, ap.comm_purchase_id,
+             COALESCE(SUM(CASE WHEN c.level = 0 AND c.referrer_kind IN ('member', 'partner') AND c.status = 'credited' THEN c.commission_amount ELSE 0 END), 0) AS direct_paid,
+             COALESCE(SUM(CASE WHEN c.level BETWEEN 1 AND 10 AND c.status = 'credited' THEN c.commission_amount ELSE 0 END), 0) AS gen_paid,
+             COALESCE(SUM(CASE WHEN c.level IN (-1, -2) AND c.status = 'credited' THEN c.commission_amount ELSE 0 END), 0) AS cashback_paid,
+             COALESCE(SUM(CASE WHEN c.level = 0 AND c.referrer_kind = 'admin_pool' AND c.status = 'credited' THEN c.commission_amount ELSE 0 END), 0) AS admin_pool_direct,
+             COALESCE(SUM(CASE WHEN c.level = 99 AND c.referrer_kind = 'admin_pool' AND c.status = 'credited' THEN c.commission_amount ELSE 0 END), 0) AS admin_pool_gen
+      FROM approved_pkgs ap
+      LEFT JOIN dbo.commerza_referral_commissions c
+        ON c.source = ap.comm_source AND c.purchase_id = ap.comm_purchase_id
+      GROUP BY ap.id, ap.member_regno, ap.member_login, ap.member_name, ap.member_mobile, ap.member_email,
+               ap.business_type, ap.area, ap.package_name, ap.list_price, ap.amount, ap.payment_mode,
+               ap.direct_member_loginid, ap.reviewed_at, ap.created_at, ap.comm_source, ap.comm_purchase_id
+    )
+  `;
+
+  const [summaryRow, rows, types] = await Promise.all([
+    db.queryOne(
+      DB,
+      `${cte}
+       SELECT COUNT(*)::int AS total_packages,
+              COALESCE(SUM(amount), 0) AS total_revenue,
+              COALESCE(SUM(direct_paid), 0) AS total_direct_paid,
+              COALESCE(SUM(gen_paid), 0) AS total_gen_paid,
+              COALESCE(SUM(cashback_paid), 0) AS total_cashback_paid,
+              COALESCE(SUM(admin_pool_direct), 0) AS total_admin_pool_direct,
+              COALESCE(SUM(admin_pool_gen), 0) AS total_admin_pool_gen
+       FROM pkg_ledger`,
+      params
+    ),
+    db.query(
+      DB,
+      `${cte}
+       SELECT * FROM pkg_ledger
+       ORDER BY id DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+    sellableTypes(),
+  ]);
+
+  const totalPackages = Number(summaryRow?.total_packages || 0);
+  const totalRevenue = Number(summaryRow?.total_revenue || 0);
+  const totalDirectPaid = Number(summaryRow?.total_direct_paid || 0);
+  const totalGenPaid = Number(summaryRow?.total_gen_paid || 0);
+  const totalCashbackPaid = Number(summaryRow?.total_cashback_paid || 0);
+  const totalAdminPoolDirect = Number(summaryRow?.total_admin_pool_direct || 0);
+  const totalAdminPoolGen = Number(summaryRow?.total_admin_pool_gen || 0);
+  const totalAdminPoolCommissions = Math.round((totalAdminPoolDirect + totalAdminPoolGen) * 100) / 100;
+  const totalDistributedToMembers = Math.round((totalDirectPaid + totalGenPaid + totalCashbackPaid) * 100) / 100;
+  const totalAdminEarnings = Math.round((totalRevenue - totalDistributedToMembers) * 100) / 100;
+  const totalBasePackageShare = Math.round((totalAdminEarnings - totalAdminPoolCommissions) * 100) / 100;
+
+  res.json({
+    status: 'true',
+    summary: {
+      totalPackages,
+      totalRevenue,
+      totalDirectPaid,
+      totalGenPaid,
+      totalCashbackPaid,
+      totalDistributedToMembers,
+      totalAdminPoolDirect,
+      totalAdminPoolGen,
+      totalAdminPoolCommissions,
+      totalBasePackageShare,
+      totalAdminEarnings,
+    },
+    items: rows.map((r) => {
+      const amount = Number(r.amount || 0);
+      const directPaid = Number(r.direct_paid || 0);
+      const genPaid = Number(r.gen_paid || 0);
+      const cashbackPaid = Number(r.cashback_paid || 0);
+      const adminPoolDirect = Number(r.admin_pool_direct || 0);
+      const adminPoolGen = Number(r.admin_pool_gen || 0);
+      const distributed = Math.round((directPaid + genPaid + cashbackPaid) * 100) / 100;
+      const adminPoolTotal = Math.round((adminPoolDirect + adminPoolGen) * 100) / 100;
+      const adminTotalEarned = Math.round((amount - distributed) * 100) / 100;
+      const adminBaseShare = Math.round((adminTotalEarned - adminPoolTotal) * 100) / 100;
+      return {
+        id: Number(r.id),
+        memberLogin: r.member_login || '',
+        memberName: r.member_name || '',
+        memberMobile: r.member_mobile || '',
+        memberEmail: r.member_email || '',
+        businessType: r.business_type,
+        area: r.area,
+        packageName: r.package_name || '',
+        amount,
+        paymentMode: r.payment_mode,
+        directMemberLoginId: r.direct_member_loginid || '',
+        reviewedAt: r.reviewed_at || r.created_at,
+        directPaid,
+        genPaid,
+        cashbackPaid,
+        distributed,
+        adminPoolDirect,
+        adminPoolGen,
+        adminPoolTotal,
+        adminBaseShare,
+        adminTotalEarned,
+      };
+    }),
+    pagination: buildPagination(page, limit, totalPackages),
+    businessTypes: types.map((t) => t.name),
+  });
+}));
+
+router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const search = String(req.query.search || '').trim();
+  const status = String(req.query.status || '').trim().toLowerCase();
+  const regnoFilter = posId(req.query.regno);
+  const { page, limit, offset } = parsePagination(req.query, 25, 100);
+
+  const nodeWhere = ['1=1'];
+  const nodeParams = { limit, offset };
+  if (search) {
+    nodeWhere.push('(n.loginid ILIKE @like OR n.member_name ILIKE @like OR n.package_name ILIKE @like)');
+    nodeParams.like = `%${search}%`;
+  }
+  if (regnoFilter) {
+    nodeWhere.push('n.regno = @regno');
+    nodeParams.regno = regnoFilter;
+  }
+  const nodeWhereSql = nodeWhere.join(' AND ');
+
+  const histWhere = ['1=1'];
+  const histParams = { limit, offset };
+  if (search) {
+    histWhere.push('(h.loginid ILIKE @like OR h.trigger_member_loginid ILIKE @like OR h.note ILIKE @like)');
+    histParams.like = `%${search}%`;
+  }
+  if (['credited', 'no_pair', 'ineligible'].includes(status)) {
+    histWhere.push('h.status = @status');
+    histParams.status = status;
+  }
+  if (regnoFilter) {
+    histWhere.push('h.regno = @regno');
+    histParams.regno = regnoFilter;
+  }
+  const histWhereSql = histWhere.join(' AND ');
+
+  const [summaryRow, nodeCount, nodes, histCount, history] = await Promise.all([
+    db.queryOne(
+      DB,
+      `SELECT COUNT(*)::int AS total_nodes,
+              COUNT(*) FILTER (WHERE is_pair_eligible)::int AS eligible_nodes,
+              COALESCE(SUM(total_pairs_matched), 0)::int AS total_pairs_matched,
+              COALESCE(SUM(total_pair_income), 0) AS total_pair_income,
+              COALESCE(SUM(left_carry), 0)::int AS total_left_carry,
+              COALESCE(SUM(right_carry), 0)::int AS total_right_carry
+       FROM dbo.commerza_binary_tree_nodes`
+    ),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_binary_tree_nodes n WHERE ${nodeWhereSql}`, nodeParams),
+    db.query(
+      DB,
+      `SELECT n.*, p.loginid AS parent_loginid, p.member_name AS parent_name
+       FROM dbo.commerza_binary_tree_nodes n
+       LEFT JOIN dbo.commerza_binary_tree_nodes p ON p.regno = n.parent_regno
+       WHERE ${nodeWhereSql}
+       ORDER BY n.updated_at DESC, n.regno DESC
+       LIMIT @limit OFFSET @offset`,
+      nodeParams
+    ),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_binary_pair_history h WHERE ${histWhereSql}`, histParams),
+    db.query(
+      DB,
+      `SELECT h.*
+       FROM dbo.commerza_binary_pair_history h
+       WHERE ${histWhereSql}
+       ORDER BY h.id DESC
+       LIMIT @limit OFFSET @offset`,
+      histParams
+    ),
+  ]);
+
+  res.json({
+    status: 'true',
+    summary: {
+      totalNodes: Number(summaryRow?.total_nodes || 0),
+      eligibleNodes: Number(summaryRow?.eligible_nodes || 0),
+      totalPairsMatched: Number(summaryRow?.total_pairs_matched || 0),
+      totalPairIncome: Number(summaryRow?.total_pair_income || 0),
+      totalLeftCarry: Number(summaryRow?.total_left_carry || 0),
+      totalRightCarry: Number(summaryRow?.total_right_carry || 0),
+      pendingLeft: nodes.reduce((s, n) => s + Number(n.pending_left || 0), 0),
+      pendingRight: nodes.reduce((s, n) => s + Number(n.pending_right || 0), 0),
+    },
+    nodes: nodes.map((n) => ({
+      regno: Number(n.regno),
+      loginid: n.loginid || '',
+      memberName: n.member_name || '',
+      parentRegno: Number(n.parent_regno || 0),
+      parentLoginId: n.parent_loginid || (n.parent_regno ? `CO${n.parent_regno}` : ''),
+      side: n.side || '',
+      packageName: n.package_name || '',
+      activatedAmount: Number(n.activated_amount || 0),
+      isPairEligible: Boolean(n.is_pair_eligible),
+      pairCounted: Boolean(n.pair_counted),
+      activatedAt: n.activated_at || null,
+      leftTotal: Number(n.left_total || 0),
+      rightTotal: Number(n.right_total || 0),
+      pendingLeft: Number(n.pending_left || 0),
+      pendingRight: Number(n.pending_right || 0),
+      leftCarry: Number(n.left_carry || 0),
+      rightCarry: Number(n.right_carry || 0),
+      totalPairsMatched: Number(n.total_pairs_matched || 0),
+      totalPairIncome: Number(n.total_pair_income || 0),
+    })),
+    nodesPagination: buildPagination(page, limit, Number(nodeCount || 0)),
+    history: history.map((h) => ({
+      id: Number(h.id),
+      regno: Number(h.regno),
+      loginid: h.loginid || '',
+      pairDate: h.pair_date,
+      triggerSource: h.trigger_source,
+      triggerPurchaseId: Number(h.trigger_purchase_id),
+      triggerMemberLoginId: h.trigger_member_loginid || '',
+      triggerSide: h.trigger_side,
+      openingLeft: Number(h.opening_left || 0),
+      openingRight: Number(h.opening_right || 0),
+      addedLeft: Number(h.added_left || 0),
+      addedRight: Number(h.added_right || 0),
+      totalLeft: Number(h.total_left || 0),
+      totalRight: Number(h.total_right || 0),
+      pairsMatched: Number(h.pairs_matched || 0),
+      flushedPairs: Number(h.flushed_pairs || 0),
+      pairRate: Number(h.pair_rate || 200),
+      pairIncome: Number(h.pair_income || 0),
+      closingLeftCarry: Number(h.closing_left_carry || 0),
+      closingRightCarry: Number(h.closing_right_carry || 0),
+      pairedMembers: Array.isArray(h.paired_members_json) ? h.paired_members_json : [],
+      status: h.status,
+      note: h.note || '',
+      createdAt: h.created_at,
+    })),
+    historyPagination: buildPagination(page, limit, Number(histCount || 0)),
+  });
+}));
+
+router.post('/api/admin/binary-pair-settle', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const targetDate = req.body?.pairDate ? String(req.body.pairDate).trim() : null;
+  const result = await runDailyPairSettlement(targetDate);
+  res.json({
+    status: 'true',
+    message: result.settledCount
+      ? `Daily pair settlement (${result.pairDate}) completed: ${result.totalPairsMatched} pair(s) matched (₹${result.totalPairIncome}).`
+      : `No unsettled Left/Right pairs for ${result.pairDate}${result.skippedCount ? ` (${result.skippedCount} already settled today)` : ''}.`,
+    ...result,
+  });
+}));
 
 /**
  * Admin → Bulk Sellers → Registrations (backoffice BulkSellersPage; list in src/modules/bulk-sellers.js).

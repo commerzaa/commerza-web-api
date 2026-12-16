@@ -414,7 +414,11 @@ async function loadAllProfessionalPersons() {
               sd.gst_number, sd.pan_number, sd.fssai_or_license,
               sd.bank_account_name, sd.bank_account_number, sd.bank_ifsc, sd.upi_id,
               sd.opening_time, sd.closing_time, sd.working_days,
-              sd.shop_logo_url, sd.shop_banner_url, sd.is_profile_completed,
+              sd.shop_logo_url, sd.shop_banner_url,
+              sd.service_details_json, sd.profile_approval_status, sd.profile_approval_remark,
+              sd.profile_reviewed_at, sd.profile_reviewed_by, pm.companydesc, sd.is_profile_completed,
+              sd.service_details_json, sd.profile_approval_status, sd.profile_approval_remark,
+              sd.profile_reviewed_at, sd.profile_reviewed_by, pm.companydesc,
               sd.kyc_photo_status, sd.kyc_id_status, sd.kyc_tax_status, sd.kyc_bank_status,
               sd.kyc_profile_status, sd.kyc_all_status, sd.kyc_approved_at, sd.kyc_remark, sd.block_remark,
               pc.id AS cat_id, pc.name AS cat_name, pc.icon_url AS cat_icon, pc.image_url AS cat_image,
@@ -557,6 +561,12 @@ async function loadAllProfessionalPersons() {
       professionalCategoryIcon: r.cat_icon || '',
       professionalCategoryImage: r.cat_image || '',
       shopCategory: r.shop_category || '',
+      bio: r.companydesc || '',
+      serviceDetails: r.service_details_json && typeof r.service_details_json === 'object' ? r.service_details_json : {},
+      profileApprovalStatus: r.profile_approval_status || 'pending',
+      profileApprovalRemark: r.profile_approval_remark || '',
+      profileReviewedAt: r.profile_reviewed_at || null,
+      profileReviewedBy: r.profile_reviewed_by || '',
       packageId: r.sub_package_id ? Number(r.sub_package_id) : (r.req_package_id ? Number(r.req_package_id) : null),
       packageCode: r.resolved_pkg_code || r.req_package_code || '',
       packageName: r.sub_package_name || r.req_package_name || '',
@@ -591,6 +601,12 @@ async function loadAllProfessionalPersons() {
       requestStatus: r.req_status || '',
       rejectReason: r.req_reject_reason || '',
       effectiveStatus,
+      bio: r.companydesc || '',
+      serviceDetails: r.service_details_json && typeof r.service_details_json === 'object' ? r.service_details_json : {},
+      profileApprovalStatus: r.profile_approval_status || 'pending',
+      profileApprovalRemark: r.profile_approval_remark || '',
+      profileReviewedAt: r.profile_reviewed_at || null,
+      profileReviewedBy: r.profile_reviewed_by || '',
       bookingCount: Number(r.booking_count || 0),
       createdAt: r.req_created_at || r.sub_created_at || r.pm_created_at || null,
       _raw: r,
@@ -1214,6 +1230,8 @@ router.loadAllServicePersons = async function loadAllServicePersons() {
               sd.landmark, sd.map_address, sd.latitude, sd.longitude,
               sd.opening_time, sd.closing_time, sd.working_days,
               sd.shop_logo_url, sd.shop_banner_url,
+              sd.service_details_json, sd.profile_approval_status, sd.profile_approval_remark,
+              sd.profile_reviewed_at, sd.profile_reviewed_by, pm.companydesc,
               sc.id AS cat_id, sc.name AS cat_name, sc.icon_url AS cat_icon, sc.image_url AS cat_image,
               sub.id AS sub_id, sub.package_id AS sub_package_id, sub.package_name AS sub_package_name,
               sub.amount_expected AS sub_amount_expected, sub.amount_paid AS sub_amount_paid,
@@ -1297,6 +1315,12 @@ router.loadAllServicePersons = async function loadAllServicePersons() {
       startsAt,
       expiresAt,
       effectiveStatus,
+      bio: r.companydesc || '',
+      serviceDetails: r.service_details_json && typeof r.service_details_json === 'object' ? r.service_details_json : {},
+      profileApprovalStatus: r.profile_approval_status || 'pending',
+      profileApprovalRemark: r.profile_approval_remark || '',
+      profileReviewedAt: r.profile_reviewed_at || null,
+      profileReviewedBy: r.profile_reviewed_by || '',
       bookingCount: Number(r.booking_count || 0),
       createdAt: r.pm_created_at || null,
     });
@@ -1386,5 +1410,71 @@ router.get('/api/admin/service-persons', ...guard, asyncHandler(async (req, res)
     pagination: buildPagination(page, limit, total),
   });
 }));
+
+router.get('/api/admin/service-persons/:key', ...guard, asyncHandler(async (req, res) => {
+  const key = String(req.params.key || '').trim();
+  const allPersons = await router.loadAllServicePersons();
+  let match = allPersons.find((p) => p.personKey.toLowerCase() === key.toLowerCase());
+  if (!match && /^\d+$/.test(key)) {
+    const num = Number(key);
+    match = allPersons.find((p) => p.pmid === num) || allPersons.find((p) => p.requestId === num);
+  }
+  if (!match) {
+    return res.status(404).json({ status: 'false', message: 'Service package person not found' });
+  }
+  res.json({ status: 'true', person: match });
+}));
+
+async function handleProfileReview(req, res, loader) {
+  await ensureServiceProfessionalSchema();
+  const key = String(req.params.key || '').trim();
+  const decision = String(req.body?.decision || '').trim().toLowerCase();
+  const remark = String(req.body?.remark || '').trim();
+  if (!['approved', 'rejected', 'pending'].includes(decision)) {
+    return res.status(400).json({ status: 'false', message: 'Decision must be approved, rejected, or pending.' });
+  }
+
+  const allPersons = await loader();
+  let match = allPersons.find((p) => p.personKey.toLowerCase() === key.toLowerCase());
+  if (!match && /^\d+$/.test(key)) {
+    const num = Number(key);
+    match = allPersons.find((p) => p.pmid === num) || allPersons.find((p) => p.requestId === num);
+  }
+  if (!match || !match.pmid) {
+    return res.status(404).json({ status: 'false', message: 'Partner record not found or not yet activated.' });
+  }
+
+  const reviewer = req.user?.email || req.user?.loginId || 'Admin';
+  await db.query(
+    DB,
+    `INSERT INTO dbo.commerza_shop_details (
+       pmid, profile_approval_status, profile_approval_remark, profile_reviewed_at, profile_reviewed_by, updated_at
+     ) VALUES (
+       @pmid, @decision, @remark, NOW(), @reviewer, NOW()
+     )
+     ON CONFLICT (pmid) DO UPDATE SET
+       profile_approval_status = EXCLUDED.profile_approval_status,
+       profile_approval_remark = EXCLUDED.profile_approval_remark,
+       profile_reviewed_at = NOW(),
+       profile_reviewed_by = EXCLUDED.profile_reviewed_by,
+       updated_at = NOW()`,
+    { pmid: match.pmid, decision, remark, reviewer }
+  );
+
+  res.json({
+    status: 'true',
+    message: `Profile ${decision}.`,
+    profileApprovalStatus: decision,
+    profileApprovalRemark: remark,
+  });
+}
+
+router.post('/api/admin/professional-persons/:key/review', ...guard, asyncHandler((req, res) =>
+  handleProfileReview(req, res, loadAllProfessionalPersons)
+));
+
+router.post('/api/admin/service-persons/:key/review', ...guard, asyncHandler((req, res) =>
+  handleProfileReview(req, res, router.loadAllServicePersons)
+));
 
 module.exports = router;
