@@ -1600,6 +1600,238 @@ router.put('/api/partner/profile', ...guard, asyncHandler(async (req, res) => {
   res.json({ status: 'true', message: 'Shop profile & location saved' });
 }));
 
+// ---- Partner Profession / Service Setup & Bookings -------------------------------------------
+router.get('/api/partner/service-profile', ...guard, asyncHandler(async (req, res) => {
+  const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
+  await ensureServiceProfessionalSchema();
+  const pmid = Number(req.user.pmid);
+
+  const row = await db.queryOne(
+    DB,
+    `SELECT pm.pmid, pm.companyname, pm.mobileno, pm.comemailid, pm.address, pm.pincode, pm.areaname,
+            pm.companydesc, pm.city AS pm_city, pm.state AS pm_state,
+            COALESCE(pt.name, b.business_type, '') AS business_type,
+            sd.shop_category, sd.professional_category_id, sd.service_category_id,
+            sd.service_details_json, sd.profile_approval_status, sd.profile_approval_remark,
+            sd.profile_reviewed_at, sd.opening_time, sd.closing_time, sd.working_days,
+            sd.city, sd.state, sd.landmark, sd.map_address, sd.shop_logo_url, sd.shop_banner_url,
+            sd.is_profile_completed
+     FROM dbo.portal_master pm
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pm.pmid
+     LEFT JOIN dbo.commerza_package_types pt
+       ON pt.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(pt.name) = lower(b.business_type))
+     LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+     WHERE pm.pmid = @pmid`,
+    { pmid }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'Partner not found' });
+
+  const lowType = String(row.business_type || '').trim().toLowerCase();
+  const kind = lowType === 'service' || lowType === 'services' ? 'service' : 'professional';
+  const catTable = kind === 'service' ? 'dbo.commerza_service_categories' : 'dbo.commerza_professional_categories';
+  const categories = await db.query(
+    DB,
+    `SELECT id, name, slug, description, icon_url, image_url
+     FROM ${catTable}
+     WHERE status = 1
+     ORDER BY sort_order ASC, id ASC`
+  );
+
+  res.json({
+    status: 'true',
+    kind,
+    businessType: row.business_type || kind,
+    categories,
+    profile: {
+      companyName: row.companyname || '',
+      phone: row.mobileno || '',
+      email: row.comemailid || '',
+      address: row.address || '',
+      pincode: row.pincode || '',
+      areaName: row.areaname || '',
+      bio: row.companydesc || '',
+      shopCategory: row.shop_category || '',
+      professionalCategoryId: row.professional_category_id ? Number(row.professional_category_id) : null,
+      serviceCategoryId: row.service_category_id ? Number(row.service_category_id) : null,
+      serviceDetails: row.service_details_json && typeof row.service_details_json === 'object' ? row.service_details_json : {},
+      approvalStatus: row.profile_approval_status || 'pending',
+      approvalRemark: row.profile_approval_remark || '',
+      reviewedAt: row.profile_reviewed_at || null,
+      openingTime: row.opening_time || '09:00',
+      closingTime: row.closing_time || '20:00',
+      workingDays: row.working_days || 'Mon - Sat',
+      city: row.city || row.pm_city || '',
+      state: row.state || row.pm_state || '',
+      landmark: row.landmark || '',
+      mapAddress: row.map_address || '',
+      logoUrl: row.shop_logo_url || '',
+      bannerUrl: row.shop_banner_url || '',
+      isProfileCompleted: Boolean(row.is_profile_completed),
+    },
+  });
+}));
+
+router.put('/api/partner/service-profile', ...guard, asyncHandler(async (req, res) => {
+  const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
+  await ensureServiceProfessionalSchema();
+  const pmid = Number(req.user.pmid);
+  const b = req.body || {};
+
+  const bt = await db.queryOne(
+    DB,
+    `SELECT COALESCE(pt.name, b.business_type, '') AS business_type
+     FROM dbo.commerza_partner_business_type b
+     LEFT JOIN dbo.commerza_package_types pt
+       ON pt.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(pt.name) = lower(b.business_type))
+     WHERE b.pmid = @pmid`,
+    { pmid }
+  );
+  const lowType = String(bt?.business_type || '').trim().toLowerCase();
+  const kind = lowType === 'service' || lowType === 'services' ? 'service' : 'professional';
+  const categoryId = parseInt(b.categoryId || '0', 10) || null;
+  if (!categoryId) {
+    return res.status(400).json({ status: 'false', message: 'Please select a category.' });
+  }
+
+  const catTable = kind === 'service' ? 'dbo.commerza_service_categories' : 'dbo.commerza_professional_categories';
+  const catRow = await db.queryOne(DB, `SELECT id, name FROM ${catTable} WHERE id = @categoryId AND status = 1`, { categoryId });
+  if (!catRow) {
+    return res.status(400).json({ status: 'false', message: 'Selected category was not found or is inactive.' });
+  }
+
+  const details = b.serviceDetails && typeof b.serviceDetails === 'object' ? b.serviceDetails : {};
+  const detailsJson = JSON.stringify(details);
+
+  await db.tx(DB, async (t) => {
+    await t.query(
+      `UPDATE dbo.portal_master
+       SET companyname = COALESCE(NULLIF(@companyName, ''), companyname),
+           mobileno = COALESCE(NULLIF(@phone, ''), mobileno),
+           address = COALESCE(NULLIF(@address, ''), address),
+           pincode = COALESCE(NULLIF(@pincode, ''), pincode),
+           areaname = COALESCE(NULLIF(@areaName, ''), areaname),
+           companydesc = COALESCE(@bio, companydesc),
+           city = COALESCE(NULLIF(@city, ''), city),
+           state = COALESCE(NULLIF(@state, ''), state)
+       WHERE pmid = @pmid`,
+      {
+        pmid,
+        companyName: String(b.companyName || '').trim(),
+        phone: String(b.phone || '').trim(),
+        address: String(b.address || '').trim(),
+        pincode: String(b.pincode || '').trim(),
+        areaName: String(b.areaName || '').trim(),
+        bio: String(b.bio || '').trim(),
+        city: String(b.city || '').trim(),
+        state: String(b.state || '').trim(),
+      }
+    );
+
+    await t.query(
+      `INSERT INTO dbo.commerza_shop_details (
+         pmid, shop_category, professional_category_id, service_category_id,
+         service_details_json, profile_approval_status, profile_approval_remark,
+         opening_time, closing_time, working_days, city, state, landmark, map_address,
+         shop_logo_url, shop_banner_url, is_profile_completed, updated_at
+       ) VALUES (
+         @pmid, @catName, @profCatId, @svcCatId,
+         @detailsJson::jsonb, 'pending', '',
+         @openTime, @closeTime, @workDays, @city, @state, @landmark, @mapAddr,
+         @logoUrl, @bannerUrl, TRUE, NOW()
+       )
+       ON CONFLICT (pmid) DO UPDATE SET
+         shop_category = EXCLUDED.shop_category,
+         professional_category_id = EXCLUDED.professional_category_id,
+         service_category_id = EXCLUDED.service_category_id,
+         service_details_json = EXCLUDED.service_details_json,
+         profile_approval_status = 'pending',
+         profile_approval_remark = '',
+         opening_time = EXCLUDED.opening_time,
+         closing_time = EXCLUDED.closing_time,
+         working_days = EXCLUDED.working_days,
+         city = EXCLUDED.city,
+         state = EXCLUDED.state,
+         landmark = EXCLUDED.landmark,
+         map_address = EXCLUDED.map_address,
+         shop_logo_url = EXCLUDED.shop_logo_url,
+         shop_banner_url = EXCLUDED.shop_banner_url,
+         is_profile_completed = TRUE,
+         updated_at = NOW()`,
+      {
+        pmid,
+        catName: catRow.name,
+        profCatId: kind === 'professional' ? catRow.id : null,
+        svcCatId: kind === 'service' ? catRow.id : null,
+        detailsJson,
+        openTime: String(b.openingTime || '09:00'),
+        closeTime: String(b.closingTime || '20:00'),
+        workDays: String(b.workingDays || 'Mon - Sat'),
+        city: String(b.city || ''),
+        state: String(b.state || ''),
+        landmark: String(b.landmark || ''),
+        mapAddr: String(b.mapAddress || ''),
+        logoUrl: String(b.logoUrl || ''),
+        bannerUrl: String(b.bannerUrl || ''),
+      }
+    );
+  });
+
+  res.json({
+    status: 'true',
+    message: 'Service / Profession details submitted for admin approval.',
+    approvalStatus: 'pending',
+  });
+}));
+
+router.get('/api/partner/service-bookings', ...guard, asyncHandler(async (req, res) => {
+  const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
+  await ensureServiceProfessionalSchema();
+  const pmid = Number(req.user.pmid);
+
+  const pm = await db.queryOne(DB, 'SELECT mobileno FROM dbo.portal_master WHERE pmid = @pmid', { pmid });
+  const cleanPhone = String(pm?.mobileno || '').replace(/\D/g, '').slice(-10);
+
+  const bookings = await db.query(
+    DB,
+    `SELECT *
+     FROM dbo.commerza_service_bookings
+     WHERE assigned_pmid = @pmid
+        OR (@cleanPhone <> '' AND right(regexp_replace(COALESCE(provider_phone, ''), '\\D', '', 'g'), 10) = @cleanPhone)
+     ORDER BY id DESC
+     LIMIT 100`,
+    { pmid, cleanPhone }
+  );
+
+  res.json({ status: 'true', bookings });
+}));
+
+router.patch('/api/partner/service-bookings/:id/status', ...guard, asyncHandler(async (req, res) => {
+  const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
+  await ensureServiceProfessionalSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const nextStatus = String(req.body?.status || '').trim().toLowerCase();
+  if (!['requested', 'confirmed', 'in_progress', 'completed', 'cancelled'].includes(nextStatus)) {
+    return res.status(400).json({ status: 'false', message: 'Invalid booking status.' });
+  }
+
+  const pm = await db.queryOne(DB, 'SELECT mobileno FROM dbo.portal_master WHERE pmid = @pmid', { pmid });
+  const cleanPhone = String(pm?.mobileno || '').replace(/\D/g, '').slice(-10);
+
+  const updated = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_service_bookings
+     SET status = @nextStatus, updated_at = NOW()
+     WHERE id = @id
+       AND (assigned_pmid = @pmid
+            OR (@cleanPhone <> '' AND right(regexp_replace(COALESCE(provider_phone, ''), '\\D', '', 'g'), 10) = @cleanPhone))
+     RETURNING *`,
+    { id, pmid, cleanPhone, nextStatus }
+  );
+  if (!updated) return res.status(404).json({ status: 'false', message: 'Booking not found' });
+  res.json({ status: 'true', message: 'Booking status updated', booking: updated });
+}));
+
 // ---- Partner <-> Member Shared KYC View & Update ---------------------------------------------
 async function findLinkedMemberForPartner(pmid) {
   const pl = await db.queryOne(DB, 'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid });

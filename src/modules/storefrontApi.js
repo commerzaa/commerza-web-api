@@ -692,55 +692,68 @@ router.get('/api/storefront/professional-categories', readLimiter, asyncHandler(
   res.json({ status: 'true', categories });
 }));
 
+function mapStorefrontProvider(p, defaultBadge) {
+  const details = p.serviceDetails && typeof p.serviceDetails === 'object' ? p.serviceDetails : {};
+  const catName = p.professionalCategoryName || p.categoryName || p.shopCategory || 'General Services';
+  const catId = p.professionalCategoryId || p.categoryId || null;
+  const displayName = p.companyName || p.name || p.fullName || 'Verified Provider';
+  const servicesProvided = Array.isArray(details.servicesProvided) && details.servicesProvided.length > 0
+    ? details.servicesProvided.map(String)
+    : [catName, ...(p.workingDays ? [p.workingDays] : [])];
+
+  return {
+    id: String(p.pmid || p.personKey || p.key || ''),
+    assignedPmid: p.pmid ? Number(p.pmid) : null,
+    name: displayName,
+    category: catName,
+    categoryId: catId,
+    title: details.headline || p.packageName || p.businessType || defaultBadge,
+    experience: details.experience || 'Verified Partner',
+    rating: 4.8,
+    reviewsCount: Number(p.bookingCount || 0),
+    startingPrice: Number(details.startingPrice || p.packageOfferPrice || p.packagePrice || 299) || 299,
+    priceUnit: details.priceUnit || 'per visit / inspection',
+    image: p.shopLogoUrl || p.professionalCategoryImage || p.categoryImage || p.professionalCategoryIcon || p.categoryIcon || '',
+    phone: p.phone || '',
+    city: p.city || '',
+    state: p.state || '',
+    pincode: p.pincode || '',
+    availability: details.availability || (p.openingTime && p.closingTime ? `${p.openingTime} - ${p.closingTime}` : 'Available Today'),
+    badges: [
+      defaultBadge,
+      ...(p.isVerified ? ['Background Checked'] : []),
+      ...(Number(p.bookingCount || 0) > 5 ? ['Top Rated'] : []),
+    ],
+    description: p.bio || p.mapAddress || p.landmark || (p.city ? `Serving ${p.city}${p.state ? `, ${p.state}` : ''}` : 'Certified provider.'),
+    servicesProvided,
+    serviceDetails: details,
+  };
+}
+
 router.get('/api/storefront/professionals', readLimiter, asyncHandler(async (req, res) => {
   const { loadAllProfessionalPersons } = require('./services-professionals-admin');
   const categoryId = parseInt(req.query.categoryId || '0', 10) || 0;
   const search = String(req.query.search || '').trim().toLowerCase();
 
   const allPersons = await loadAllProfessionalPersons();
-  let active = allPersons.filter((p) => p.effectiveStatus === 'active');
+  let active = allPersons.filter((p) =>
+    p.effectiveStatus === 'active' &&
+    String(p.profileApprovalStatus || 'pending').toLowerCase() === 'approved'
+  );
 
   if (categoryId > 0) {
-    active = active.filter((p) => Number(p.categoryId) === categoryId);
+    active = active.filter((p) => Number(p.professionalCategoryId || p.categoryId) === categoryId);
   }
   if (search) {
     active = active.filter((p) =>
-      String(p.companyName || '').toLowerCase().includes(search) ||
+      String(p.companyName || p.name || '').toLowerCase().includes(search) ||
       String(p.fullName || '').toLowerCase().includes(search) ||
-      String(p.categoryName || '').toLowerCase().includes(search) ||
+      String(p.professionalCategoryName || p.categoryName || '').toLowerCase().includes(search) ||
       String(p.city || '').toLowerCase().includes(search)
     );
   }
 
-  const professionals = active.map((p) => ({
-    id: String(p.pmid || p.key),
-    name: p.companyName || p.fullName || 'Verified Professional',
-    category: p.categoryName || 'General Services',
-    categoryId: p.categoryId || null,
-    title: p.packageName || p.businessType || 'Verified Professional',
-    experience: 'Verified Partner',
-    rating: 4.8,
-    reviewsCount: Number(p.bookingCount || 0),
-    startingPrice: Number(p.packageOfferPrice ?? p.packagePrice ?? 299) || 299,
-    priceUnit: 'per visit / inspection',
-    image: p.shopLogoUrl || p.categoryImage || p.categoryIcon || '',
-    phone: p.phone || '',
-    city: p.city || '',
-    state: p.state || '',
-    pincode: p.pincode || '',
-    availability: p.openingTime && p.closingTime ? `${p.openingTime} - ${p.closingTime}` : 'Available Today',
-    badges: [
-      'Verified Pro',
-      ...(p.isVerified ? ['Background Checked'] : []),
-      ...(Number(p.bookingCount || 0) > 5 ? ['Top Rated'] : []),
-    ],
-    description: p.mapAddress || p.landmark || (p.city ? `Serving ${p.city}${p.state ? `, ${p.state}` : ''}` : 'Certified professional service provider.'),
-    servicesProvided: [
-      p.categoryName || 'General Service',
-      ...(p.workingDays ? [p.workingDays] : []),
-    ],
-  }));
-
+  const professionals = active.map((p) => mapStorefrontProvider(p, 'Verified Pro'));
   res.json({ status: 'true', professionals });
 }));
 
@@ -750,7 +763,10 @@ router.get('/api/storefront/services', readLimiter, asyncHandler(async (req, res
   const search = String(req.query.search || '').trim().toLowerCase();
 
   const allPersons = await loadAllServicePersons();
-  let active = allPersons.filter((p) => p.effectiveStatus === 'active');
+  let active = allPersons.filter((p) =>
+    p.effectiveStatus === 'active' &&
+    String(p.profileApprovalStatus || 'pending').toLowerCase() === 'approved'
+  );
 
   if (categoryId > 0) {
     active = active.filter((p) => Number(p.categoryId) === categoryId);
@@ -764,35 +780,7 @@ router.get('/api/storefront/services', readLimiter, asyncHandler(async (req, res
     );
   }
 
-  const services = active.map((p) => ({
-    id: String(p.pmid || p.personKey),
-    name: p.companyName || p.fullName || 'Verified Service Provider',
-    category: p.categoryName || 'General Services',
-    categoryId: p.categoryId || null,
-    title: p.packageName || p.businessType || 'Service Partner',
-    experience: 'Verified Partner',
-    rating: 4.8,
-    reviewsCount: Number(p.bookingCount || 0),
-    startingPrice: Number(p.packageOfferPrice ?? p.packagePrice ?? 299) || 299,
-    priceUnit: 'per visit / inspection',
-    image: p.shopLogoUrl || p.categoryImage || p.categoryIcon || '',
-    phone: p.phone || '',
-    city: p.city || '',
-    state: p.state || '',
-    pincode: p.pincode || '',
-    availability: p.openingTime && p.closingTime ? `${p.openingTime} - ${p.closingTime}` : 'Available Today',
-    badges: [
-      'Verified Service',
-      ...(p.isVerified ? ['Background Checked'] : []),
-      ...(Number(p.bookingCount || 0) > 5 ? ['Top Rated'] : []),
-    ],
-    description: p.mapAddress || p.landmark || (p.city ? `Serving ${p.city}${p.state ? `, ${p.state}` : ''}` : 'Certified service provider.'),
-    servicesProvided: [
-      p.categoryName || 'General Service',
-      ...(p.workingDays ? [p.workingDays] : []),
-    ],
-  }));
-
+  const services = active.map((p) => mapStorefrontProvider(p, 'Verified Service'));
   res.json({ status: 'true', services });
 }));
 
@@ -841,20 +829,25 @@ router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, r
       ? await db.queryOne(DB, 'SELECT id FROM dbo.commerza_service_categories WHERE lower(name) = lower(@name) LIMIT 1', { name: category })
       : null);
 
+  const assignedPmid = b.assignedPmid && Number.isInteger(Number(b.assignedPmid))
+    ? Number(b.assignedPmid)
+    : (/^\d+$/.test(String(b.serviceId || '')) ? Number(b.serviceId) : null);
+
   const row = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_service_bookings (
-       booking_number, service_id, provider_name, provider_phone, category, service_category_id, sub_service,
+       booking_number, service_id, assigned_pmid, provider_name, provider_phone, category, service_category_id, sub_service,
        starting_price, price_unit, customer_clid, customer_name, customer_phone, customer_email,
        service_address, preferred_date, time_slot, notes, status
      ) VALUES (
-       @bookingNumber, @serviceId, @providerName, @providerPhone, @category, @serviceCategoryId, @subService,
+       @bookingNumber, @serviceId, @assignedPmid, @providerName, @providerPhone, @category, @serviceCategoryId, @subService,
        @startingPrice, @priceUnit, @customerClid, @customerName, @phone, @email,
        @serviceAddress, @preferredDate, @timeSlot, @notes, 'requested'
      ) RETURNING *`,
     {
       bookingNumber,
       serviceId: String(b.serviceId || '').slice(0, 60),
+      assignedPmid,
       providerName: providerName.slice(0, 150),
       providerPhone: String(b.providerPhone || '').slice(0, 40),
       category: category.slice(0, 100),
