@@ -18,7 +18,7 @@ const partnerMenus = require('../lib/partnerMenus');
 const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
-const { readReferralCommission, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
+const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -421,7 +421,7 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
   } = req.body || {};
   const offer = resolveOfferChange(req.body || {}, price);
-  const commission = readReferralCommission(req.body);
+  const commission = readPackageCommissions(req.body);
   const validationErr = firstError([
     commission.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
@@ -444,13 +444,16 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        code, name, description, min_amount, max_amount, price, package_type,
        duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
        max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
-       referral_commission_type, referral_commission_value
+       referral_commission_type, referral_commission_value,
+       generation_commission_type, generation_commission_value,
+       buyer_cashback_type, buyer_cashback_value
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue
+       @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue,
+       @genType, @genValue, @cbType, @cbValue
      ) RETURNING *`,
     {
       code: String(code).toUpperCase().trim(),
@@ -471,6 +474,10 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
       active: Boolean(isActive),
       commType: commission.type,
       commValue: commission.value,
+      genType: commission.generationType,
+      genValue: commission.generationValue,
+      cbType: commission.cashbackType,
+      cbValue: commission.cashbackValue,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -530,7 +537,11 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          features_json = COALESCE(@features::jsonb, features_json),
          is_active = COALESCE(@active, is_active),
          referral_commission_type = COALESCE(referral_commission_type, @commType),
-         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @commValue ELSE referral_commission_value END
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @commValue ELSE referral_commission_value END,
+         generation_commission_type = CASE WHEN @genChanged THEN @genType ELSE generation_commission_type END,
+         generation_commission_value = CASE WHEN @genChanged THEN @genValue ELSE generation_commission_value END,
+         buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
+         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END
      WHERE id = @id
      RETURNING *`,
     {
@@ -554,6 +565,12 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
       active: b.isActive !== undefined ? Boolean(b.isActive) : null,
       commType: commission.type ?? null,
       commValue: commission.value ?? null,
+      genChanged: commission.generationType !== undefined,
+      genType: commission.generationType ?? null,
+      genValue: commission.generationValue ?? null,
+      cbChanged: commission.cashbackType !== undefined,
+      cbType: commission.cashbackType ?? null,
+      cbValue: commission.cashbackValue ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });
@@ -3400,7 +3417,7 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
   const commissionRate = Number(b.commissionRate ?? 10);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
-  const referral = readReferralCommission(b);
+  const referral = readPackageCommissions(b);
   const error = firstError([
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
@@ -3419,17 +3436,22 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
     `INSERT INTO dbo.commerza_franchise_packages
        (code, name, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
         features_json, commission_rate, quick_delivery_included, description, is_active,
-        referral_commission_type, referral_commission_value)
+        referral_commission_type, referral_commission_value,
+        generation_commission_type, generation_commission_value,
+        buyer_cashback_type, buyer_cashback_value)
      VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue)
+       @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue,
+       @genType, @genValue, @cbType, @cbValue)
      RETURNING *`,
     {
       code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), commission: commissionRate,
       quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
       refType: referral.type, refValue: referral.value,
+      genType: referral.generationType, genValue: referral.generationValue,
+      cbType: referral.cashbackType, cbValue: referral.cashbackValue,
     }
   );
   res.status(201).json({ status: 'true', pkg: row });
@@ -3492,7 +3514,11 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
          quick_delivery_included = COALESCE(@quick, quick_delivery_included),
          is_active = COALESCE(@active, is_active),
          referral_commission_type = COALESCE(referral_commission_type, @refType),
-         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END
+         referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END,
+         generation_commission_type = CASE WHEN @genChanged THEN @genType ELSE generation_commission_type END,
+         generation_commission_value = CASE WHEN @genChanged THEN @genValue ELSE generation_commission_value END,
+         buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
+         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END
      WHERE id = @id RETURNING *`,
     {
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
@@ -3501,6 +3527,10 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
       quick: b.quickDeliveryIncluded === undefined ? null : Boolean(b.quickDeliveryIncluded),
       active: b.isActive === undefined ? null : Boolean(b.isActive),
       refType: referral.type ?? null, refValue: referral.value ?? null,
+      genChanged: referral.generationType !== undefined,
+      genType: referral.generationType ?? null, genValue: referral.generationValue ?? null,
+      cbChanged: referral.cashbackType !== undefined,
+      cbType: referral.cashbackType ?? null, cbValue: referral.cashbackValue ?? null,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Package not found' });

@@ -73,6 +73,8 @@ function ensureBusinessPackageSchema() {
         WHERE status IN ('paying', 'pending') AND area = 'prime_seller';
       -- Town Franchise: territory pincode, branch details and the franchise created at approval.
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_pincode VARCHAR(6);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS direct_member_regno BIGINT;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS direct_member_loginid VARCHAR(60);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_branch VARCHAR(150);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_place VARCHAR(100);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_address VARCHAR(300);
@@ -128,6 +130,8 @@ function requestOut(row) {
     franchisePlace: row.franchise_place || '',
     franchiseAddress: row.franchise_address || '',
     franchiseId: row.franchise_id == null ? 0 : Number(row.franchise_id),
+    directMemberRegno: row.direct_member_regno == null ? 0 : Number(row.direct_member_regno),
+    directMemberLoginId: row.direct_member_loginid || '',
     status: row.status,
     active: isActive(row),
     pmid: row.pmid == null ? 0 : Number(row.pmid),

@@ -459,6 +459,10 @@ async function _runEnsureCommerzaSchema() {
     -- Referral commission (src/lib/referralCommission.js): set when the package is created, then locked.
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS generation_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS generation_commission_value NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS buyer_cashback_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS buyer_cashback_value NUMERIC(12,2);
 
     -- One row per package purchase: the referral commission paid for it (src/lib/referralCommission.js).
     CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (
@@ -485,6 +489,82 @@ async function _runEnsureCommerzaSchema() {
     );
     ALTER TABLE dbo.commerza_referral_commissions
       ADD COLUMN IF NOT EXISTS commission_base_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_referral_commissions
+      ADD COLUMN IF NOT EXISTS level INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_referral_commissions
+      ALTER COLUMN referrer_kind TYPE VARCHAR(30);
+    ALTER TABLE dbo.commerza_referral_commissions
+      DROP CONSTRAINT IF EXISTS uq_referral_commission_purchase;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_referral_commission_purchase_level
+      ON dbo.commerza_referral_commissions (source, purchase_id, level);
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_binary_tree_nodes (
+      regno BIGINT PRIMARY KEY,
+      loginid VARCHAR(60) NOT NULL DEFAULT '',
+      member_name VARCHAR(120) NOT NULL DEFAULT '',
+      parent_regno BIGINT NOT NULL DEFAULT 0,
+      side VARCHAR(1),
+      package_id INTEGER,
+      package_name VARCHAR(120) NOT NULL DEFAULT '',
+      activated_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      is_pair_eligible BOOLEAN NOT NULL DEFAULT FALSE,
+      activated_at TIMESTAMP,
+      left_total INTEGER NOT NULL DEFAULT 0,
+      right_total INTEGER NOT NULL DEFAULT 0,
+      pending_left INTEGER NOT NULL DEFAULT 0,
+      pending_right INTEGER NOT NULL DEFAULT 0,
+      pending_members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      left_carry INTEGER NOT NULL DEFAULT 0,
+      right_carry INTEGER NOT NULL DEFAULT 0,
+      pair_counted BOOLEAN NOT NULL DEFAULT FALSE,
+      total_pairs_matched INTEGER NOT NULL DEFAULT 0,
+      flushed_pairs INTEGER NOT NULL DEFAULT 0,
+      total_pair_income NUMERIC(12,2) NOT NULL DEFAULT 0,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE dbo.commerza_binary_tree_nodes ADD COLUMN IF NOT EXISTS pending_left INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_binary_tree_nodes ADD COLUMN IF NOT EXISTS pending_right INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_binary_tree_nodes ADD COLUMN IF NOT EXISTS pending_members_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE dbo.commerza_binary_tree_nodes ADD COLUMN IF NOT EXISTS pair_counted BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE dbo.commerza_binary_tree_nodes ADD COLUMN IF NOT EXISTS flushed_pairs INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX IF NOT EXISTS idx_binary_tree_nodes_parent ON dbo.commerza_binary_tree_nodes (parent_regno);
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_binary_pair_history (
+      id BIGSERIAL PRIMARY KEY,
+      regno BIGINT NOT NULL,
+      loginid VARCHAR(60) NOT NULL DEFAULT '',
+      pair_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      trigger_source VARCHAR(30) NOT NULL,
+      trigger_purchase_id BIGINT NOT NULL,
+      trigger_member_regno BIGINT NOT NULL,
+      trigger_member_loginid VARCHAR(60) NOT NULL DEFAULT '',
+      trigger_side VARCHAR(1) NOT NULL,
+      opening_left INTEGER NOT NULL DEFAULT 0,
+      opening_right INTEGER NOT NULL DEFAULT 0,
+      added_left INTEGER NOT NULL DEFAULT 0,
+      added_right INTEGER NOT NULL DEFAULT 0,
+      total_left INTEGER NOT NULL DEFAULT 0,
+      total_right INTEGER NOT NULL DEFAULT 0,
+      pairs_matched INTEGER NOT NULL DEFAULT 0,
+      flushed_pairs INTEGER NOT NULL DEFAULT 0,
+      pair_rate NUMERIC(12,2) NOT NULL DEFAULT 200,
+      pair_income NUMERIC(12,2) NOT NULL DEFAULT 0,
+      closing_left_carry INTEGER NOT NULL DEFAULT 0,
+      closing_right_carry INTEGER NOT NULL DEFAULT 0,
+      paired_members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status VARCHAR(20) NOT NULL DEFAULT 'no_pair',
+      note VARCHAR(300) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE dbo.commerza_binary_pair_history ADD COLUMN IF NOT EXISTS flushed_pairs INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_binary_pair_history ADD COLUMN IF NOT EXISTS paired_members_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_binary_pair_history_trigger
+      ON dbo.commerza_binary_pair_history (trigger_source, trigger_purchase_id, regno);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_binary_pair_history_daily
+      ON dbo.commerza_binary_pair_history (regno, pair_date)
+      WHERE trigger_source = 'daily_settlement';
+    CREATE INDEX IF NOT EXISTS idx_binary_pair_history_regno_date
+      ON dbo.commerza_binary_pair_history (regno, pair_date DESC, id DESC);
 
     -- Package / business types: the Package Plans tabs (backoffice) and the signup pills (partners website).
     -- area says which package table holds a type's plans; types added by admins are always 'partner'
@@ -802,6 +882,10 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS features_json JSONB NOT NULL DEFAULT '[]'::jsonb;
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_type VARCHAR(10);
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS referral_commission_value NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS generation_commission_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS generation_commission_value NUMERIC(12,2);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS buyer_cashback_type VARCHAR(10);
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS buyer_cashback_value NUMERIC(12,2);
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_franchise_packages(id) ON DELETE SET NULL;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
