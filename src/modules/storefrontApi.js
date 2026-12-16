@@ -5,6 +5,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { readLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { sellingPrice } = require('../lib/productPrice');
@@ -666,9 +667,34 @@ router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {
   res.json({ status: 'true', ...quote });
 }));
 
+// ---- Customer Service Categories & Professional Categories (Public active lists, status = 1) ----
+router.get('/api/storefront/service-categories', readLimiter, asyncHandler(async (_req, res) => {
+  await ensureServiceProfessionalSchema();
+  const categories = await db.query(
+    DB,
+    `SELECT id, name, slug, description, icon_url, image_url, sort_order, status::int AS status
+     FROM dbo.commerza_service_categories
+     WHERE status = 1
+     ORDER BY sort_order ASC, id ASC`
+  );
+  res.json({ status: 'true', categories });
+}));
+
+router.get('/api/storefront/professional-categories', readLimiter, asyncHandler(async (_req, res) => {
+  await ensureServiceProfessionalSchema();
+  const categories = await db.query(
+    DB,
+    `SELECT id, name, slug, description, icon_url, image_url, sort_order, status::int AS status
+     FROM dbo.commerza_professional_categories
+     WHERE status = 1
+     ORDER BY sort_order ASC, id ASC`
+  );
+  res.json({ status: 'true', categories });
+}));
+
 // ---- Customer Service Bookings (Public submission + authenticated listing) -----------------
 router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
+  await ensureServiceProfessionalSchema();
   await orderEmails.ensureOrderEmailColumns();
   const b = req.body || {};
 
@@ -704,15 +730,21 @@ router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, r
     ? Number(req.user.clid)
     : null;
   const bookingNumber = String(b.bookingNumber || `BK-${Date.now().toString(36).toUpperCase()}`).slice(0, 60);
+  const serviceCatId = b.serviceCategoryId ? parseInt(b.serviceCategoryId, 10) || null : null;
+  const matchedCategory = serviceCatId
+    ? await db.queryOne(DB, 'SELECT id FROM dbo.commerza_service_categories WHERE id = @id', { id: serviceCatId })
+    : (category
+      ? await db.queryOne(DB, 'SELECT id FROM dbo.commerza_service_categories WHERE lower(name) = lower(@name) LIMIT 1', { name: category })
+      : null);
 
   const row = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_service_bookings (
-       booking_number, service_id, provider_name, provider_phone, category, sub_service,
+       booking_number, service_id, provider_name, provider_phone, category, service_category_id, sub_service,
        starting_price, price_unit, customer_clid, customer_name, customer_phone, customer_email,
        service_address, preferred_date, time_slot, notes, status
      ) VALUES (
-       @bookingNumber, @serviceId, @providerName, @providerPhone, @category, @subService,
+       @bookingNumber, @serviceId, @providerName, @providerPhone, @category, @serviceCategoryId, @subService,
        @startingPrice, @priceUnit, @customerClid, @customerName, @phone, @email,
        @serviceAddress, @preferredDate, @timeSlot, @notes, 'requested'
      ) RETURNING *`,
@@ -722,6 +754,7 @@ router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, r
       providerName: providerName.slice(0, 150),
       providerPhone: String(b.providerPhone || '').slice(0, 40),
       category: category.slice(0, 100),
+      serviceCategoryId: matchedCategory ? Number(matchedCategory.id) : null,
       subService: subService.slice(0, 200),
       startingPrice: Number(b.startingPrice || 0) || 0,
       priceUnit: String(b.priceUnit || '').slice(0, 60),
