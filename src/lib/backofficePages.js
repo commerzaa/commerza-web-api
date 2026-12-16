@@ -137,17 +137,67 @@ franchise('unverifiedseller', 'Unverified Franchise List', 'COALESCE(f.isverifie
 franchise('blockedseller', 'Blocked Franchise List', 'NOT COALESCE(f.active,true)', { unblock: act('Unblock', 'UPDATE distributor_master SET active = true WHERE pmid = @id') });
 
 // ---- Products. isverified: 0 in progress, 1 approved, 2 failed, 3 deleted by the seller
+// Selling price: the offer price (dap) when set, else actualprice; MRP is sellmrp (see partnerApi insertVariantTx).
+const SELLING = 'COALESCE(NULLIF(s.dap, 0), NULLIF(s.actualprice, 0), s.sellmrp, 0)';
+
+/** Dropdown filters of the product lists. QC / Active only where the page does not already fix them. */
+function productFilters(where, temp) {
+  const f = [
+    { key: 'cat', label: 'Category', sql: 'p.catid',
+      lookup: `SELECT DISTINCT c.catid AS value, c.catname AS label FROM ims_masterproduct${temp} p JOIN product_category c ON c.catid = p.catid
+               WHERE COALESCE(c.catname, '') <> '' ORDER BY 2` },
+    { key: 'shop', label: 'Shop', sql: 'p.companyid',
+      lookup: `SELECT DISTINCT m.pmid AS value, m.companyname AS label FROM ims_masterproduct${temp} p JOIN portal_master m ON m.pmid = p.companyid
+               WHERE COALESCE(m.companyname, '') <> '' ORDER BY 2` },
+  ];
+  if (!temp) {
+    f.push({ key: 'gst', label: 'GST', sql: "CASE WHEN gm.gst_rate IS NULL THEN 'none' ELSE (gm.gst_rate::float)::text END",
+      options: [['none', 'No HSN / GST'], ['0', 'GST 0%'], ['3', 'GST 3%'], ['5', 'GST 5%'], ['18', 'GST 18%'], ['40', 'GST 40%']] });
+  }
+  if (!/isverified/.test(where) || /<> 3/.test(where)) {
+    f.push({ key: 'qc', label: 'QC', sql: 'COALESCE(s.isverified, 0)', options: [['0', 'In Progress'], ['1', 'Approved'], ['2', 'Failed']] });
+  }
+  if (!/isactive/.test(where)) {
+    f.push({ key: 'active', label: 'Status', sql: "CASE WHEN COALESCE(s.isactive, false) THEN 'active' ELSE 'inactive' END",
+      options: [['active', 'Active'], ['inactive', 'Inactive']] });
+  }
+  f.push({ key: 'disc', label: 'Discount', sql: `CASE WHEN COALESCE(s.sellmrp, 0) > ${SELLING} THEN 'yes' ELSE 'no' END`,
+    options: [['yes', 'With discount'], ['no', 'No discount']] });
+  if (!temp) {
+    f.push({ key: 'cp', label: 'CP Points', sql: "CASE WHEN COALESCE(gm.cashback_points, 0) > 0 THEN 'yes' ELSE 'no' END",
+      options: [['yes', 'With CP points'], ['no', 'No CP points']] });
+  }
+  return f;
+}
 const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []) => page(slug, {
   title, group, where, actions, id: 's.sprid', date: 's.createddate',
-  from: `ims_subproduct${temp} s JOIN ims_masterproduct${temp} p ON p.mprid = s.mprid LEFT JOIN portal_master m ON m.pmid = p.companyid LEFT JOIN product_category c ON c.catid = p.catid`,
+  // GST rate and cashback points live in commerza_product_meta (live products only; draft _temp rows have none).
+  from: `ims_subproduct${temp} s JOIN ims_masterproduct${temp} p ON p.mprid = s.mprid LEFT JOIN portal_master m ON m.pmid = p.companyid LEFT JOIN product_category c ON c.catid = p.catid
+    LEFT JOIN commerza_shop_details sd ON sd.pmid = p.companyid${temp ? '' : ' LEFT JOIN commerza_product_meta gm ON gm.sprid = s.sprid'}`,
   cols: [['id', 'ID', 's.sprid'], ['mprid', 'Product ID', 's.mprid'], ['t', 'Product', 'p.producttitle'], ['code', 'Code', 's.subprcode'],
-  ['sku', 'SKU', 's.prskucode'], ['color', 'Color', 's.color'], ['colorHex', 'Color Hex', 's.color_hex'], ['size', 'Size', 's.size'],
+  ['sku', 'SKU', 's.prskucode'], ['color', 'Color', 's.color'], ['colorHex', 'Color Hex', temp ? "''" : 's.color_hex'], ['size', 'Size', 's.size'],
   ['img', 'Image', 's.productimages'],
   ['variants', 'Variants', `(SELECT COUNT(*)::int FROM ims_subproduct${temp} v WHERE v.mprid = s.mprid)`],
-  ['m', 'Merchant', 'm.companyname'], ['c', 'Category', 'c.catname'],
-  ['mrp', 'MRP', 's.actualprice', 'money'], ['p', 'Selling Price', 's.sellmrp', 'money'], ['q', 'Stock', 's.stocknet'],
+  ['m', 'Shop', 'm.companyname'], ['gstin', 'Shop GSTIN', "COALESCE(sd.gst_number, '')"], ['c', 'Category', 'c.catname'],
+  ['mrp', 'MRP', 'COALESCE(s.sellmrp, 0)', 'money'], ['p', 'Selling Price', SELLING, 'money'],
+  ['disc', 'Discount %', `CASE WHEN COALESCE(s.sellmrp, 0) > 0 AND ${SELLING} < s.sellmrp THEN ROUND((s.sellmrp - ${SELLING}) * 100 / s.sellmrp, 2) ELSE 0 END`],
+  ['hsn', 'HSN', temp ? "COALESCE(s.hsn, '')" : "COALESCE(NULLIF(s.hsn, ''), gm.hsn_code, '')"],
+  ['gst', 'GST %', temp ? 'NULL::numeric' : 'gm.gst_rate'],
+  ['cp', 'CP Points', temp ? 'NULL::numeric' : 'COALESCE(gm.cashback_points, 0)'],
+  ['q', 'Stock', 's.stocknet'],
   ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' WHEN 3 THEN 'Deleted' ELSE 'In Progress' END", 'status'],
-  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...extraCols]
+  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...extraCols],
+  filters: productFilters(where, temp),
+  sorts: {
+    oldest: { label: 'Oldest first', sql: 's.sprid ASC' },
+    name: { label: 'Name A–Z', sql: 'lower(p.producttitle) ASC' },
+    price_low: { label: 'Price: low to high', sql: `${SELLING} ASC` },
+    price_high: { label: 'Price: high to low', sql: `${SELLING} DESC` },
+    disc_high: { label: 'Biggest discount', sql: `CASE WHEN COALESCE(s.sellmrp, 0) > 0 THEN (s.sellmrp - ${SELLING}) / s.sellmrp ELSE 0 END DESC` },
+    stock_low: { label: 'Stock: low to high', sql: 'COALESCE(s.stocknet, 0) ASC' },
+    stock_high: { label: 'Stock: high to low', sql: 'COALESCE(s.stocknet, 0) DESC' },
+    ...(temp ? {} : { cp_high: { label: 'Most CP points', sql: 'COALESCE(gm.cashback_points, 0) DESC' } }),
+  },
 });
 const pApprove = { label: 'Approve', api: ['PATCH', '/api/admin/products/:id/review', { action: 'approve' }] };
 const pReject = { label: 'Reject', api: ['PATCH', '/api/admin/products/:id/review', { action: 'reject' }], ask: 'Reason for rejecting', askKey: 'remark', danger: true };
@@ -155,15 +205,21 @@ const pActivate = { label: 'Activate', api: ['PATCH', '/api/admin/products/:id/t
 const pDeactivate = { label: 'Deactivate', api: ['PATCH', '/api/admin/products/:id/toggle-active', { isactive: false }], danger: true };
 const RAW = 'Raw Products';
 const READY = 'Ready Products';
-prod(RAW, 'single-listing', 'Single List', 'COALESCE(s.isverified,0) <> 3', [pApprove, pReject]);
+// Products from a seller's Excel upload (commerza_product_meta.upload_id) are approved at upload and listed on their own
+// page; the Raw lists below show only products added one by one.
+const SINGLE = 'gm.upload_id IS NULL';
+prod(RAW, 'single-listing', 'Single List', `COALESCE(s.isverified,0) <> 3 AND ${SINGLE}`, [pApprove, pReject]);
+prod(RAW, 'uploaded-products', 'Excel Uploaded Products', 'COALESCE(s.isverified,0) <> 3 AND gm.upload_id IS NOT NULL',
+  [pActivate, pDeactivate, pReject], '',
+  [['file', 'Upload File', "COALESCE((SELECT u.file_name FROM commerza_product_file_uploads u WHERE u.id = gm.upload_id), '')"]]);
 page('bulk-listing', {
   title: 'Bulk List', group: RAW, from: 'excel_product e LEFT JOIN portal_master m ON m.pmid = e.branchid', id: 'e.id', date: 'e.createddate',
   cols: [['id', 'ID', 'e.id'], ['code', 'Code', 'e.code'], ['t', 'Product', 'e.producttitle'], ['m', 'Merchant', 'm.companyname'], ['p', 'Price', 'e.sellmrp', 'money'],
   ['s', 'Stock', 'e.stockin'], ['err', 'Error', 'e.errorreason'], ['d', 'Uploaded', 'e.createddate', 'date']]
 });
 prod(RAW, 'draft-listing', 'Draft List', '1=1', [], '_temp');
-prod(RAW, 'unapproved-product', 'QC In-Progress List', 'COALESCE(s.isverified,0) = 0', [pApprove, pReject]);
-prod(RAW, 'qcfailed-listing', 'QC Failed List', 's.isverified = 2', [pApprove]);
+prod(RAW, 'unapproved-product', 'QC In-Progress List', `COALESCE(s.isverified,0) = 0 AND ${SINGLE}`, [pApprove, pReject]);
+prod(RAW, 'qcfailed-listing', 'QC Failed List', `s.isverified = 2 AND ${SINGLE}`, [pApprove]);
 // Deleted by the seller (Product List / Upload History / file delete or replace): read only, kept for the record.
 prod(RAW, 'deleted-products', 'Deleted Products', 's.isverified = 3', [], '', [['del', 'Deleted On', 's.modifydate', 'datetime']]);
 prod(READY, 'ready-listing', 'Ready List', 's.isverified = 1', [pActivate, pDeactivate, pReject]);

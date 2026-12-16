@@ -122,6 +122,10 @@ async function _runEnsureCommerzaSchema() {
     -- Cashback points (CP) per unit: earned by the customer whose share link brought the buyer.
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS cashback_points NUMERIC(12,2) NOT NULL DEFAULT 0;
+    -- GST % worked out from the HSN code when the product is saved (src/lib/gstRates.js); NULL for products saved
+    -- before HSN became mandatory. Sellers cannot type it.
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2);
 
     -- One row per (order, variant) bought through the seller's share link (partner Product List). Pending until the
     -- order is delivered and paid, then credited; the seller's balance is the sum of credited rows.
@@ -188,6 +192,23 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS delivery_breakdown_json JSONB NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_clid BIGINT;
+    -- GST tax invoice (src/lib/orderInvoice.js): the state the order is delivered to (place of supply, decides
+    -- CGST+SGST vs IGST), and the invoice number given the first time the invoice is opened.
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS delivery_state VARCHAR(100) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(30);
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS invoice_date TIMESTAMP;
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_orders_invoice_number
+      ON dbo.commerza_orders (pmid, invoice_number) WHERE invoice_number IS NOT NULL;
+    -- Invoice numbers run in order per shop and financial year (GST rule 46: unique, consecutive within a year).
+    CREATE TABLE IF NOT EXISTS dbo.commerza_invoice_counters (
+      pmid BIGINT NOT NULL,
+      fin_year VARCHAR(4) NOT NULL,
+      last_no INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pmid, fin_year)
+    );
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS referral_member_regno BIGINT;
     ALTER TABLE dbo.commerza_orders

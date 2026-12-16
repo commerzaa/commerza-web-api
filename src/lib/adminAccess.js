@@ -15,6 +15,17 @@ const ROUTE_ROLES = {
   'POST /api/admin/logout': STAFF,
   'GET /api/admin/stats': STAFF,
   'GET /api/admin/orders': STAFF,
+  // Same staff as the order list: its filter dropdowns and each order's GST invoice.
+  'GET /api/admin/orders/filter-options': STAFF,
+  'GET /api/admin/orders/:id/invoice': STAFF,
+  // Commerzaa company tax invoices (finance; super_admin can call every route)
+  'GET /api/admin/company-invoices/meta': ['finance'],
+  'GET /api/admin/company-invoices/customers': ['finance'],
+  'GET /api/admin/company-invoices': ['finance'],
+  'POST /api/admin/company-invoices/preview': ['finance'],
+  'POST /api/admin/company-invoices': ['finance'],
+  'GET /api/admin/company-invoices/:id': ['finance'],
+  'POST /api/admin/company-invoices/:id/cancel': ['finance'],
 
   // Moderator: review shops and products, read the catalog
   'GET /api/admin/shops': ['moderator', 'support'],

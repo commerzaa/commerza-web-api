@@ -52,6 +52,7 @@ const GetIP = require('../lib/GetIP');
 const mailer = require('../lib/mailer');
 const sms = require('../lib/sms');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const orderInvoice = require('../lib/orderInvoice');
 const DAL_RegistrationOrLogin = require('../lib/DAL_RegistrationOrLogin');
 const UtilityClass = require('../lib/UtilityClass');
 const { ensureShoppingCustomerForMember, markMemberAsCustomer } = require('../lib/member/shoppingAccount');
@@ -700,10 +701,10 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
 
   const rows = await shop.query(
     `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
-            o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee,
+            o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.order_source,
             o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
             o.items_json, o.delivery_breakdown_json, o.assigned_delivery_name, o.assigned_delivery_phone,
-            o.created_at, o.updated_at,
+            o.created_at, o.updated_at, o.invoice_number,
             pm.companyname AS shop_name,
             s.awb_code, s.courier_name, s.tracking_url, s.status AS shipment_status
        FROM dbo.commerza_orders o
@@ -738,6 +739,7 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
       address: str(r.delivery_address),
       pincode: str(r.delivery_pincode),
       deliveryMethod: str(r.delivery_method) || 'local',
+      orderSource: str(r.order_source) || 'customer',
       paymentStatus: str(r.payment_status) || 'cod_pending',
       status: str(r.fulfillment_status) || 'pending',
       subtotal: Number(r.subtotal || 0),
@@ -747,6 +749,9 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
       awbCode: str(r.awb_code) || undefined,
       courierName: str(r.courier_name) || undefined,
       trackingUrl: str(r.tracking_url) || undefined,
+      invoiceNumber: str(r.invoice_number) || undefined,
+      // GST invoice: once the shop has accepted the order (POST /api/CustomerOrderInvoice).
+      invoiceAvailable: !orderInvoice.invoiceAllowed({ fulfillment_status: r.fulfillment_status }),
       items: rawItems.map((it, idx) => ({
         id: String(it.sprid || it.id || idx + 1),
         name: str(it.title || it.name || 'Item'),
@@ -757,6 +762,23 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
   });
 
   return res.json({ status: 'true', data });
+}));
+
+// auth (customer): GST tax invoice of one of the customer's own orders ({ OrderId }: commerza_orders.id).
+// Returns { invoice, html }; the website opens html as a printable page.
+router.post('/api/CustomerOrderInvoice', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  const customer = await loadCustomer(shop, clid);
+  if (!customer || customer.active !== 1) return fail(res, 'Account not found or inactive. Please sign in again.', 401);
+  await ensureCommerzaSchema();
+  const phone10 = str(customer.phone).replace(/\D/g, '').slice(-10);
+  const out = await orderInvoice.invoiceForOrder(
+    parseInt(req.body?.OrderId ?? req.body?.orderId, 10) || 0,
+    `customer_clid = @clid OR (@phone10 <> '' AND right(regexp_replace(COALESCE(customer_phone, ''), '\\D', '', 'g'), 10) = @phone10)`,
+    { clid, phone10 }
+  );
+  if (out.error) return fail(res, out.error, out.status);
+  return res.json({ status: 'true', invoice: out.invoice, html: out.html });
 }));
 
 /* -------------------------------------------------------------- signed-in customer: addresses */
