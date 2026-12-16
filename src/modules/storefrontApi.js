@@ -692,6 +692,110 @@ router.get('/api/storefront/professional-categories', readLimiter, asyncHandler(
   res.json({ status: 'true', categories });
 }));
 
+router.get('/api/storefront/professionals', readLimiter, asyncHandler(async (req, res) => {
+  const { loadAllProfessionalPersons } = require('./services-professionals-admin');
+  const categoryId = parseInt(req.query.categoryId || '0', 10) || 0;
+  const search = String(req.query.search || '').trim().toLowerCase();
+
+  const allPersons = await loadAllProfessionalPersons();
+  let active = allPersons.filter((p) => p.effectiveStatus === 'active');
+
+  if (categoryId > 0) {
+    active = active.filter((p) => Number(p.categoryId) === categoryId);
+  }
+  if (search) {
+    active = active.filter((p) =>
+      String(p.companyName || '').toLowerCase().includes(search) ||
+      String(p.fullName || '').toLowerCase().includes(search) ||
+      String(p.categoryName || '').toLowerCase().includes(search) ||
+      String(p.city || '').toLowerCase().includes(search)
+    );
+  }
+
+  const professionals = active.map((p) => ({
+    id: String(p.pmid || p.key),
+    name: p.companyName || p.fullName || 'Verified Professional',
+    category: p.categoryName || 'General Services',
+    categoryId: p.categoryId || null,
+    title: p.packageName || p.businessType || 'Verified Professional',
+    experience: 'Verified Partner',
+    rating: 4.8,
+    reviewsCount: Number(p.bookingCount || 0),
+    startingPrice: Number(p.packageOfferPrice ?? p.packagePrice ?? 299) || 299,
+    priceUnit: 'per visit / inspection',
+    image: p.shopLogoUrl || p.categoryImage || p.categoryIcon || '',
+    phone: p.phone || '',
+    city: p.city || '',
+    state: p.state || '',
+    pincode: p.pincode || '',
+    availability: p.openingTime && p.closingTime ? `${p.openingTime} - ${p.closingTime}` : 'Available Today',
+    badges: [
+      'Verified Pro',
+      ...(p.isVerified ? ['Background Checked'] : []),
+      ...(Number(p.bookingCount || 0) > 5 ? ['Top Rated'] : []),
+    ],
+    description: p.mapAddress || p.landmark || (p.city ? `Serving ${p.city}${p.state ? `, ${p.state}` : ''}` : 'Certified professional service provider.'),
+    servicesProvided: [
+      p.categoryName || 'General Service',
+      ...(p.workingDays ? [p.workingDays] : []),
+    ],
+  }));
+
+  res.json({ status: 'true', professionals });
+}));
+
+router.get('/api/storefront/services', readLimiter, asyncHandler(async (req, res) => {
+  const { loadAllServicePersons } = require('./services-professionals-admin');
+  const categoryId = parseInt(req.query.categoryId || '0', 10) || 0;
+  const search = String(req.query.search || '').trim().toLowerCase();
+
+  const allPersons = await loadAllServicePersons();
+  let active = allPersons.filter((p) => p.effectiveStatus === 'active');
+
+  if (categoryId > 0) {
+    active = active.filter((p) => Number(p.categoryId) === categoryId);
+  }
+  if (search) {
+    active = active.filter((p) =>
+      String(p.companyName || '').toLowerCase().includes(search) ||
+      String(p.fullName || '').toLowerCase().includes(search) ||
+      String(p.categoryName || '').toLowerCase().includes(search) ||
+      String(p.city || '').toLowerCase().includes(search)
+    );
+  }
+
+  const services = active.map((p) => ({
+    id: String(p.pmid || p.personKey),
+    name: p.companyName || p.fullName || 'Verified Service Provider',
+    category: p.categoryName || 'General Services',
+    categoryId: p.categoryId || null,
+    title: p.packageName || p.businessType || 'Service Partner',
+    experience: 'Verified Partner',
+    rating: 4.8,
+    reviewsCount: Number(p.bookingCount || 0),
+    startingPrice: Number(p.packageOfferPrice ?? p.packagePrice ?? 299) || 299,
+    priceUnit: 'per visit / inspection',
+    image: p.shopLogoUrl || p.categoryImage || p.categoryIcon || '',
+    phone: p.phone || '',
+    city: p.city || '',
+    state: p.state || '',
+    pincode: p.pincode || '',
+    availability: p.openingTime && p.closingTime ? `${p.openingTime} - ${p.closingTime}` : 'Available Today',
+    badges: [
+      'Verified Service',
+      ...(p.isVerified ? ['Background Checked'] : []),
+      ...(Number(p.bookingCount || 0) > 5 ? ['Top Rated'] : []),
+    ],
+    description: p.mapAddress || p.landmark || (p.city ? `Serving ${p.city}${p.state ? `, ${p.state}` : ''}` : 'Certified service provider.'),
+    servicesProvided: [
+      p.categoryName || 'General Service',
+      ...(p.workingDays ? [p.workingDays] : []),
+    ],
+  }));
+
+  res.json({ status: 'true', services });
+}));
+
 // ---- Customer Service Bookings (Public submission + authenticated listing) -----------------
 router.post('/api/storefront/bookings', optionalAuth, asyncHandler(async (req, res) => {
   await ensureServiceProfessionalSchema();
