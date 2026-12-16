@@ -269,9 +269,10 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   const m = await findMemberByRegno(regno);
   if (!m) return res.status(404).json({ status: 'false', message: 'Member not found' });
   const eligibility = await evaluateMemberEligibility(m);
-  if (!eligibility.eligibleForPartner) {
-    return bad(res, `Complete your profile and KYC before buying a business package: ${eligibilityMessage(eligibility)}.`, {
-      code: 'PROFILE_OR_KYC_INCOMPLETE', ...eligibility,
+  // KYC is not needed to buy a business package; only a complete profile is.
+  if (!eligibility.profileComplete) {
+    return bad(res, `Complete your profile before buying a business package: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`, {
+      code: 'PROFILE_INCOMPLETE', ...eligibility,
     });
   }
 

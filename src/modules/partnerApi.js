@@ -2462,7 +2462,10 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
   }
   // Cashback points are optional; refuse anything that is not a number before saving.
   try {
-    variantsInput.forEach((v, i) => sharePoints.parseCashbackPoints(v.cashbackPoints, { label: `Variant ${i + 1}: cashback points` }));
+    variantsInput.forEach((v, i) => {
+      const cp = sharePoints.parseCashbackPoints(v.cashbackPoints, { label: `Variant ${i + 1}: cashback points` });
+      sharePoints.assertCashbackWithinMrp(cp, v.sellMrp, `Variant ${i + 1}: cashback points`);
+    });
   } catch (e) {
     return res.status(400).json({ status: 'false', message: e.message });
   }
@@ -2872,7 +2875,7 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
   }
 
   try {
-    sharePoints.parseCashbackPoints(v.cashbackPoints);
+    sharePoints.assertCashbackWithinMrp(sharePoints.parseCashbackPoints(v.cashbackPoints), v.sellMrp);
   } catch (e) {
     return res.status(400).json({ status: 'false', message: e.message });
   }
@@ -2907,7 +2910,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
   const existing = await db.queryOne(
     DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid FROM ims_subproduct sp
+    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      WHERE sp.sprid = @sprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
     { sprid, pmid }
@@ -2918,6 +2921,9 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
   let cashbackPoints;
   try {
     cashbackPoints = sharePoints.parseCashbackPoints(b.cashbackPoints, { emptyAs: null });
+    if (cashbackPoints !== null) {
+      sharePoints.assertCashbackWithinMrp(cashbackPoints, b.sellMrp !== undefined ? b.sellMrp : existing.sellmrp);
+    }
   } catch (e) {
     return res.status(400).json({ status: 'false', message: e.message });
   }
@@ -3141,6 +3147,22 @@ router.get('/api/partner/share-points', ...guard, asyncHandler(async (req, res) 
   const pmid = Number(req.user.pmid);
   const points = await sharePoints.partnerSharePoints(pmid, { limit: req.query.limit });
   res.json({ status: 'true', shareCode: sharePoints.makePartnerShareCode(pmid), storefrontUrl: sharePoints.storefrontBaseUrl(), ...points });
+}));
+
+// Convert available share CP to money (1 CP = Rs 1) in the linked member's E-Wallet or Commission Wallet.
+router.post('/api/partner/share-points/convert', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const regno = await memberRegnoForPartner(pmid, Number(req.user.memberRegno || 0));
+  const b = req.body || {};
+  try {
+    const done = await sharePoints.convertSharePoints({ pmid, regno, points: b.points, destination: String(b.destination || '') });
+    const where = done.destination === 'commission' ? 'Commission Wallet' : 'E-Wallet';
+    res.json({ status: 'true', message: `${done.points} CP converted: Rs ${done.amount.toFixed(2)} added to your ${where}.`, ...done });
+  } catch (e) {
+    if (!e.status || e.status >= 500) throw e;
+    res.status(e.status).json({ status: 'false', message: e.message });
+  }
 }));
 
 router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res) => {

@@ -149,6 +149,21 @@ async function _runEnsureCommerzaSchema() {
       END IF;
     END $$;
     CREATE INDEX IF NOT EXISTS ix_commerza_share_points_partner ON dbo.commerza_share_points (sharer_pmid, status);
+    -- Share CP converted to money (1 CP = Rs 1) into the seller's linked member wallet. Available CP = credited CP
+    -- minus every conversion that is not 'failed'.
+    CREATE TABLE IF NOT EXISTS dbo.commerza_share_point_conversions (
+      id SERIAL PRIMARY KEY,
+      sharer_pmid BIGINT NOT NULL,
+      member_regno BIGINT NOT NULL,
+      points NUMERIC(12,2) NOT NULL CHECK (points > 0),
+      amount NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+      destination VARCHAR(20) NOT NULL CHECK (destination IN ('ewallet','commission')),
+      status VARCHAR(20) NOT NULL DEFAULT 'processing' CHECK (status IN ('processing','completed','failed')),
+      error TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      completed_at TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_point_conversions_partner ON dbo.commerza_share_point_conversions (sharer_pmid, status);
     ALTER TABLE dbo.commerza_orders
       ADD COLUMN IF NOT EXISTS customer_latitude DOUBLE PRECISION;
     ALTER TABLE dbo.commerza_orders

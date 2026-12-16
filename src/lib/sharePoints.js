@@ -14,6 +14,9 @@ const config = require('../config');
 
 const DB = 'shopping';
 const MAX_POINTS = 1000000;
+/** 1 cashback point is worth Rs 1 when converted. */
+const CP_TO_RUPEE = 1;
+const CONVERT_DESTINATIONS = ['ewallet', 'commission'];
 
 function httpError(message, status = 400) {
   const err = new Error(message);
@@ -35,6 +38,12 @@ function parseCashbackPoints(raw, { emptyAs = 0, label = 'Cashback points' } = {
   const n = Number(text);
   if (!Number.isFinite(n) || n > MAX_POINTS) throw httpError(`${label} cannot be more than ${MAX_POINTS}`);
   return n;
+}
+
+/** Cashback points per unit cannot be more than the variant's MRP. */
+function assertCashbackWithinMrp(points, mrp, label = 'Cashback points') {
+  const m = Number(mrp);
+  if (Number.isFinite(m) && Number(points) > m) throw httpError(`${label} cannot be more than the MRP (${m})`);
 }
 
 const sign = (pmid) => crypto.createHmac('sha256', config.jwt.secret)
@@ -166,9 +175,30 @@ async function partnerSharePoints(pmid, { limit = 50 } = {}) {
       WHERE ${where}
       ORDER BY sp.id DESC
       LIMIT @limit`, { id, limit: Math.min(500, Math.max(1, Number(limit) || 50)) });
+  const used = await db.queryOne(DB,
+    `SELECT COALESCE(SUM(points) FILTER (WHERE status <> 'failed'), 0)::numeric(14,2) AS used
+       FROM dbo.commerza_share_point_conversions WHERE sharer_pmid = @id`, { id });
+  const conversions = await db.query(DB,
+    `SELECT id, points, amount, destination, status, created_at, completed_at
+       FROM dbo.commerza_share_point_conversions WHERE sharer_pmid = @id ORDER BY id DESC LIMIT 100`, { id });
+  const credited = Number(totals?.credited || 0);
+  const converted = Number(used?.used || 0);
   return {
-    balance: Number(totals?.credited || 0),
+    // credited = all CP ever credited; balance = what can still be converted
+    credited,
+    converted,
+    balance: Number(Math.max(0, credited - converted).toFixed(2)),
+    rupeePerPoint: CP_TO_RUPEE,
     pending: Number(totals?.pending || 0),
+    conversions: conversions.map((c) => ({
+      id: c.id,
+      points: Number(c.points),
+      amount: Number(c.amount),
+      destination: c.destination,
+      status: c.status,
+      createdAt: c.created_at,
+      completedAt: c.completed_at,
+    })),
     history: rows.map((r) => ({
       id: r.id,
       orderNumber: r.order_number,
@@ -187,8 +217,77 @@ async function partnerSharePoints(pmid, { limit = 50 } = {}) {
   };
 }
 
+/**
+ * Converts a seller's available share CP into money (1 CP = Rs 1) in the wallet of the member linked to the shop:
+ *   ewallet    -> member E-Wallet (member_performance.available_fund), usable for packages and transfers
+ *   commission -> member Commission Wallet, which the member can withdraw to a verified bank account
+ * The CP is reserved first (shopping DB, locked per seller), then the wallet is credited (affiliate DB); if the credit
+ * fails the reservation is marked failed so the CP becomes available again.
+ */
+async function convertSharePoints({ pmid, regno, points, destination }) {
+  const sellerId = Number(pmid);
+  const memberRegno = Number(regno);
+  if (!(memberRegno > 0)) throw httpError('No member account is linked to this shop, so CP cannot be converted.');
+  if (!CONVERT_DESTINATIONS.includes(destination)) throw httpError('Choose where to convert: E-Wallet or Commission Wallet.');
+  const text = String(points ?? '').trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text) || !(Number(text) > 0)) throw httpError('Enter the CP to convert: a number more than 0 (up to 2 decimals).');
+  const pts = Number(text);
+  const amount = Number((pts * CP_TO_RUPEE).toFixed(2));
+
+  const conversion = await db.tx(DB, async (t) => {
+    await t.query("SELECT pg_advisory_xact_lock(hashtext('share_points_convert'), @id::int)", { id: sellerId });
+    const row = await t.queryOne(
+      `SELECT (SELECT COALESCE(SUM(points), 0) FROM dbo.commerza_share_points WHERE sharer_pmid = @id AND status = 'credited')
+            - (SELECT COALESCE(SUM(points), 0) FROM dbo.commerza_share_point_conversions WHERE sharer_pmid = @id AND status <> 'failed')
+            AS available`, { id: sellerId });
+    const available = Number(Number(row?.available || 0).toFixed(2));
+    if (pts > available) throw httpError(`You have only ${available} CP available to convert.`);
+    return t.queryOne(
+      `INSERT INTO dbo.commerza_share_point_conversions (sharer_pmid, member_regno, points, amount, destination)
+       VALUES (@id, @regno, @pts, @amount, @dest) RETURNING id`,
+      { id: sellerId, regno: memberRegno, pts, amount, dest: destination });
+  });
+
+  try {
+    // required here to keep module load order simple (cashbackSplit is not needed by the rest of this file)
+    const { creditMemberIncomeWallet, insertMoneyStatement } = require('./cashbackSplit');
+    await db.tx('affiliate', async (tAff) => {
+      const member = await tAff.queryOne('SELECT regno, loginid FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: memberRegno });
+      if (!member) throw httpError('The linked member account was not found.');
+      const remarks = `Share CP converted: ${pts} CP = Rs ${amount.toFixed(2)} (conversion #${conversion.id})`;
+      if (destination === 'commission') {
+        const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
+          regno: memberRegno, loginid: member.loginid, gross: amount, adminCharge: 0, tds: 0, net: amount,
+        });
+        await insertMoneyStatement(tAff, { regno: memberRegno, crAmount: amount, oldBal, balance: newBal, remarks, refNo: `SCP-${conversion.id}` });
+      } else {
+        const n = await tAff.exec(
+          `UPDATE dbo.member_performance
+              SET available_fund = COALESCE(available_fund, 0) + @amt, credited_fund = COALESCE(credited_fund, 0) + @amt
+            WHERE regno = @r`, { r: memberRegno, amt: amount });
+        if (!n) {
+          await tAff.exec(
+            'INSERT INTO dbo.member_performance (regno, loginid, available_fund, credited_fund) VALUES (@r, @l, @amt, @amt)',
+            { r: memberRegno, l: member.loginid || '', amt: amount });
+        }
+      }
+    });
+  } catch (e) {
+    await db.exec(DB,
+      "UPDATE dbo.commerza_share_point_conversions SET status = 'failed', error = @err WHERE id = @cid",
+      { cid: conversion.id, err: String(e.message || e).slice(0, 500) }).catch(() => {});
+    throw e.status ? e : httpError('Could not credit the wallet. Your CP was not used; please try again.', 500);
+  }
+  await db.exec(DB,
+    "UPDATE dbo.commerza_share_point_conversions SET status = 'completed', completed_at = NOW() WHERE id = @cid",
+    { cid: conversion.id });
+  return { id: conversion.id, points: pts, amount, destination };
+}
+
 module.exports = {
+  convertSharePoints,
   parseCashbackPoints,
+  assertCashbackWithinMrp,
   makePartnerShareCode,
   parseShareCode,
   storefrontBaseUrl,

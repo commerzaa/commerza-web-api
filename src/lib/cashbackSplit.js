@@ -448,6 +448,8 @@ async function applyAffiliateCashbackSplit(opts) {
 
 module.exports = {
   round2,
+  creditMemberIncomeWallet,
+  insertMoneyStatement,
   deductAdminAndTds,
   calculateClusterOfferSplit,
   creditCustomerWallet,
