@@ -4417,42 +4417,7 @@ router.get('/api/admin/website/stores', ...guard, asyncHandler(async (req, res) 
   res.json({ status: 'true', stores });
 }));
 
-// ---- Customer Service Bookings (list & status update -> emails customer) ------------------
-const BOOKING_STATUSES = ['requested', 'confirmed', 'in_progress', 'completed', 'cancelled'];
-
-router.get('/api/admin/bookings', ...guard, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
-  const status = String(req.query.status || 'all').trim().toLowerCase();
-  const conds = ['1=1'];
-  const params = {};
-  if (status && status !== 'all') {
-    conds.push('LOWER(status) = @status');
-    params.status = status;
-  }
-  const bookings = await db.query(
-    DB,
-    `SELECT * FROM dbo.commerza_service_bookings WHERE ${conds.join(' AND ')} ORDER BY id DESC LIMIT 200`,
-    params
-  );
-  res.json({ status: 'true', bookings });
-}));
-
-router.patch('/api/admin/bookings/:id/status', ...guard, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
-  const id = parseInt(req.params.id, 10);
-  const status = String(req.body?.status || '').trim().toLowerCase();
-  if (!Number.isInteger(id) || !BOOKING_STATUSES.includes(status)) {
-    return res.status(400).json({ status: 'false', message: `Invalid booking id or status. Allowed: ${BOOKING_STATUSES.join(', ')}` });
-  }
-  const updated = await db.queryOne(
-    DB,
-    'UPDATE dbo.commerza_service_bookings SET status = @status, updated_at = NOW() WHERE id = @id RETURNING *',
-    { id, status }
-  );
-  if (!updated) return res.status(404).json({ status: 'false', message: 'Booking not found' });
-  require('../lib/orderEmails').notifyBookingStatus(id, status);
-  res.json({ status: 'true', message: 'Booking status updated', booking: updated });
-}));
+// Customer service booking endpoints live in src/modules/services-professionals-admin.js.
 
 // ---- Seller C-Point Top-Up Requests (Admin approves -> Partner CP Wallet credited) -------
 router.get('/api/admin/cashback/cp-requests', ...guard, asyncHandler(async (req, res) => {

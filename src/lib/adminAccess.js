@@ -90,6 +90,28 @@ const ROUTE_ROLES = {
   'GET /api/admin/disputes': ['moderator', 'support'],
   'POST /api/admin/disputes': ['support'],
   'PATCH /api/admin/disputes/:id': ['support'],
+
+  // Service & Professionals (src/modules/services-professionals-admin.js)
+  'POST /api/admin/service-professional-media/upload': ['moderator'],
+  'GET /api/admin/service-categories': ['moderator', 'support'],
+  'GET /api/admin/service-categories/:id': ['moderator', 'support'],
+  'POST /api/admin/service-categories': ['moderator'],
+  'PUT /api/admin/service-categories/:id': ['moderator'],
+  'PATCH /api/admin/service-categories/:id/status': ['moderator'],
+  'DELETE /api/admin/service-categories/:id': ['moderator'],
+  'GET /api/admin/professional-categories': ['moderator', 'support'],
+  'GET /api/admin/professional-categories/:id': ['moderator', 'support'],
+  'POST /api/admin/professional-categories': ['moderator'],
+  'PUT /api/admin/professional-categories/:id': ['moderator'],
+  'PATCH /api/admin/professional-categories/:id/status': ['moderator'],
+  'DELETE /api/admin/professional-categories/:id': ['moderator'],
+  'GET /api/admin/professional-persons': ['moderator', 'support'],
+  'GET /api/admin/professional-persons/:key': ['moderator', 'support'],
+  'PATCH /api/admin/professional-persons/:key/category': ['moderator'],
+  'GET /api/admin/bookings': ['moderator', 'support'],
+  'GET /api/admin/bookings/:id': ['moderator', 'support'],
+  'PATCH /api/admin/bookings/:id/status': ['moderator', 'support'],
+  'PATCH /api/admin/bookings/:id/assign': ['moderator', 'support'],
 };
 
 const anyParam = (path) => path.replace(/:[a-z]+/gi, ':x');
