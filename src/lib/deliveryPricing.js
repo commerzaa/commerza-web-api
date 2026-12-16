@@ -75,8 +75,71 @@ function formatExpectedDate(daysFromNow = 4) {
   }
 }
 
+/** Fallback lookup via OpenStreetMap Nominatim when api.postalpincode.in is slow or unreachable. */
+async function lookupPincodeNominatim(pincode) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const url = `https://nominatim.openstreetmap.org/search?postalcode=${encodeURIComponent(pincode)}&country=India&format=json&addressdetails=1&limit=10`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'User-Agent': 'Commerzaa-Storefront/1.0' },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    const list = await resp.json();
+    if (!Array.isArray(list) || list.length === 0) return null;
+
+    const firstAddr = list[0]?.address || {};
+    const state = String(firstAddr.state || '').trim();
+    const district = String(firstAddr.state_district || '').replace(/\s+district$/i, '').trim()
+      || String(firstAddr.county || '').replace(/\s+district$/i, '').trim();
+    const city = String(firstAddr.city || firstAddr.town || firstAddr.village || firstAddr.county || district || '').trim();
+    if (!state && !district && !city) return null;
+
+    const seen = new Set();
+    const postOffices = [];
+    for (const item of list) {
+      const a = item?.address || {};
+      const rawArea = String(
+        a.suburb || a.neighbourhood || a.village || a.town || a.city_district || a.city || a.county || String(item?.display_name || '').split(',')[0] || ''
+      ).trim();
+      const areaName = /^\d{6}$/.test(rawArea) ? (city || district) : rawArea;
+      if (!areaName || seen.has(areaName.toLowerCase())) continue;
+      seen.add(areaName.toLowerCase());
+      postOffices.push({
+        name: areaName,
+        branchType: 'Area',
+        deliveryStatus: 'Delivery',
+        block: city || district,
+        district,
+        division: district,
+        region: state,
+        state,
+        country: String(a.country || 'India'),
+        pincode,
+      });
+    }
+
+    return {
+      valid: true,
+      pincode,
+      city: city || district || postOffices[0]?.name || '',
+      district,
+      state,
+      country: 'India',
+      area: postOffices[0]?.name || city || district,
+      deliveryStatus: 'Delivery',
+      postOffices,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Lookup Indian postal code metadata via https://api.postalpincode.in/pincode/{pincode}
+ * with automatic OpenStreetMap Nominatim fallback if api.postalpincode.in times out.
  */
 async function lookupPincode(rawPincode) {
   const pincode = String(rawPincode || '').trim();
@@ -89,67 +152,74 @@ async function lookupPincode(rawPincode) {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 3500);
     const resp = await fetch(`https://api.postalpincode.in/pincode/${pincode}`, {
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     });
     clearTimeout(timer);
 
-    if (!resp.ok) {
-      return { valid: false, pincode, message: 'Unable to verify pincode right now', postOffices: [] };
+    if (resp.ok) {
+      const data = await resp.json();
+      const first = Array.isArray(data) ? data[0] : null;
+      if (first && first.Status === 'Success' && Array.isArray(first.PostOffice) && first.PostOffice.length > 0) {
+        const postOffices = first.PostOffice.map((po) => ({
+          name: String(po.Name || ''),
+          branchType: String(po.BranchType || ''),
+          deliveryStatus: String(po.DeliveryStatus || ''),
+          block: String(po.Block || ''),
+          district: String(po.District || ''),
+          division: String(po.Division || ''),
+          region: String(po.Region || ''),
+          state: String(po.State || ''),
+          country: String(po.Country || 'India'),
+          pincode: String(po.Pincode || pincode),
+        }));
+
+        const primary = postOffices[0];
+        const cleanBlock = primary.block && primary.block.toUpperCase() !== 'NA' ? primary.block : '';
+        const cleanDivision = primary.division && primary.division.toUpperCase() !== 'NA' ? primary.division : '';
+        const result = {
+          valid: true,
+          pincode,
+          city: cleanBlock || cleanDivision || primary.district || primary.name,
+          district: primary.district,
+          state: primary.state,
+          country: primary.country,
+          area: primary.name,
+          deliveryStatus: primary.deliveryStatus,
+          postOffices,
+        };
+        setCached(PINCODE_CACHE, pincode, result);
+        return result;
+      }
+      if (first && first.Status === 'Error') {
+        const notFound = {
+          valid: false,
+          pincode,
+          message: first?.Message || 'Pincode not found',
+          postOffices: [],
+        };
+        setCached(PINCODE_CACHE, pincode, notFound);
+        return notFound;
+      }
     }
-
-    const data = await resp.json();
-    const first = Array.isArray(data) ? data[0] : null;
-    if (!first || first.Status !== 'Success' || !Array.isArray(first.PostOffice) || first.PostOffice.length === 0) {
-      const notFound = {
-        valid: false,
-        pincode,
-        message: first?.Message || 'Pincode not found',
-        postOffices: [],
-      };
-      setCached(PINCODE_CACHE, pincode, notFound);
-      return notFound;
-    }
-
-    const postOffices = first.PostOffice.map((po) => ({
-      name: String(po.Name || ''),
-      branchType: String(po.BranchType || ''),
-      deliveryStatus: String(po.DeliveryStatus || ''),
-      block: String(po.Block || ''),
-      district: String(po.District || ''),
-      division: String(po.Division || ''),
-      region: String(po.Region || ''),
-      state: String(po.State || ''),
-      country: String(po.Country || 'India'),
-      pincode: String(po.Pincode || pincode),
-    }));
-
-    const primary = postOffices[0];
-    const cleanBlock = primary.block && primary.block.toUpperCase() !== 'NA' ? primary.block : '';
-    const cleanDivision = primary.division && primary.division.toUpperCase() !== 'NA' ? primary.division : '';
-    const result = {
-      valid: true,
-      pincode,
-      city: cleanBlock || cleanDivision || primary.district || primary.name,
-      district: primary.district,
-      state: primary.state,
-      country: primary.country,
-      area: primary.name,
-      deliveryStatus: primary.deliveryStatus,
-      postOffices,
-    };
-    setCached(PINCODE_CACHE, pincode, result);
-    return result;
-  } catch (err) {
-    return {
-      valid: false,
-      pincode,
-      message: err?.name === 'AbortError' ? 'Pincode lookup timed out' : 'Pincode lookup failed',
-      postOffices: [],
-    };
+  } catch {
+    // Fall through to Nominatim fallback below.
   }
+
+  const fallback = await lookupPincodeNominatim(pincode);
+  if (fallback) {
+    setCached(PINCODE_CACHE, pincode, fallback);
+    return fallback;
+  }
+
+  return {
+    valid: false,
+    pincode,
+    message: 'Unable to verify pincode right now. You can select State and City manually.',
+    postOffices: [],
+  };
 }
 
 /**
