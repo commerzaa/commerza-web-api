@@ -380,12 +380,23 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
   const mobile = str(req.p.MobileNo);
   const email = str(req.p.EmailId).toLowerCase();
   const password = String(req.p.Password || '');
+  const confirmPassword = String(req.p.ConfirmPassword || '');
   const sponsorId = str(req.p.SponsorId || req.p.ReferralCode);
+  const side = str(req.p.Team || req.p.Side || '1');
+  const countryId = parseInt(str(req.p.CountryId), 10) || DEFAULT_CID;
+  const stateId = parseInt(str(req.p.StateId), 10) || 0;
+  const stateName = str(req.p.StateName);
+  const cityId = parseInt(str(req.p.CityId), 10) || 0;
+  const cityName = str(req.p.CityName);
+  const pincode = str(req.p.Pincode);
 
   if (!fullName) return fail(res, 'Please enter your full name.');
   if (!mobile) return fail(res, 'Please enter your mobile number.');
   if (!password || password.length > 64) {
     return fail(res, 'Please enter a valid password.');
+  }
+  if (confirmPassword && confirmPassword !== password) {
+    return fail(res, 'Passwords do not match.');
   }
 
   const ip = await GetIP.GetLocalIP(req);
@@ -396,8 +407,8 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
 
   const regResult = await DAL_RegistrationOrLogin.Registration(
     sponsorId, email, encPassword, '', '', '', ip, mobile, 'storefront',
-    DEFAULT_CID, 0, '', fname.slice(0, 100), '', 1, '', 0, '', '', 0, lname.slice(0, 100),
-    '', '', '', '', '', '', '', 0, 0
+    countryId, stateId, cityName.slice(0, 100), fname.slice(0, 100), side, 1, '', 0, '', '', cityId, lname.slice(0, 100),
+    stateName.slice(0, 100), pincode.slice(0, 20), '', '', '', '', 0, 0
   );
   const parts = str(regResult).split('^');
   if (parts[0].toLowerCase() !== 'success' || parts.length < 3) {
@@ -674,7 +685,7 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
       'affiliate',
       'update dbo.member_master set fname = @fname, lname = @lname, emailid = coalesce(@email, emailid) where regno = @regno',
       { fname: fname.slice(0, 100), lname: rest.join(' ').slice(0, 100), email: email || null, regno: Number(result.customer.member_regno) }
-    ).catch(() => {});
+    ).catch(() => { });
   }
   result.customer.wallet_balance = await customerWalletBalance(result.customer.clid);
   return res.json({ status: 'true', message: 'Profile updated.', user: customerResponse(result.customer).user });
@@ -922,7 +933,7 @@ router.post('/api/CustomerAddressList', customerAuth, asyncHandler(async (req, r
     await shop.query(
       `update dbo.ims_customeraddress set tousertype = 'Member', touserid = @plid where tousertype = 'Customer' and touserid = @clid`,
       { plid, clid }
-    ).catch(() => {});
+    ).catch(() => { });
   }
   return res.json({ status: 'true', message: 'success', data: await listAddresses(shop, clid, plid) });
 }));
