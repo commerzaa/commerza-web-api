@@ -3736,12 +3736,12 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   const updated = await db.queryOne(
     DB,
     `UPDATE commerza_orders
-     SET delivery_method = @method,
-         fulfillment_status = @nextStatus,
-         assigned_delivery_user_id = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @uid ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_delivery_user_id END END,
-         assigned_delivery_name = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderName ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_name END END,
-         assigned_delivery_phone = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN @riderPhone ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_phone END END,
-         assigned_at = CASE WHEN @method = 'local' AND @uid IS NOT NULL THEN NOW() ELSE CASE WHEN @method IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_at END END,
+     SET delivery_method = @method::text,
+         fulfillment_status = @nextStatus::text,
+         assigned_delivery_user_id = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN @uid::int ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_delivery_user_id END END,
+         assigned_delivery_name = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN @riderName::text ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_name END END,
+         assigned_delivery_phone = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN @riderPhone::text ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_phone END END,
+         assigned_at = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN NOW() ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_at END END,
          updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
      RETURNING *`,
