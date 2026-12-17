@@ -922,6 +922,8 @@ async function _runEnsureCommerzaSchema() {
     -- HSN / SAC code (mandatory on Package Plans, NULL until admin sets it) and GST rate (src/lib/packageTax.js); prices include GST.
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(8);
     ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2) NOT NULL DEFAULT 18;
+    -- Products the Town Franchise's shop may list (mandatory on Package Plans); product N+1 asks for an upgrade.
+    ALTER TABLE dbo.commerza_franchise_packages ADD COLUMN IF NOT EXISTS max_products INTEGER NOT NULL DEFAULT 25;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS package_id INTEGER REFERENCES dbo.commerza_franchise_packages(id) ON DELETE SET NULL;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS starts_at TIMESTAMP;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
