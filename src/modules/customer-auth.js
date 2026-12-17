@@ -189,7 +189,11 @@ function ensureRefreshTable() {
         rotated_at timestamp
       );
       create index if not exists ix_commerza_customer_refresh_tokens_clid on dbo.commerza_customer_refresh_tokens (clid);`)
-      .catch((e) => { refreshTableReady = null; throw e; });
+      .catch((e) => {
+        if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
+        refreshTableReady = null;
+        throw e;
+      });
   }
   return refreshTableReady;
 }

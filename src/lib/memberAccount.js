@@ -152,7 +152,11 @@ function ensureShopSchema() {
       CREATE UNIQUE INDEX IF NOT EXISTS uq_partner_shop_member_type_id
         ON dbo.commerza_partner_business_type (member_regno, business_type_id)
         WHERE member_regno IS NOT NULL AND business_type_id IS NOT NULL;
-    `).catch((e) => { shopSchemaReady = null; throw e; });
+    `).catch((e) => {
+      if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
+      shopSchemaReady = null;
+      throw e;
+    });
   }
   return shopSchemaReady;
 }

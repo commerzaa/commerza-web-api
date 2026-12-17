@@ -154,6 +154,14 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_admin_remainder NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS member_share_percent NUMERIC(5,2) NOT NULL DEFAULT 50;
     ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS generation_share_percent NUMERIC(5,2) NOT NULL DEFAULT 40;
+    DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
+                   AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid' AND is_nullable = 'NO') THEN
+        ALTER TABLE dbo.commerza_share_points ALTER COLUMN sharer_clid DROP NOT NULL;
+      END IF;
+    END $$;
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_partner ON dbo.commerza_share_points (sharer_pmid, status);
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_member ON dbo.commerza_share_points (sharer_regno, status);
     CREATE TABLE IF NOT EXISTS dbo.commerza_share_generation_payouts (
       id SERIAL PRIMARY KEY,
       share_point_id INTEGER NOT NULL REFERENCES dbo.commerza_share_points(id) ON DELETE CASCADE,
@@ -168,14 +176,6 @@ async function _runEnsureCommerzaSchema() {
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       UNIQUE (share_point_id, level)
     );
-    DO $$ BEGIN
-      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
-                   AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid') THEN
-        ALTER TABLE dbo.commerza_share_points ALTER COLUMN sharer_clid DROP NOT NULL;
-      END IF;
-    END $$;
-    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_partner ON dbo.commerza_share_points (sharer_pmid, status);
-    CREATE INDEX IF NOT EXISTS ix_commerza_share_points_member ON dbo.commerza_share_points (sharer_regno, status);
     -- Share CP converted to money (1 CP = Rs 1) into the seller's linked member wallet. Available CP = credited CP
     -- minus every conversion that is not 'failed'.
     CREATE TABLE IF NOT EXISTS dbo.commerza_share_point_conversions (
@@ -1150,7 +1150,64 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_franchise_shipments ADD COLUMN IF NOT EXISTS cod_remittance_id INTEGER;
     ALTER TABLE dbo.commerza_franchises ADD COLUMN IF NOT EXISTS reject_reason VARCHAR(300) NOT NULL DEFAULT '';
   `;
-  await db.query('shopping', sql);
+  try {
+    await db.query('shopping', sql);
+  } catch (e) {
+    if (e && (e.code === '42501' || /must be owner/i.test(e.message))) {
+      // Non-owner app roles (e.g. commerza_app) cannot ALTER/INDEX existing postgres-owned tables;
+      // run each top-level statement separately and skip only privilege-denied DDL.
+      const stmts = [];
+      let cur = '';
+      let inDollar = false;
+      let inLineComment = false;
+      let inSingle = false;
+      for (let i = 0; i < sql.length; i++) {
+        const ch = sql[i];
+        const next = sql[i + 1];
+        if (inLineComment) {
+          cur += ch;
+          if (ch === '\n') inLineComment = false;
+          continue;
+        }
+        if (!inDollar && !inSingle && ch === '-' && next === '-') {
+          inLineComment = true;
+          cur += '--';
+          i++;
+          continue;
+        }
+        if (!inDollar && ch === "'") {
+          if (inSingle && next === "'") {
+            cur += "''";
+            i++;
+            continue;
+          }
+          inSingle = !inSingle;
+          cur += ch;
+          continue;
+        }
+        if (!inSingle && ch === '$' && next === '$') {
+          inDollar = !inDollar;
+          cur += '$$';
+          i++;
+          continue;
+        }
+        if (ch === ';' && !inDollar && !inSingle) {
+          if (cur.trim()) stmts.push(cur.trim());
+          cur = '';
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur.trim()) stmts.push(cur.trim());
+      for (const s of stmts) {
+        await db.query('shopping', s).catch((err) => {
+          if (!(err && (err.code === '42501' || /must be owner/i.test(err.message)))) throw err;
+        });
+      }
+    } else {
+      throw e;
+    }
+  }
 
   // One open Town Franchise purchase per member (blocks paying twice on a double click). Separate statement so old
   // duplicate rows, if any, only skip the index instead of stopping the schema setup.

@@ -30,6 +30,7 @@ function ensureRefreshTokenTable() {
        CREATE INDEX IF NOT EXISTS ix_commerza_refresh_tokens_subject
          ON dbo.commerza_refresh_tokens (user_type, subject_id, subject_key);`
     ).catch((err) => {
+      if (err && (err.code === '42501' || /must be owner/i.test(err.message))) return;
       tableReady = null;
       throw err;
     });

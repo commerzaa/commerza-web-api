@@ -309,6 +309,7 @@ function ensurePrimeMeetingSchema() {
           )
       WHERE p.status = 'approved' AND (p.expires_at IS NULL OR p.features_json IS NULL);
     `).catch((e) => {
+      if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
       ready = null;
       throw e;
     });

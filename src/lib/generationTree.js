@@ -21,6 +21,7 @@ function ensureGenerationTreeSchema() {
        );
        CREATE INDEX IF NOT EXISTS ix_cgt_parent ON dbo.commerza_generation_tree (gen_parent_regno, gen_slot, regno);`
     ).catch((e) => {
+      if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
       schemaReady = null;
       throw e;
     });

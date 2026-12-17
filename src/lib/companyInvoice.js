@@ -81,7 +81,11 @@ function ensureCompanyInvoiceSchema() {
         fin_year VARCHAR(4) PRIMARY KEY,
         last_no INTEGER NOT NULL DEFAULT 0
       );
-    `).catch((e) => { schemaReady = null; throw e; });
+    `).catch((e) => {
+      if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
+      schemaReady = null;
+      throw e;
+    });
   }
   return schemaReady;
 }

@@ -93,6 +93,7 @@ function ensureBusinessPackageSchema() {
       CREATE INDEX IF NOT EXISTS ix_cmpr_member ON dbo.commerza_member_package_requests (member_regno, id DESC);
       CREATE INDEX IF NOT EXISTS ix_cmpr_status ON dbo.commerza_member_package_requests (status, id DESC);
     `).catch((e) => {
+      if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
       ready = null;
       throw e;
     });
