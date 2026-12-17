@@ -55,6 +55,7 @@ const P = require('../lib/primeMeetings');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
+const { readPackageTax } = require('../lib/packageTax');
 
 const router = express.Router();
 const DB = P.DB;
@@ -949,8 +950,10 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
   const referral = readPackageCommissions(b);
+  const tax = readPackageTax(b);
   const error = firstError([
     referral.error || null,
+    tax.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkText(description, 'Description', { required: false, max: 500 }),
@@ -964,15 +967,17 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
     `INSERT INTO commerza_prime_packages (
        code, name, description, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
        features_json, sort_order, is_active, referral_commission_type, referral_commission_value,
-       generation_commission_type, generation_commission_value, buyer_cashback_type, buyer_cashback_value
+       generation_commission_type, generation_commission_value, buyer_cashback_type, buyer_cashback_value,
+       hsn_code, gst_rate
      ) VALUES (
        @code, @name, @description, @price, @days, @bonus, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @features::jsonb, @sort, @active, @refType, @refValue,
-       @genType, @genValue, @cbType, @cbValue
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst
      ) RETURNING *`,
     {
+      hsn: tax.hsnCode, gst: tax.gstRate,
       code, name, description, price, days: durationDays, bonus: bonusDays,
       offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), sort: Number.isInteger(sortOrder) ? sortOrder : 0, active: b.isActive !== false,
@@ -1015,7 +1020,9 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
   if (resultingOfferPrice !== null && resultingOfferPrice >= regularPrice) {
     return bad(res, 'Update or clear the offer price before lowering the regular package price');
   }
+  const tax = readPackageTax(b, { partial: true });
   const error = firstError([
+    tax.error || null,
     name !== null ? checkText(name, 'Package name', { required: true, min: 2, max: 120 }) : null,
     code !== null ? checkText(code, 'Package code', { required: true, min: 2, max: 40 }) : null,
     description !== null ? checkText(description, 'Description', { required: false, max: 500 }) : null,
@@ -1039,9 +1046,12 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
          generation_commission_type = CASE WHEN @genChanged THEN @genType ELSE generation_commission_type END,
          generation_commission_value = CASE WHEN @genChanged THEN @genValue ELSE generation_commission_value END,
          buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
-         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END
+         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END,
+         hsn_code = COALESCE(@hsn, hsn_code),
+         gst_rate = COALESCE(@gst::numeric, gst_rate)
      WHERE id = @id RETURNING *`,
     {
+      hsn: tax.hsnCode, gst: tax.gstRate,
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
       offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features, sort: Number.isInteger(sortOrder) ? sortOrder : null, active: b.isActive === undefined ? null : Boolean(b.isActive),

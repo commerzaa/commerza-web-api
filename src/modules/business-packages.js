@@ -35,6 +35,7 @@ const { runDailyPairSettlement } = require('../lib/binaryPairMatching');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const P = require('../lib/primeMeetings');
 const companyInvoice = require('../lib/companyInvoice');
+const { DEFAULT_PACKAGE_HSN, DEFAULT_PACKAGE_GST_RATE } = require('../lib/packageTax');
 const fval = require('../lib/franchiseValidation');
 const { hashStaffPassword } = require('../lib/staffPassword');
 const { str, checkText, firstError } = require('../lib/validators');
@@ -439,7 +440,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          duration_days, bonus_days, payment_mode, payment_status,
          prime_level, prime_pincode, prime_category_id, prime_category_name, prime_state_id, prime_state_name, prime_district,
          franchise_pincode, franchise_branch, franchise_place, franchise_address,
-         direct_member_regno, direct_member_loginid,
+         direct_member_regno, direct_member_loginid, hsn_code, gst_rate,
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
@@ -448,7 +449,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          @days, @bonus, @mode, @payStatus,
          @level, @pincode, @cid, @cname, @sid, @sname, @district,
          @frPin, @frBranch, @frPlace, @frAddress,
-         @directRegno, @directLogin,
+         @directRegno, @directLogin, @hsn, @gst,
          @status
        ) RETURNING *`,
       {
@@ -466,6 +467,8 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         frPin: franchise?.pincode || null, frBranch: franchise?.branch || null,
         frPlace: franchise?.place || null, frAddress: franchise?.address || null,
         directRegno: directMemberRegno, directLogin: directMemberLoginId,
+        hsn: pkg.hsn_code || DEFAULT_PACKAGE_HSN,
+        gst: pkg.gst_rate == null ? DEFAULT_PACKAGE_GST_RATE : Number(pkg.gst_rate),
         status: paymentMode === 'ewallet' && amount > 0 ? 'paying' : 'pending',
       }
     );

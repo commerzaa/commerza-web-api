@@ -261,7 +261,14 @@ async function createPackageInvoice(t, request, member, amountPaid, createdBy = 
     pmid: request.pmid,
     pricesIncludeGst: true,
     notes: '',
-    items: [{ description: request.package_name || `${request.business_type} package`, sac: DEFAULT_SAC, qty: 1, rate: amount, gstRate: PACKAGE_GST_RATE }],
+    items: [{
+      description: request.package_name || `${request.business_type} package`,
+      // HSN / SAC and GST saved on the package (Package Plans), as they were when the member bought it.
+      sac: String(request.hsn_code || '').trim() || DEFAULT_SAC,
+      qty: 1,
+      rate: amount,
+      gstRate: request.gst_rate == null ? PACKAGE_GST_RATE : Number(request.gst_rate),
+    }],
   });
   return insertInvoice(t, inv, createdBy, { type: 'package_request', id: Number(request.id) });
 }

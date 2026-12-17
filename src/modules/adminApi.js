@@ -20,6 +20,7 @@ const { clearPartnerMenuCache } = require('../lib/partnerMenuAccess');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
+const { readPackageTax } = require('../lib/packageTax');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -423,8 +424,10 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   } = req.body || {};
   const offer = resolveOfferChange(req.body || {}, price);
   const commission = readPackageCommissions(req.body);
+  const tax = readPackageTax(req.body);
   const validationErr = firstError([
     commission.error || null,
+    tax.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkNumber(price, 'Package price', { required: true, min: 0, max: 10000000 }),
@@ -447,17 +450,19 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
        referral_commission_type, referral_commission_value,
        generation_commission_type, generation_commission_value,
-       buyer_cashback_type, buyer_cashback_value
+       buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue,
-       @genType, @genValue, @cbType, @cbValue
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst
      ) RETURNING *`,
     {
       code: String(code).toUpperCase().trim(),
+      hsn: tax.hsnCode,
+      gst: tax.gstRate,
       name: String(name).trim(),
       description,
       minAmt: minAmount !== undefined ? Number(minAmount) : mrp,
@@ -512,7 +517,9 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
     return res.status(400).json({ status: 'false', message: 'Update or clear the offer price before lowering the regular package price' });
   }
   const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
+  const tax = readPackageTax(b, { partial: true });
   const validationErr = firstError([
+    tax.error || null,
     bonusDays !== null ? checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }) : null,
     bonusDays !== null && !Number.isInteger(bonusDays) ? 'Bonus days must be a whole number' : null,
   ]);
@@ -542,11 +549,15 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          generation_commission_type = CASE WHEN @genChanged THEN @genType ELSE generation_commission_type END,
          generation_commission_value = CASE WHEN @genChanged THEN @genValue ELSE generation_commission_value END,
          buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
-         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END
+         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END,
+         hsn_code = COALESCE(@hsn, hsn_code),
+         gst_rate = COALESCE(@gst::numeric, gst_rate)
      WHERE id = @id
      RETURNING *`,
     {
       id,
+      hsn: tax.hsnCode,
+      gst: tax.gstRate,
       code: b.code ? String(b.code).toUpperCase().trim() : null,
       name: b.name ?? null,
       description: b.description ?? null,
@@ -3631,7 +3642,9 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
   const referral = readPackageCommissions(b);
+  const tax = readPackageTax(b);
   const error = firstError([
+    tax.error || null,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkText(description, 'Description', { required: false, max: 500 }),
@@ -3651,14 +3664,15 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
         features_json, commission_rate, quick_delivery_included, description, is_active,
         referral_commission_type, referral_commission_value,
         generation_commission_type, generation_commission_value,
-        buyer_cashback_type, buyer_cashback_value)
+        buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate)
      VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue,
-       @genType, @genValue, @cbType, @cbValue)
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst)
      RETURNING *`,
     {
+      hsn: tax.hsnCode, gst: tax.gstRate,
       code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), commission: commissionRate,
       quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
@@ -3701,7 +3715,9 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
   if (resultingOfferPrice !== null && resultingOfferPrice >= regularPrice) {
     return res.status(400).json({ status: 'false', message: 'Update or clear the offer price before lowering the regular package price' });
   }
+  const tax = readPackageTax(b, { partial: true });
   const error = firstError([
+    tax.error || null,
     code !== null ? checkText(code, 'Package code', { required: true, min: 2, max: 40 }) : null,
     name !== null ? checkText(name, 'Package name', { required: true, min: 2, max: 120 }) : null,
     description !== null ? checkText(description, 'Description', { required: false, max: 500 }) : null,
@@ -3731,9 +3747,12 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
          generation_commission_type = CASE WHEN @genChanged THEN @genType ELSE generation_commission_type END,
          generation_commission_value = CASE WHEN @genChanged THEN @genValue ELSE generation_commission_value END,
          buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
-         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END
+         buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END,
+         hsn_code = COALESCE(@hsn, hsn_code),
+         gst_rate = COALESCE(@gst::numeric, gst_rate)
      WHERE id = @id RETURNING *`,
     {
+      hsn: tax.hsnCode, gst: tax.gstRate,
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
       offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features, commission: commissionRate,
