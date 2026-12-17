@@ -322,7 +322,7 @@ const ADDRESS_LINES = env('COMPANY_INVOICE_ADDRESS_LINES', 'Pee Vees Building,18
   .split('|').map((l) => l.trim()).filter(Boolean);
 
 /** Printable A4 page laid out like Commerzaa's tax invoice PDF (CGPL/26-27/01). */
-function renderCompanyInvoiceHtml(row, { preview = false } = {}) {
+function renderCompanyInvoiceHtml(row, { preview = false, compact = false } = {}) {
   const inv = normalize(row);
   const c = COMPANY;
   const rates = [...new Set(inv.items.map((it) => Number(it.gstRate)))];
@@ -334,7 +334,7 @@ function renderCompanyInvoiceHtml(row, { preview = false } = {}) {
   const totalGst = round2(inv.cgst + inv.sgst + inv.igst);
   const itemRows = inv.items.map((it) => `
       <tr>
-        <td>${esc(it.description)}${oneRate === null ? `<div class="m">GST ${pct(it.gstRate)}</div>` : ''}</td>
+        <td>${esc(it.description)}${it.ref ? `<div class="m">${esc(it.ref)}</div>` : ''}${oneRate === null ? `<div class="m">GST ${pct(it.gstRate)}</div>` : ''}</td>
         <td>${esc(it.sac)}</td>
         <td>${num(it.qty)}</td>
         <td>${num(it.rate)}</td>
@@ -348,7 +348,7 @@ function renderCompanyInvoiceHtml(row, { preview = false } = {}) {
 <html lang="en"><head>${L.head(`Tax Invoice ${inv.number}`)}</head>
 <body>
 ${L.PRINT_BAR}
-<div class="page">
+<div class="page${compact ? ' compact' : ''}">
   ${watermark}
   ${L.logoBlock()}
   <div class="head">
@@ -362,7 +362,7 @@ ${L.PRINT_BAR}
     </div>
     <div class="ti">
       <h1>TAX<br>INVOICE</h1>
-      <div class="no">INVOICE NO: ${esc(inv.number)}</div>
+      <div class="no">${compact && row.numberLabel ? esc(row.numberLabel) : `INVOICE NO: ${esc(inv.number)}`}</div>
       <div class="dt">DATE:<span>${ddmmyyyy(inv.invoiceDate)}</span></div>
       ${c.website ? `<div class="ws">WEBSITE : ${esc(c.website)}</div>` : ''}
     </div>
@@ -396,6 +396,39 @@ ${L.PRINT_BAR}
 </body></html>`;
 }
 
+/**
+ * Several package invoices of one customer on one page, laid out like a tax invoice: every invoice's items as
+ * numbered rows (1, 2, ...) under SERVICE DETAILS with that invoice's number and date under each, GST and totals
+ * added up. Each invoice keeps its own number (CGPL/26-27/NN); this page lists them all. Rows newest first in,
+ * printed oldest first. Customer details come from the latest invoice.
+ */
+function renderCombinedInvoiceHtml(rows) {
+  const invs = rows.map(normalize).sort((a, b) => String(a.invoiceDate).localeCompare(String(b.invoiceDate)) || Number(a.id) - Number(b.id));
+  if (invs.length === 1) return renderCompanyInvoiceHtml(rows.find((r) => Number(r.id) === Number(invs[0].id)) || rows[0]);
+  const latest = invs[invs.length - 1];
+  let n = 0;
+  const items = invs.flatMap((inv) => inv.items.map((it) => ({
+    ...it,
+    description: `${++n}. ${it.description}`,
+    ref: `Invoice No. ${inv.number} · ${ddmmyyyy(inv.invoiceDate)}`,
+  })));
+  const sum = (k) => round2(invs.reduce((s, inv) => s + Number(inv[k] || 0), 0));
+  return renderCompanyInvoiceHtml({
+    ...latest,
+    number: invs.map((inv) => inv.number).join(', '),
+    numberLabel: `${invs.length} INVOICES (NO. UNDER EACH ITEM)`,
+    items,
+    taxableTotal: sum('taxableTotal'),
+    cgst: sum('cgst'),
+    sgst: sum('sgst'),
+    igst: sum('igst'),
+    roundOff: sum('roundOff'),
+    grandTotal: sum('grandTotal'),
+    notes: '',
+    status: 'active',
+  }, { compact: true });
+}
+
 module.exports = {
   COMPANY,
   DEFAULT_SAC,
@@ -409,4 +442,5 @@ module.exports = {
   normalize,
   amountInWords,
   renderCompanyInvoiceHtml,
+  renderCombinedInvoiceHtml,
 };

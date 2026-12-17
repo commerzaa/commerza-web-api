@@ -154,6 +154,29 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
+  // An approved Prime Seller package also opens the shop (products, orders, delivery, coupons, staff).
+  let primePlan = null;
+  if (!active && !memberPackage) {
+    const primeApp = await getPartnerPrimeApplication(pmid).catch(() => null);
+    if (primeApp?.status === 'approved' && (!primeApp.expiresAt || new Date(primeApp.expiresAt) > new Date())) {
+      const pkg = primeApp.packageId
+        ? await db.queryOne(DB, 'SELECT code, name, max_products FROM commerza_packages WHERE id = @id LIMIT 1', { id: primeApp.packageId }).catch(() => null)
+        : null;
+      primePlan = {
+        source: 'prime_seller',
+        package_id: primeApp.packageId,
+        package_type: 'Prime Seller',
+        package_code: pkg?.code || 'PRIME',
+        package_name: pkg?.name || primeApp.label || 'Prime Seller',
+        max_products: Number(pkg?.max_products || 0) || 25,
+        local_delivery_allowed: true,
+        shiprocket_allowed: true,
+        expires_at: primeApp.expiresAt,
+        status: 'approved',
+      };
+    }
+  }
+
   let kycStatus = 'NOT_SUBMITTED';
   let kycApproved = false;
   let kycRemark = '';
@@ -223,7 +246,7 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
-  const effectivePlan = active || memberPackage;
+  const effectivePlan = active || memberPackage || primePlan;
   const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
   return {
     kycApproved,

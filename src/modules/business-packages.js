@@ -600,6 +600,42 @@ router.get('/api/member/business-packages/:id/invoice', ...memberGuard, asyncHan
   await sendRequestInvoice(res, request);
 }));
 
+/**
+ * Every activated (approved, not expired), paid package of a member on one invoice page
+ * (companyInvoice.renderCombinedInvoiceHtml). Issues missing invoices the same way as the single download.
+ */
+async function sendActivatedInvoices(res, regno) {
+  const rows = regno ? await db.query(
+    DB,
+    `SELECT * FROM dbo.commerza_member_package_requests
+     WHERE (member_regno = @regno OR purchased_by_regno = @regno)
+       AND status = 'approved' AND (expires_at IS NULL OR expires_at > NOW()) AND amount > 0
+     ORDER BY id`,
+    { regno: Number(regno) }
+  ) : [];
+  const invoices = [];
+  for (const r of rows) {
+    const inv = await ensureRequestInvoice(r);
+    if (inv) invoices.push(inv);
+  }
+  if (!invoices.length) return res.status(404).json({ status: 'false', message: 'No invoices yet: invoices are issued for paid, activated packages.' });
+  res.json({
+    status: 'true',
+    invoiceNumbers: invoices.map((i) => i.invoice_number),
+    html: companyInvoice.renderCombinedInvoiceHtml(invoices),
+  });
+}
+
+router.get('/api/member/business-packages/invoices', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  await sendActivatedInvoices(res, Number(req.user.plid));
+}));
+
+router.get('/api/partner/my-packages/invoices', ...partnerGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  await sendActivatedInvoices(res, await memberRegnoForPartner(Number(req.user.pmid), Number(req.user.memberRegno || 0)));
+}));
+
 /** Partner Panel → My Packages: invoice of a package request of the member who owns this shop. */
 router.get('/api/partner/my-packages/:id/invoice', ...partnerGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();

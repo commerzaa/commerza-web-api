@@ -82,6 +82,20 @@ const CSS = `
   .cg{margin-top:4px;letter-spacing:1px;padding-left:10px}
   .note{margin:10px 0 0 10px;letter-spacing:.5px;font-size:12px;color:#555}
   .foot{border-top:1.5px solid #333;margin:44px 0 0 10px;padding-top:12px;text-align:center;letter-spacing:1.5px;line-height:1.3}
+  .page.compact .head{margin-top:14px}
+  .page.compact .brand .w{font-size:46px}
+  .page.compact{padding-top:9mm;padding-bottom:8mm}
+  .page.compact .sd{margin-top:22px}
+  .page.compact .tot,.page.compact .words,.page.compact .cg,.page.compact .foot{break-inside:avoid}
+  .page.compact td{padding-top:10px}
+  .page.compact .to{margin-top:22px;padding:16px 22px 20px}
+  .page.compact table{margin-top:18px}
+  .page.compact tr.tx td{padding-top:10px}
+  .page.compact tr.gt td{padding-top:18px;padding-bottom:16px}
+  .page.compact tr.grand td{padding-top:16px}
+  .page.compact .tot{margin-top:22px}
+  .page.compact .words{margin-top:14px}
+  .page.compact .foot{margin-top:22px}
   .wm{position:absolute;top:42%;left:0;right:0;text-align:center;font-size:110px;font-weight:900;color:rgba(220,38,38,.12);transform:rotate(-24deg);pointer-events:none}
   .bar{width:210mm;margin:16px auto 0;text-align:right}
   .bar button{background:#0b1d4a;color:#fff;border:0;border-radius:6px;padding:8px 16px;font-size:13px;cursor:pointer}
