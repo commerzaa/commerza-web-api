@@ -110,7 +110,7 @@ function defaultMenuKeys(type) {
   const feature = featureOfType(type);
   const own = feature === 'bulk' ? ['bulk', 'shop'] : [feature];
   const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
-  if (isSeller) own.push('seller');
+  if (isSeller || feature === 'service') own.push('seller');
   return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
 }
 
