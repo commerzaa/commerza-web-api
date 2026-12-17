@@ -2179,27 +2179,73 @@ router.get('/api/partner/categories', ...guard, asyncHandler(async (_req, res) =
   await ensureCommerzaSchema();
   const [groups, categories, subcategories] = await Promise.all([
     db.query(DB, 'SELECT gmid, groupname FROM tbl_categorygroupmaster WHERE COALESCE(status, 1) = 1 ORDER BY groupname ASC'),
-    db.query(DB, 'SELECT catid, catname, gmid FROM product_category WHERE COALESCE(catactive, true) = true ORDER BY catname ASC'),
+    db.query(DB, "SELECT catid, catname, gmid, COALESCE(NULLIF(LOWER(TRIM(card_style)), ''), 'normal') AS card_style FROM product_category WHERE COALESCE(catactive, true) = true ORDER BY catname ASC"),
     db.query(DB, 'SELECT scatid, scatname, catid FROM product_subcategory WHERE COALESCE(scatactive, true) = true ORDER BY scatname ASC'),
   ]);
   res.json({ status: 'true', groups, categories, subcategories });
 }));
 
 router.post('/api/partner/upload-image', ...guard, asyncHandler(async (req, res) => {
-  const { dataUrl, fileName } = req.body || {};
+  const { dataUrl, fileName, purpose = 'card', cardStyle = 'normal' } = req.body || {};
   if (!dataUrl || typeof dataUrl !== 'string') {
     return res.status(400).json({ status: 'false', message: 'dataUrl is required' });
   }
-  const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
+  const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
   if (!match) {
     return res.status(400).json({ status: 'false', message: 'Invalid base64 image dataUrl' });
   }
-  const ext = match[1] === 'jpeg' ? 'jpg' : match[1].replace(/[^a-z0-9]/gi, '') || 'png';
+
+  const inputBuf = Buffer.from(match[2], 'base64');
+  const sharp = require('sharp');
+  const p = String(purpose || 'card').toLowerCase();
+  const cs = String(cardStyle || 'normal').toLowerCase();
+
+  let pipeline = sharp(inputBuf).rotate();
+  if (p === 'web' || p === 'gallery') {
+    // High-resolution web gallery image preserving aspect ratio (max 1200x1200)
+    pipeline = pipeline.resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true });
+  } else if (p === 'long' || cs === 'long') {
+    // Long card style (3:4 portrait 800x1066)
+    pipeline = pipeline.resize({
+      width: 800,
+      height: 1066,
+      fit: 'contain',
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    });
+  } else {
+    // Normal card style (1:1 square 800x800)
+    pipeline = pipeline.resize({
+      width: 800,
+      height: 800,
+      fit: 'contain',
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    });
+  }
+
+  const { data: webpBuf, info } = await pipeline
+    .webp({ quality: 84, effort: 4 })
+    .toBuffer({ resolveWithObject: true });
+
   const dir = path.join(config.uploadDir, 'products');
   fs.mkdirSync(dir, { recursive: true });
-  const safeName = makeSafeFileName(`p${req.user.pmid || req.user.plid}`, ext);
-  fs.writeFileSync(path.join(dir, safeName), Buffer.from(match[2], 'base64'));
-  res.json({ status: 'true', url: `/uploads/products/${safeName}`, fileName: fileName || safeName });
+  const safeName = makeSafeFileName(`p${req.user.pmid || req.user.plid}`, 'webp');
+  fs.writeFileSync(path.join(dir, safeName), webpBuf);
+
+  let s3Key = null;
+  const storage = require('../lib/storage');
+  if (storage.enabled()) {
+    s3Key = await storage.putBuffer(`products/${safeName}`, webpBuf, 'image/webp');
+  }
+  res.json({
+    status: 'true',
+    url: `/uploads/products/${safeName}`,
+    s3Key,
+    format: 'webp',
+    width: info.width,
+    height: info.height,
+    size: webpBuf.length,
+    fileName: fileName || safeName,
+  });
 }));
 
 // ---- Products & Variants CRUD --------------------------------------------------------------
@@ -2757,6 +2803,13 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
   if (!b.productTitle || variantsInput.some((v) => v.sellMrp === undefined || (v.sellingPrice === undefined && v.discountValue === undefined))) {
     return res.status(400).json({ status: 'false', message: 'productTitle and variant sellMrp / sellingPrice (or discountValue) are required' });
   }
+  const invalidReturn = variantsInput.some((v) => {
+    const rd = v.replacementDay ?? b.replacementDay;
+    return rd !== undefined && rd !== null && rd !== '' && (parseInt(rd, 10) || 0) < 7;
+  });
+  if (invalidReturn) {
+    return res.status(400).json({ status: 'false', message: 'Return / Replacement days must be at least 7 days' });
+  }
   // Cashback points are optional; refuse anything that is not a number before saving.
   try {
     variantsInput.forEach((v, i) => {
@@ -3266,7 +3319,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
   const existing = await db.queryOne(
     DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
+    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, COALESCE(sp.isverified, 0) AS isverified, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN commerza_product_meta m ON m.sprid = sp.sprid
@@ -3275,6 +3328,9 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
   );
   if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
 
+  if (b.replacementDay !== undefined && b.replacementDay !== null && b.replacementDay !== '' && (parseInt(b.replacementDay, 10) || 0) < 7) {
+    return res.status(400).json({ status: 'false', message: 'Return / Replacement days must be at least 7 days' });
+  }
   // Not sent (or empty) keeps the stored cashback points.
   let cashbackPoints;
   try {
@@ -3355,7 +3411,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
            breadth_cms = COALESCE(@br, breadth_cms),
            height_cms = COALESCE(@h, height_cms),
            modifydate = NOW(),
-           isverified = 0
+           isverified = CASE WHEN COALESCE(isverified, 0) = 1 THEN 1 ELSE 0 END
        WHERE sprid = @sprid`,
       {
         sprid,
@@ -3446,7 +3502,11 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     );
   });
 
-  res.json({ status: 'true', message: 'Product updated and re-submitted for approval' });
+  const wasApproved = Number(existing.isverified) === 1;
+  res.json({
+    status: 'true',
+    message: wasApproved ? 'Product updated successfully' : 'Product updated and submitted for approval',
+  });
 }));
 
 router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
