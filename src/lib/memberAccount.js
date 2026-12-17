@@ -103,7 +103,8 @@ async function evaluateMemberEligibility(m) {
     kycSubmitted,
     kycComplete,
     kycPendingReview: Boolean(kycSubmitted && !kycComplete),
-    eligibleForPartner: Boolean(m) && profileComplete && kycComplete,
+    // Any member can register a shop and add products: a complete profile and approved KYC are not required.
+    eligibleForPartner: Boolean(m),
   };
 }
 

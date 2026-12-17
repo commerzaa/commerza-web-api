@@ -40,7 +40,7 @@ const fval = require('../lib/franchiseValidation');
 const { hashStaffPassword } = require('../lib/staffPassword');
 const { str, checkText, firstError } = require('../lib/validators');
 const {
-  findMemberByRegno, evaluateMemberEligibility, eligibilityMessage, memberLoginId, findPartnerAccount,
+  findMemberByRegno, evaluateMemberEligibility, memberLoginId, findPartnerAccount,
   ensurePartnerAccount, memberRegnoForPartner, memberShops,
 } = require('../lib/memberAccount');
 const {
@@ -335,17 +335,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   }
   const isForOther = regno !== payerRegno;
 
-  const eligibility = await evaluateMemberEligibility(m);
-  // KYC is not needed to buy a business package; only a complete profile is.
-  if (!eligibility.profileComplete) {
-    return bad(
-      res,
-      isForOther
-        ? `Target member (${memberLoginId(m)}) must complete their profile first: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`
-        : `Complete your profile before buying a business package: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`,
-      { code: 'PROFILE_INCOMPLETE', ...eligibility }
-    );
-  }
+  // Neither KYC nor a complete profile is needed to buy a business package.
 
   const type = (await sellableTypes()).find((t) => t.name.toLowerCase() === String(b.businessType || '').trim().toLowerCase());
   if (!type) return bad(res, 'Select a business type');
@@ -550,17 +540,77 @@ router.post('/api/member/business-packages/:id/cancel', ...memberGuard, asyncHan
 
 // ---- Partner --------------------------------------------------------------------------------------------------
 
+/**
+ * The Commerzaa tax invoice of an approved, paid package request, as a row of commerza_company_invoices.
+ * Requests approved before invoices existed get theirs now (dated today, next CGPL number), so every paid
+ * package can be downloaded. Returns null for requests not approved yet and for free packages.
+ */
+async function ensureRequestInvoice(request) {
+  if (request.invoice_id) {
+    const inv = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_company_invoices WHERE id = @id', { id: Number(request.invoice_id) });
+    if (inv) return inv;
+  }
+  if (request.status !== 'approved') return null;
+  // What was actually collected: the shop subscription / Prime payment written at approval, else the request amount.
+  let paid = null;
+  if (request.subscription_id) {
+    paid = await db.scalar(DB, 'SELECT amount_paid FROM dbo.commerza_partner_subscriptions WHERE id = @id', { id: Number(request.subscription_id) });
+  } else if (request.prime_payment_id) {
+    paid = await db.scalar(DB, 'SELECT amount FROM dbo.commerza_prime_payments WHERE id = @id', { id: Number(request.prime_payment_id) });
+  }
+  const amount = Number(paid ?? request.amount ?? 0);
+  if (!(amount > 0)) return null;
+  const m = await findMemberByRegno(Number(request.member_regno));
+  return db.tx(DB, async (t) => {
+    const row = await t.queryOne('SELECT * FROM dbo.commerza_member_package_requests WHERE id = @id FOR UPDATE', { id: Number(request.id) });
+    if (row.invoice_id) return t.queryOne('SELECT * FROM dbo.commerza_company_invoices WHERE id = @id', { id: Number(row.invoice_id) });
+    const inv = await companyInvoice.createPackageInvoice(t, row, m, amount, 'system');
+    if (inv) {
+      await t.exec(
+        `UPDATE dbo.commerza_member_package_requests SET invoice_id = @invoiceId, invoice_number = @invoiceNumber, updated_at = NOW()
+         WHERE id = @id`,
+        { id: Number(row.id), invoiceId: Number(inv.id), invoiceNumber: inv.invoice_number }
+      );
+    }
+    return inv;
+  });
+}
+
+async function sendRequestInvoice(res, request) {
+  const inv = request && await ensureRequestInvoice(request);
+  if (!inv) {
+    return res.status(404).json({
+      status: 'false',
+      message: request && request.status !== 'approved'
+        ? 'The invoice is issued when admin approves this package.'
+        : 'No invoice for this package (nothing was paid).',
+    });
+  }
+  res.json({ status: 'true', invoiceNumber: inv.invoice_number, html: companyInvoice.renderCompanyInvoiceHtml(inv) });
+}
+
 router.get('/api/member/business-packages/:id/invoice', ...memberGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();
-  const row = await db.queryOne(
+  const request = await db.queryOne(
     DB,
-    `SELECT i.* FROM dbo.commerza_member_package_requests r
-     JOIN dbo.commerza_company_invoices i ON i.id = r.invoice_id
-     WHERE r.id = @id AND (r.member_regno = @regno OR r.purchased_by_regno = @regno)`,
+    `SELECT * FROM dbo.commerza_member_package_requests
+     WHERE id = @id AND (member_regno = @regno OR purchased_by_regno = @regno)`,
     { id: posId(req.params.id), regno: Number(req.user.plid) }
   );
-  if (!row) return res.status(404).json({ status: 'false', message: 'No invoice for this package yet' });
-  res.json({ status: 'true', invoiceNumber: row.invoice_number, html: companyInvoice.renderCompanyInvoiceHtml(row) });
+  await sendRequestInvoice(res, request);
+}));
+
+/** Partner Panel → My Packages: invoice of a package request of the member who owns this shop. */
+router.get('/api/partner/my-packages/:id/invoice', ...partnerGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const regno = await memberRegnoForPartner(Number(req.user.pmid), Number(req.user.memberRegno || 0));
+  const request = regno ? await db.queryOne(
+    DB,
+    `SELECT * FROM dbo.commerza_member_package_requests
+     WHERE id = @id AND (member_regno = @regno OR purchased_by_regno = @regno)`,
+    { id: posId(req.params.id), regno: Number(regno) }
+  ) : null;
+  await sendRequestInvoice(res, request);
 }));
 
 router.get('/api/partner/my-packages', ...partnerGuard, asyncHandler(async (req, res) => {
@@ -584,6 +634,8 @@ router.get('/api/partner/my-packages', ...partnerGuard, asyncHandler(async (req,
   res.json({
     status: 'true',
     requests: own,
+    // Every package of the member (all shop types): the Invoice / Package downloads cover them all.
+    allRequests: requests,
     franchise: fr ? { active: franchiseActive, code: fr.code, name: fr.name, expiresAt: fr.expires_at || null } : null,
     registeredType: reg ? { id: reg.type_id == null ? null : Number(reg.type_id), name: reg.business_type, area: reg.area || 'partner' } : null,
     // Partner panel menus admin enabled for this shop type (Partner Menu Access). null = no recorded type: show all.
