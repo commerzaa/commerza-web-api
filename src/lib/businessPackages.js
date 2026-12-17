@@ -82,6 +82,8 @@ function ensureBusinessPackageSchema() {
       -- Commerzaa tax invoice issued at approval (commerza_company_invoices, CGPL/26-27/01 ...).
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_id INTEGER;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(40) NOT NULL DEFAULT '';
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS purchased_by_regno BIGINT;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS purchased_by_login VARCHAR(60) NOT NULL DEFAULT '';
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -135,6 +137,8 @@ function requestOut(row) {
     franchiseId: row.franchise_id == null ? 0 : Number(row.franchise_id),
     invoiceId: row.invoice_id == null ? 0 : Number(row.invoice_id),
     invoiceNumber: row.invoice_number || '',
+    purchasedByRegno: row.purchased_by_regno == null ? 0 : Number(row.purchased_by_regno),
+    purchasedByLogin: row.purchased_by_login || '',
     directMemberRegno: row.direct_member_regno == null ? 0 : Number(row.direct_member_regno),
     directMemberLoginId: row.direct_member_loginid || '',
     status: row.status,
@@ -155,7 +159,7 @@ async function memberRequests(regno) {
   const rows = await db.query(
     DB,
     `SELECT * FROM dbo.commerza_member_package_requests
-     WHERE member_regno = @regno AND status <> 'paying'
+     WHERE (member_regno = @regno OR purchased_by_regno = @regno) AND status <> 'paying'
      ORDER BY id DESC LIMIT 200`,
     { regno: Number(regno) }
   );

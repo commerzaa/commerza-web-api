@@ -3582,7 +3582,7 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
       `INSERT INTO dbo.affiliate_bonus_on_product
          (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent)
        VALUES
-         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, true, @days, 'A', 'Active affiliate product', @pmid, 50)`,
+         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, false, @days, 'P', 'Waiting for admin approval', @pmid, 50)`,
       { id: nextId, sprid: prod.sprid, type: bonusType, val: Math.round(bonusValue * 100) / 100, pmid, days: redeemDays }
     );
     abpids.push(nextId);
@@ -3592,8 +3592,8 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
   res.status(201).json({
     status: 'true',
     message: abpids.length > 1
-      ? `${abpids.length} products activated as affiliate products.`
-      : 'Affiliate bonus activated on product.',
+      ? `${abpids.length} products submitted for Admin approval.`
+      : 'Affiliate bonus submitted for Admin approval.',
     abpid: abpids[0],
     abpids,
     count: abpids.length,

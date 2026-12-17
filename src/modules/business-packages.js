@@ -177,8 +177,9 @@ async function refundMemberWallet(regno, amount, remark) {
 /** Refunds a paid E-Wallet request after it was rejected or cancelled, and records the outcome on the request. */
 async function refundIfPaid(row, why) {
   if (row.payment_mode !== 'ewallet' || row.payment_status !== 'paid' || !(Number(row.amount) > 0)) return '';
+  const payerRegno = Number(row.purchased_by_regno || row.member_regno);
   try {
-    await refundMemberWallet(Number(row.member_regno), Number(row.amount), `Refund: ${row.package_name} (${row.business_type}) request #${row.id} ${why}`);
+    await refundMemberWallet(payerRegno, Number(row.amount), `Refund: ${row.package_name} (${row.business_type}) request #${row.id} ${why}`);
     await db.exec(DB, "UPDATE dbo.commerza_member_package_requests SET payment_status = 'refunded', updated_at = NOW() WHERE id = @id", { id: row.id });
     return ` ${money(row.amount)} refunded to the E-Wallet.`;
   } catch (e) {
@@ -269,21 +270,80 @@ const handleOverview = asyncHandler(async (req, res) => {
 router.get('/api/member/business-packages', ...memberGuard, handleOverview);
 router.post('/api/member/business-packages', ...memberGuard, handleOverview);
 
+async function resolveMemberByInput(rawId) {
+  const id = str(rawId);
+  if (!id) return null;
+  const hit = await db.queryOne(
+    'affiliate',
+    `SELECT regno FROM member_master
+     WHERE lower(COALESCE(loginid, '')) = lower(@id)
+        OR lower(COALESCE(username, '')) = lower(@id)
+        OR ('CO' || regno::text) = upper(@id)
+        OR ('CG' || regno::text) = upper(@id)
+        OR regno::text = @id
+     ORDER BY regno LIMIT 1`,
+    { id }
+  );
+  if (!hit) return null;
+  return findMemberByRegno(Number(hit.regno));
+}
+
+router.get('/api/member/business-packages/lookup-member', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const q = str(req.query.id || req.query.memberId);
+  if (!q) return bad(res, 'Enter a Member ID to look up.');
+  const target = await resolveMemberByInput(q);
+  if (!target) return res.status(404).json({ status: 'false', message: `Member "${q}" not found.` });
+  const eligibility = await evaluateMemberEligibility(target);
+  res.json({
+    status: 'true',
+    member: {
+      regno: Number(target.regno),
+      loginId: memberLoginId(target),
+      name: [target.fname, target.lname].filter(Boolean).join(' ').trim() || memberLoginId(target),
+      mobile: String(target.mobile || '').trim(),
+      email: String(target.emailid || '').trim(),
+      city: String(target.cityname || target.ocity || '').trim(),
+      state: String(target.statename || '').trim(),
+      isSelf: Number(target.regno) === Number(req.user.plid),
+      profileComplete: eligibility.profileComplete,
+      profilePercent: eligibility.profilePercent,
+      missingProfileFields: eligibility.missingProfileFields,
+    },
+  });
+}));
+
 router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();
-  const regno = Number(req.user.plid);
+  const payerRegno = Number(req.user.plid);
   const b = req.body || {};
   const paymentMode = String(b.paymentMode || '').toLowerCase();
   if (!['ewallet', 'cash'].includes(paymentMode)) return bad(res, 'Choose how you will pay: E-Wallet or Cash to admin');
 
-  const m = await findMemberByRegno(regno);
-  if (!m) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const payer = await findMemberByRegno(payerRegno);
+  if (!payer) return res.status(404).json({ status: 'false', message: 'Member not found' });
+
+  let m = payer;
+  let regno = payerRegno;
+  const rawTargetId = str(b.targetMemberId);
+  if (rawTargetId) {
+    const target = await resolveMemberByInput(rawTargetId);
+    if (!target) return bad(res, `Target Member ID "${rawTargetId}" not found.`);
+    m = target;
+    regno = Number(target.regno);
+  }
+  const isForOther = regno !== payerRegno;
+
   const eligibility = await evaluateMemberEligibility(m);
   // KYC is not needed to buy a business package; only a complete profile is.
   if (!eligibility.profileComplete) {
-    return bad(res, `Complete your profile before buying a business package: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`, {
-      code: 'PROFILE_INCOMPLETE', ...eligibility,
-    });
+    return bad(
+      res,
+      isForOther
+        ? `Target member (${memberLoginId(m)}) must complete their profile first: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`
+        : `Complete your profile before buying a business package: ${eligibilityMessage({ ...eligibility, kycComplete: true })}.`,
+      { code: 'PROFILE_INCOMPLETE', ...eligibility }
+    );
   }
 
   const type = (await sellableTypes()).find((t) => t.name.toLowerCase() === String(b.businessType || '').trim().toLowerCase());
@@ -374,6 +434,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
       DB,
       `INSERT INTO dbo.commerza_member_package_requests (
          member_regno, member_login, member_name, member_mobile, member_email,
+         purchased_by_regno, purchased_by_login,
          business_type, area, package_id, package_code, package_name, list_price, offer_price, amount,
          duration_days, bonus_days, payment_mode, payment_status,
          prime_level, prime_pincode, prime_category_id, prime_category_name, prime_state_id, prime_state_name, prime_district,
@@ -382,6 +443,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
+         @payerRegno, @payerLogin,
          @type, @area, @pkgId, @pkgCode, @pkgName, @listPrice, @offerPrice, @amount,
          @days, @bonus, @mode, @payStatus,
          @level, @pincode, @cid, @cname, @sid, @sname, @district,
@@ -392,6 +454,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
       {
         regno, login: memberLoginId(m), name: [m.fname, m.lname].filter(Boolean).join(' ').trim(),
         mobile: String(m.mobile || '').trim(), email: String(m.emailid || '').trim(),
+        payerRegno, payerLogin: memberLoginId(payer),
         type: type.name, area: type.area, pkgId: Number(pkg.id), pkgCode: pkg.code || '', pkgName: pkg.name,
         listPrice: Number(pkg.price || 0), offerPrice: pkg.offer_active ? Number(pkg.offer_price) : null, amount,
         days: Number(pkg.duration_days || 365), bonus: Number(pkg.bonus_days || 0),
@@ -431,13 +494,13 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
                used_fund = COALESCE(used_fund, 0) + @amt
            WHERE regno = @regno AND COALESCE(available_fund, 0) >= @amt
            RETURNING available_fund`,
-          { regno, amt: amount }
+          { regno: payerRegno, amt: amount }
         );
         if (!row) return null;
         await t.exec(
           `INSERT INTO tbl_fund_history (regno, type, amount, byuser, date, remark, status, active, generatedby, isverifiedbyadmin, currentbalance, p_type)
            VALUES (@regno, 'Dr', @amt, @regno, NOW(), @remark, 1, 1, 1, 1, @bal, 'BUSINESS PACKAGE')`,
-          { regno, amt: amount, remark: `${type.name} package: ${pkg.name} (request #${reserved.id})`, bal: Number(row.available_fund) }
+          { regno: payerRegno, amt: amount, remark: `${type.name} package: ${pkg.name}${isForOther ? ` for ${memberLoginId(m)}` : ''} (request #${reserved.id})`, bal: Number(row.available_fund) }
         );
         return Number(row.available_fund);
       });
@@ -462,7 +525,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
       ? `${pkg.name} (${type.name}) request sent to admin. Pay ${money(amount)} to admin; the package opens in your partner panel once admin approves it.`
       : `${pkg.name} (${type.name}) bought with your E-Wallet and sent to admin for approval. ${money(amount)} is held and refunded if admin rejects the request.`,
     request: requestOut(reserved),
-    walletBalance: await memberWalletBalance(regno),
+    walletBalance: await memberWalletBalance(payerRegno),
   });
 }));
 
@@ -473,7 +536,7 @@ router.post('/api/member/business-packages/:id/cancel', ...memberGuard, asyncHan
     DB,
     `UPDATE dbo.commerza_member_package_requests
      SET status = 'cancelled', reject_reason = 'Cancelled by member', updated_at = NOW()
-     WHERE id = @id AND member_regno = @regno AND status = 'pending'
+     WHERE id = @id AND (member_regno = @regno OR purchased_by_regno = @regno) AND status = 'pending'
      RETURNING *`,
     { id: posId(req.params.id), regno }
   );
@@ -490,7 +553,7 @@ router.get('/api/member/business-packages/:id/invoice', ...memberGuard, asyncHan
     DB,
     `SELECT i.* FROM dbo.commerza_member_package_requests r
      JOIN dbo.commerza_company_invoices i ON i.id = r.invoice_id
-     WHERE r.id = @id AND r.member_regno = @regno`,
+     WHERE r.id = @id AND (r.member_regno = @regno OR r.purchased_by_regno = @regno)`,
     { id: posId(req.params.id), regno: Number(req.user.plid) }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'No invoice for this package yet' });

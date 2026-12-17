@@ -5234,7 +5234,19 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
   const abpid = parseInt(String(req.params.abpid || 0), 10) || 0;
   const action = String(req.body?.action || '').trim().toLowerCase();
   const remark = String(req.body?.remark || '').trim().slice(0, 250);
-  const memberSharePercent = req.body?.memberSharePercent === undefined ? 50 : Number(req.body.memberSharePercent);
+  const rawAdminPct = req.body?.adminCommissionPercent;
+  const rawMemberPct = req.body?.memberSharePercent;
+  let memberSharePercent = 50;
+  if (rawAdminPct !== undefined && rawAdminPct !== null && rawAdminPct !== '') {
+    const adminPct = Number(rawAdminPct);
+    if (!Number.isFinite(adminPct) || adminPct < 0 || adminPct > 100) {
+      return res.status(400).json({ status: 'false', message: 'Admin Commission % must be between 0 and 100' });
+    }
+    memberSharePercent = Math.round((100 - adminPct) * 100) / 100;
+  } else if (rawMemberPct !== undefined && rawMemberPct !== null && rawMemberPct !== '') {
+    memberSharePercent = Number(rawMemberPct);
+  }
+  const adminCommissionPercent = Math.round((100 - memberSharePercent) * 100) / 100;
 
   if (!abpid) return res.status(400).json({ status: 'false', message: 'Invalid affiliate request id' });
   if (!['approve', 'reject'].includes(action)) return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
@@ -5260,7 +5272,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
       status: action === 'approve' ? 'A' : 'R',
       active: action === 'approve',
       pct: Math.round(memberSharePercent * 100) / 100,
-      remark: action === 'approve' ? (remark || `Approved (${memberSharePercent}% to member)`) : remark,
+      remark: action === 'approve' ? (remark || `Approved (${memberSharePercent}% Member / ${adminCommissionPercent}% Admin)`) : remark,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Affiliate request not found' });
@@ -5268,7 +5280,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
   res.json({
     status: 'true',
     message: action === 'approve'
-      ? `Approved: Shared members get ${memberSharePercent}% of the seller's offered bonus.`
+      ? `Approved: ${memberSharePercent}% to shared member, ${adminCommissionPercent}% Admin commission.`
       : 'Affiliate bonus request rejected.',
   });
 }));
