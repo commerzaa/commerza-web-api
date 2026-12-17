@@ -149,7 +149,25 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS sharer_regno BIGINT;
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS seller_offered_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS admin_share_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_pool_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_paid_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_admin_remainder NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS member_share_percent NUMERIC(5,2) NOT NULL DEFAULT 50;
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS generation_share_percent NUMERIC(5,2) NOT NULL DEFAULT 40;
+    CREATE TABLE IF NOT EXISTS dbo.commerza_share_generation_payouts (
+      id SERIAL PRIMARY KEY,
+      share_point_id INTEGER NOT NULL REFERENCES dbo.commerza_share_points(id) ON DELETE CASCADE,
+      order_id INTEGER NOT NULL REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+      level INT NOT NULL,
+      sharer_regno BIGINT NOT NULL,
+      recipient_regno BIGINT,
+      kind VARCHAR(30) NOT NULL DEFAULT 'generation',
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      status VARCHAR(20) NOT NULL DEFAULT 'credited',
+      note VARCHAR(250) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      UNIQUE (share_point_id, level)
+    );
     DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
                    AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid') THEN
@@ -1547,7 +1565,7 @@ async function _runEnsureCommerzaSchema() {
         'shopping',
         'INSERT INTO dbo.commerza_brands (catid, name, slug) VALUES (@catid, @name, @slug)',
         { catid, name, slug }
-      ).catch(() => {});
+      ).catch(() => { });
     }
   }
 
@@ -1571,7 +1589,7 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.member_master
       ADD COLUMN IF NOT EXISTS customer_since TIMESTAMPTZ;
     `
-  ).catch(() => {});
+  ).catch(() => { });
 
   initialized = true;
 }

@@ -3626,9 +3626,9 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
     await db.exec(
       DB,
       `INSERT INTO dbo.affiliate_bonus_on_product
-         (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent)
+         (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent, generation_share_percent)
        VALUES
-         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, false, @days, 'P', 'Waiting for admin approval', @pmid, 50)`,
+         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, false, @days, 'P', 'Waiting for admin approval', @pmid, 50, 40)`,
       { id: nextId, sprid: prod.sprid, type: bonusType, val: Math.round(bonusValue * 100) / 100, pmid, days: redeemDays }
     );
     abpids.push(nextId);

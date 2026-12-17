@@ -5220,6 +5220,7 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
             UPPER(TRIM(COALESCE(a.status, 'P'))) AS status,
             COALESCE(a.is_active, false) AS is_active,
             COALESCE(a.member_share_percent, 50) AS member_share_percent,
+            COALESCE(a.generation_share_percent, 40) AS generation_share_percent,
             COALESCE(a.remark, '') AS remark,
             a.created_on, a.updated_on,
             mp.producttitle, mp.productcode, COALESCE(sp.actualprice, sp.sellmrp, 0) AS sale_price,
@@ -5242,8 +5243,10 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
       const bType = String(r.bonus_type || 'F').toUpperCase();
       const sellerOfferedPerUnit = bType === 'P' ? Number(((salePrice * bVal) / 100).toFixed(2)) : bVal;
       const pct = Number(r.member_share_percent ?? 50);
+      const genPct = Number(r.generation_share_percent ?? 40);
       const memberPerUnit = Number(((sellerOfferedPerUnit * pct) / 100).toFixed(2));
-      const adminPerUnit = Number(Math.max(0, sellerOfferedPerUnit - memberPerUnit).toFixed(2));
+      const genPerUnit = Number(((sellerOfferedPerUnit * genPct) / 100).toFixed(2));
+      const adminPerUnit = Number(Math.max(0, sellerOfferedPerUnit - memberPerUnit - genPerUnit).toFixed(2));
       return {
         abpid: Number(r.abpid),
         sprid: Number(r.sprid),
@@ -5256,7 +5259,9 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
         bonusValue: bVal,
         sellerOfferedPerUnit,
         memberSharePercent: pct,
+        generationSharePercent: genPct,
         memberPerUnit,
+        genPerUnit,
         adminPerUnit,
         redeemDays: Number(r.redeem_after_days || 0),
         status: r.status,
@@ -5276,17 +5281,25 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
   const remark = String(req.body?.remark || '').trim().slice(0, 250);
   const rawAdminPct = req.body?.adminCommissionPercent;
   const rawMemberPct = req.body?.memberSharePercent;
+  const rawGenPct = req.body?.generationSharePercent;
+  const generationSharePercent = rawGenPct === undefined || rawGenPct === null || rawGenPct === '' ? 40 : Number(rawGenPct);
+  if (action === 'approve' && (!Number.isFinite(generationSharePercent) || generationSharePercent < 0 || generationSharePercent > 100)) {
+    return res.status(400).json({ status: 'false', message: 'Generation Share % must be between 0 and 100' });
+  }
   let memberSharePercent = 50;
-  if (rawAdminPct !== undefined && rawAdminPct !== null && rawAdminPct !== '') {
+  if (rawMemberPct !== undefined && rawMemberPct !== null && rawMemberPct !== '') {
+    memberSharePercent = Number(rawMemberPct);
+  } else if (rawAdminPct !== undefined && rawAdminPct !== null && rawAdminPct !== '') {
     const adminPct = Number(rawAdminPct);
     if (!Number.isFinite(adminPct) || adminPct < 0 || adminPct > 100) {
       return res.status(400).json({ status: 'false', message: 'Admin Commission % must be between 0 and 100' });
     }
-    memberSharePercent = Math.round((100 - adminPct) * 100) / 100;
-  } else if (rawMemberPct !== undefined && rawMemberPct !== null && rawMemberPct !== '') {
-    memberSharePercent = Number(rawMemberPct);
+    memberSharePercent = Math.round((100 - adminPct - generationSharePercent) * 100) / 100;
   }
-  const adminCommissionPercent = Math.round((100 - memberSharePercent) * 100) / 100;
+  if (action === 'approve' && memberSharePercent + generationSharePercent > 100.001) {
+    return res.status(400).json({ status: 'false', message: 'Member Share % + Generation Share % cannot exceed 100%' });
+  }
+  const adminCommissionPercent = Math.round(Math.max(0, 100 - memberSharePercent - generationSharePercent) * 100) / 100;
 
   if (!abpid) return res.status(400).json({ status: 'false', message: 'Invalid affiliate request id' });
   if (!['approve', 'reject'].includes(action)) return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
@@ -5303,6 +5316,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
      SET status = @status,
          is_active = @active,
          member_share_percent = CASE WHEN @active THEN @pct ELSE member_share_percent END,
+         generation_share_percent = CASE WHEN @active THEN @genPct ELSE generation_share_percent END,
          remark = COALESCE(NULLIF(@remark, ''), remark),
          updated_on = NOW()
      WHERE abpid = @id
@@ -5312,7 +5326,8 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
       status: action === 'approve' ? 'A' : 'R',
       active: action === 'approve',
       pct: Math.round(memberSharePercent * 100) / 100,
-      remark: action === 'approve' ? (remark || `Approved (${memberSharePercent}% Member / ${adminCommissionPercent}% Admin)`) : remark,
+      genPct: Math.round(generationSharePercent * 100) / 100,
+      remark: action === 'approve' ? (remark || `Approved (${memberSharePercent}% Member / ${generationSharePercent}% Gen / ${adminCommissionPercent}% Admin)`) : remark,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Affiliate request not found' });
@@ -5320,7 +5335,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
   res.json({
     status: 'true',
     message: action === 'approve'
-      ? `Approved: ${memberSharePercent}% to shared member, ${adminCommissionPercent}% Admin commission.`
+      ? `Approved: ${memberSharePercent}% Member, ${generationSharePercent}% 10-Level Generation, ${adminCommissionPercent}% Admin.`
       : 'Affiliate bonus request rejected.',
   });
 }));
@@ -5376,6 +5391,8 @@ router.get('/api/admin/affiliate-shares', ...guard, asyncHandler(async (req, res
             sp.points_per_unit::float, sp.points::float,
             COALESCE(sp.seller_offered_amount, sp.points)::float AS seller_offered_amount,
             COALESCE(sp.admin_share_amount, 0)::float AS admin_share_amount,
+            COALESCE(sp.generation_pool_amount, 0)::float AS generation_pool_amount,
+            COALESCE(sp.generation_paid_amount, 0)::float AS generation_paid_amount,
             sp.sharer_regno, sp.sharer_pmid, sp.buyer_clid, sp.status, sp.created_at, sp.credited_at,
             o.order_number, o.fulfillment_status, o.payment_status,
             COALESCE(pm.companyname, '') AS shop_name, mp.companyid AS shop_id,

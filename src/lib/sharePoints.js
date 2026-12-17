@@ -128,7 +128,9 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     db.query(DB, 'SELECT sprid, cashback_points FROM dbo.commerza_product_meta WHERE sprid = ANY(@sprids::bigint[])', { sprids }),
     db.query(
       DB,
-      `SELECT DISTINCT ON (sprid) sprid, bonus_type, bonus_value, COALESCE(member_share_percent, 50) AS member_share_percent
+      `SELECT DISTINCT ON (sprid) sprid, bonus_type, bonus_value,
+              COALESCE(member_share_percent, 50) AS member_share_percent,
+              COALESCE(generation_share_percent, 0) AS generation_share_percent
        FROM dbo.affiliate_bonus_on_product
        WHERE sprid = ANY(@sprids::bigint[]) AND UPPER(TRIM(COALESCE(status, ''))) = 'A' AND COALESCE(is_active, false) = true
        ORDER BY sprid, abpid DESC`,
@@ -147,6 +149,7 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     const aff = affBySprid.get(sprid);
     let sellerOfferedTotal = 0;
     let memberPoints = 0;
+    let genPool = 0;
     let perUnit = 0;
 
     if (aff) {
@@ -156,8 +159,10 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
         ? (unitPrice * bVal) / 100
         : bVal;
       const pct = Math.max(0, Math.min(100, Number(aff.member_share_percent ?? 50)));
+      const genPct = Math.max(0, Math.min(100 - pct, Number(aff.generation_share_percent ?? 0)));
       sellerOfferedTotal = Number((offeredPerUnit * qty).toFixed(2));
       memberPoints = Number(((sellerOfferedTotal * pct) / 100).toFixed(2));
+      genPool = Number(((sellerOfferedTotal * genPct) / 100).toFixed(2));
       perUnit = Number((memberPoints / qty).toFixed(2));
     } else {
       perUnit = cpBySprid.get(sprid) || 0;
@@ -166,19 +171,19 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     }
 
     if (memberPoints <= 0 && sellerOfferedTotal <= 0) continue;
-    const adminShare = Number(Math.max(0, sellerOfferedTotal - memberPoints).toFixed(2));
+    const adminShare = Number(Math.max(0, sellerOfferedTotal - memberPoints - genPool).toFixed(2));
     const ref = sharersBySprid.get(sprid);
     await db.exec(DB,
       `INSERT INTO dbo.commerza_share_points
-         (sharer_pmid, sharer_regno, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, seller_offered_amount, admin_share_amount, status)
-       VALUES (@pmid, @regno, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, @sellerOffered, @adminShare, 'pending')
+         (sharer_pmid, sharer_regno, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, seller_offered_amount, admin_share_amount, generation_pool_amount, status)
+       VALUES (@pmid, @regno, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, @sellerOffered, @adminShare, @genPool, 'pending')
        ON CONFLICT (order_id, sprid) DO NOTHING`,
       {
         pmid: ref.kind === 'partner' ? ref.id : null,
         regno: ref.kind === 'member' ? ref.id : null,
         buyer: buyerClid || null, orderId, sprid,
         title: String(it.name || it.title || '').slice(0, 300), qty, perUnit, points: memberPoints,
-        sellerOffered: sellerOfferedTotal, adminShare,
+        sellerOffered: sellerOfferedTotal, adminShare, genPool,
       });
     total += memberPoints;
   }
@@ -205,32 +210,130 @@ async function settleOrderSharePoints(orderId) {
   const creditedRows = await db.query(DB,
     `UPDATE dbo.commerza_share_points SET status = 'credited', credited_at = NOW()
       WHERE order_id = @id AND status = 'pending'
-      RETURNING id, sharer_regno, points, product_title`,
+      RETURNING id, sharer_regno, points, seller_offered_amount, generation_pool_amount, product_title`,
     { id: order.id });
 
   for (const row of creditedRows) {
     const regno = Number(row.sharer_regno || 0);
     const amt = Number(row.points || 0);
-    if (!regno || !(amt > 0)) continue;
-    await db.tx('affiliate', async (t) => {
-      const n = await t.exec(
-        `UPDATE dbo.member_performance
-            SET referralincome = COALESCE(referralincome, 0) + @amt,
-                availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @amt,
-                totalincome = COALESCE(totalincome, 0) + @amt,
-                currentincome = COALESCE(currentincome, 0) + @amt
-          WHERE regno = @r`,
-        { r: regno, amt }
-      );
-      if (!n) {
-        await t.exec(
-          `INSERT INTO dbo.member_performance
-             (regno, referralincome, availablecommissionwallet, totalincome, currentincome)
-           VALUES (@r, @amt, @amt, @amt, @amt)`,
+    if (regno && amt > 0) {
+      await db.tx('affiliate', async (t) => {
+        const n = await t.exec(
+          `UPDATE dbo.member_performance
+              SET referralincome = COALESCE(referralincome, 0) + @amt,
+                  availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @amt,
+                  totalincome = COALESCE(totalincome, 0) + @amt,
+                  currentincome = COALESCE(currentincome, 0) + @amt
+            WHERE regno = @r`,
           { r: regno, amt }
         );
+        if (!n) {
+          await t.exec(
+            `INSERT INTO dbo.member_performance
+               (regno, referralincome, availablecommissionwallet, totalincome, currentincome)
+             VALUES (@r, @amt, @amt, @amt, @amt)`,
+            { r: regno, amt }
+          );
+        }
+      }).catch((e) => console.error('[share-points] member wallet credit failed', regno, e.message));
+    }
+
+    // 10-Level Generation Income along the 10-Wide Generation Tree above the sharer (pool / 10 per level)
+    const genPool = Number(row.generation_pool_amount || 0);
+    const sellerOffered = Number(row.seller_offered_amount || 0);
+    if (regno && genPool > 0) {
+      try {
+        const perLevel = Math.round((genPool / 10) * 100) / 100;
+        const parents = perLevel > 0 ? await require('./generationTree').getGenerationUplineParents(regno, 10) : [];
+        let paidTotal = 0;
+        const opid = `PS-${row.id}`;
+        const commPer = sellerOffered > 0 ? Math.round((perLevel / sellerOffered) * 10000) / 100 : 0;
+
+        for (const parent of parents) {
+          await db.tx('affiliate', async (t) => {
+            await t.exec("SELECT pg_advisory_xact_lock(hashtext('level_income_liid'))");
+            if (await t.scalar('SELECT 1 FROM dbo.level_income WHERE opid = @opid AND level = @level LIMIT 1', { opid, level: parent.level })) return;
+            const sharer = await t.queryOne(
+              "SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS login FROM member_master WHERE regno = @r",
+              { r: regno }
+            );
+            const pMem = await t.queryOne(
+              "SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS login FROM member_master WHERE regno = @r",
+              { r: parent.regno }
+            );
+            const updated = await t.exec(
+              `UPDATE member_performance
+               SET levelincome = COALESCE(levelincome, 0) + @c,
+                   availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @c,
+                   totalincome = COALESCE(totalincome, 0) + @c,
+                   currentincome = COALESCE(currentincome, 0) + @c
+               WHERE regno = @r`,
+              { r: parent.regno, c: perLevel }
+            );
+            if (!updated) {
+              await t.exec(
+                `INSERT INTO member_performance (regno, levelincome, availablecommissionwallet, totalincome, currentincome)
+                 VALUES (@r, @c, @c, @c, @c)`,
+                { r: parent.regno, c: perLevel }
+              );
+            }
+            const liid = Number(await t.scalar('SELECT COALESCE(MAX(liid), 0) + 1 FROM dbo.level_income'));
+            await t.exec(
+              `INSERT INTO dbo.level_income
+                 (liid, opid, fromid, toid, amount, income, level, type, date, remark, payid, status, active, isskip,
+                  kit_price, comm_per, tds_amt, tds_per, admin_amt, admin_per, member_active, tds_section_id, levelincometype, ishold, kid)
+               VALUES
+                 (@liid, @opid, @from, @to, @amt, @c, @level, 'Product Share Generation', NOW(), @remark, 0, true, true, false,
+                  @amt, @per, 0, 0, 0, 0, 1, 0, 1, 0, 0)`,
+              {
+                liid, opid,
+                from: String(sharer?.login || '').slice(0, 30),
+                to: String(pMem?.login || '').slice(0, 30),
+                amt: sellerOffered, c: perLevel, level: parent.level, per: commPer,
+                remark: `Share Gen L${parent.level}: ${row.product_title}`.slice(0, 75),
+              }
+            );
+          });
+          await db.exec(
+            DB,
+            `INSERT INTO dbo.commerza_share_generation_payouts
+               (share_point_id, order_id, level, sharer_regno, recipient_regno, kind, amount, status, note)
+             VALUES (@spId, @orderId, @level, @sharer, @rec, 'generation', @amt, 'credited', @note)
+             ON CONFLICT (share_point_id, level) DO NOTHING`,
+            {
+              spId: row.id, orderId: order.id, level: parent.level,
+              sharer: regno, rec: parent.regno, amt: perLevel,
+              note: `Product Share Gen Level ${parent.level} (1/10 of pool)`,
+            }
+          );
+          paidTotal = Number((paidTotal + perLevel).toFixed(2));
+        }
+
+        const remainder = Number(Math.max(0, genPool - paidTotal).toFixed(2));
+        if (remainder > 0) {
+          await db.exec(
+            DB,
+            `INSERT INTO dbo.commerza_share_generation_payouts
+               (share_point_id, order_id, level, sharer_regno, recipient_regno, kind, amount, status, note)
+             VALUES (@spId, @orderId, 99, @sharer, NULL, 'admin_pool', @amt, 'credited', @note)
+             ON CONFLICT (share_point_id, level) DO NOTHING`,
+            {
+              spId: row.id, orderId: order.id, sharer: regno, amt: remainder,
+              note: `Unallocated share generation (${parents.length}/10 parents paid)`,
+            }
+          );
+        }
+        await db.exec(
+          DB,
+          `UPDATE dbo.commerza_share_points
+           SET generation_paid_amount = @paid, generation_admin_remainder = @rem
+           WHERE id = @id`,
+          { id: row.id, paid: paidTotal, rem: remainder }
+        );
+      } catch (e) {
+        console.error('[share-points] generation payout failed for share_point_id', row.id, e?.message);
       }
-    }).catch((e) => console.error('[share-points] member wallet credit failed', regno, e.message));
+    }
   }
 }
 
