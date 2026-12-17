@@ -324,13 +324,14 @@ router.post('/api/GenerationSystem', auth, asyncHandler(async (req, res) => {
 
 // auth
 router.post('/api/GenSystemGettreeview', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_creategernationtree_level', I(req.p.RegNo) ?? 0, '', 5);
+  const regNo = I(req.p.RegNo) ?? Number(req.user?.plid || 0);
+  const data = await require('../lib/generationTree').getGenerationTreeView(regNo, 2);
   res.json([{ status: 'true', message: 'success', data }]);
 }));
 
 // auth
 router.post('/api/GenSystemGetUserdetails', auth, asyncHandler(async (req, res) => {
-  const data = await tree('usp_creategernationtree_level', 0, S(req.p.username) ?? '', 4);
+  const data = await require('../lib/generationTree').searchGenerationTree(S(req.p.username) ?? '');
   res.json([{ status: 'true', message: 'success', data }]);
 }));
 
