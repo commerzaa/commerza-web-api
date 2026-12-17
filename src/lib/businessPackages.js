@@ -84,6 +84,9 @@ function ensureBusinessPackageSchema() {
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(40) NOT NULL DEFAULT '';
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS purchased_by_regno BIGINT;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS purchased_by_login VARCHAR(60) NOT NULL DEFAULT '';
+      -- HSN / SAC and GST rate of the package at purchase (printed on the tax invoice at approval).
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(8);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2);
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -137,6 +140,8 @@ function requestOut(row) {
     franchiseId: row.franchise_id == null ? 0 : Number(row.franchise_id),
     invoiceId: row.invoice_id == null ? 0 : Number(row.invoice_id),
     invoiceNumber: row.invoice_number || '',
+    hsnCode: row.hsn_code || '',
+    gstRate: row.gst_rate == null ? null : Number(row.gst_rate),
     purchasedByRegno: row.purchased_by_regno == null ? 0 : Number(row.purchased_by_regno),
     purchasedByLogin: row.purchased_by_login || '',
     directMemberRegno: row.direct_member_regno == null ? 0 : Number(row.direct_member_regno),

@@ -183,6 +183,9 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS generation_commission_value NUMERIC(12,2);
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS buyer_cashback_type VARCHAR(10);
       ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS buyer_cashback_value NUMERIC(12,2);
+      -- HSN / SAC code (mandatory on Package Plans, NULL until admin sets it) and GST rate (src/lib/packageTax.js); prices include GST.
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(8);
+      ALTER TABLE dbo.commerza_prime_packages ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2) NOT NULL DEFAULT 18;
       INSERT INTO dbo.commerza_prime_packages (code, name, description, price, duration_days, sort_order) VALUES
         ('PRIME-ANNUAL', 'Prime Seller Annual', 'Annual Prime Seller access with state-level meeting access.', 4999, 365, 1),
         ('PRIME-PLUS-ANNUAL', 'Prime Plus Annual', 'Annual Prime Plus access with meeting access across India.', 9999, 365, 2)
