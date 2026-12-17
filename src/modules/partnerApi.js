@@ -230,7 +230,8 @@ async function getPartnerSubscriptionState(pmid) {
     kycStatus,
     kycRemark,
     shopCompleted,
-    canAddProducts: Boolean(effectivePlan && kycApproved && shopCompleted),
+    // KYC approval is not needed to add products or run the shop (cashback features still check it).
+    canAddProducts: Boolean(effectivePlan && shopCompleted),
     activeSubscription: effectivePlan || null,
     latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
@@ -242,17 +243,7 @@ async function getPartnerSubscriptionState(pmid) {
 const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
   const pmid = Number(req.user.pmid);
   const state = await getPartnerSubscriptionState(pmid);
-  if (!state.kycApproved) {
-    return res.status(403).json({
-      status: 'false',
-      code: 'KYC_REQUIRED',
-      kycStatus: state.kycStatus,
-      kycRemark: state.kycRemark,
-      message: state.kycStatus === 'REJECTED'
-        ? `Your KYC was rejected (${state.kycRemark || 'see remark'}). Please update your KYC details in Profile & KYC.`
-        : 'Admin KYC approval is required before adding products. Please submit your KYC in Profile & KYC and wait for Admin approval.',
-    });
-  }
+  // No KYC check here: products, orders, coupons and delivery settings work without Admin KYC approval.
   if (!state.shopCompleted) {
     return res.status(403).json({
       status: 'false',
