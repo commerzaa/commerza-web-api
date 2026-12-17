@@ -947,6 +947,7 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
   const durationDays = Number(b.durationDays ?? 365);
   const bonusDays = Number(b.bonusDays ?? 0);
   const sortOrder = Number(b.sortOrder ?? 0);
+  const maxProducts = Number(b.maxProducts);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
   const referral = readPackageCommissions(b);
@@ -960,6 +961,7 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
     Number.isFinite(price) && price >= 0 && price <= 10000000 ? null : 'Package price must be between 0 and 10000000',
     Number.isInteger(durationDays) && durationDays >= 1 && durationDays <= 3650 ? null : 'Duration must be between 1 and 3650 days',
     Number.isInteger(bonusDays) && bonusDays >= 0 && bonusDays <= 3650 ? null : 'Bonus days must be between 0 and 3650',
+    Number.isInteger(maxProducts) && maxProducts >= 1 && maxProducts <= 100000 ? null : 'Maximum products is required (1 to 100000)',
     offer.error || null,
   ]);
   if (error) return bad(res, error);
@@ -968,16 +970,16 @@ router.post('/api/admin/prime-packages', ...adminGuard, asyncHandler(async (req,
        code, name, description, price, duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
        features_json, sort_order, is_active, referral_commission_type, referral_commission_value,
        generation_commission_type, generation_commission_value, buyer_cashback_type, buyer_cashback_value,
-       hsn_code, gst_rate
+       hsn_code, gst_rate, max_products
      ) VALUES (
        @code, @name, @description, @price, @days, @bonus, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @features::jsonb, @sort, @active, @refType, @refValue,
-       @genType, @genValue, @cbType, @cbValue, @hsn, @gst
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst, @maxProducts
      ) RETURNING *`,
     {
-      hsn: tax.hsnCode, gst: tax.gstRate,
+      hsn: tax.hsnCode, gst: tax.gstRate, maxProducts,
       code, name, description, price, days: durationDays, bonus: bonusDays,
       offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), sort: Number.isInteger(sortOrder) ? sortOrder : 0, active: b.isActive !== false,
@@ -1001,6 +1003,7 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
   const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
   const features = Array.isArray(b.features) ? JSON.stringify(b.features.map((feature) => String(feature).trim()).filter(Boolean)) : null;
   const sortOrder = b.sortOrder === undefined ? null : Number(b.sortOrder);
+  const maxProducts = b.maxProducts === undefined ? null : Number(b.maxProducts);
   const current = await db.queryOne(
     DB,
     `SELECT price, offer_price, referral_commission_type, referral_commission_value,
@@ -1029,6 +1032,8 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
     price !== null && (!Number.isFinite(price) || price < 0 || price > 10000000) ? 'Package price must be between 0 and 10000000' : null,
     durationDays !== null && (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 3650) ? 'Duration must be between 1 and 3650 days' : null,
     bonusDays !== null && (!Number.isInteger(bonusDays) || bonusDays < 0 || bonusDays > 3650) ? 'Bonus days must be between 0 and 3650' : null,
+    maxProducts !== null && !(Number.isInteger(maxProducts) && maxProducts >= 1 && maxProducts <= 100000)
+      ? 'Maximum products is required (1 to 100000)' : null,
   ]);
   if (error) return bad(res, error);
   const row = await db.queryOne(DB,
@@ -1040,6 +1045,7 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
          offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
          offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          features_json = COALESCE(@features::jsonb, features_json), sort_order = COALESCE(@sort, sort_order),
+         max_products = COALESCE(@maxProducts::int, max_products),
          is_active = COALESCE(@active, is_active), updated_at = NOW(),
          referral_commission_type = COALESCE(referral_commission_type, @refType),
          referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END,
@@ -1054,7 +1060,7 @@ router.put('/api/admin/prime-packages/:id', ...adminGuard, asyncHandler(async (r
       hsn: tax.hsnCode, gst: tax.gstRate,
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
       offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
-      features, sort: Number.isInteger(sortOrder) ? sortOrder : null, active: b.isActive === undefined ? null : Boolean(b.isActive),
+      features, maxProducts, sort: Number.isInteger(sortOrder) ? sortOrder : null, active: b.isActive === undefined ? null : Boolean(b.isActive),
       refType: referral.type ?? null, refValue: referral.value ?? null,
       genChanged: referral.generationType !== undefined,
       genType: referral.generationType ?? null, genValue: referral.generationValue ?? null,

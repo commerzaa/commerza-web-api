@@ -159,8 +159,9 @@ async function getPartnerSubscriptionState(pmid) {
   if (!active && !memberPackage) {
     const primeApp = await getPartnerPrimeApplication(pmid).catch(() => null);
     if (primeApp?.status === 'approved' && (!primeApp.expiresAt || new Date(primeApp.expiresAt) > new Date())) {
+      // Prime packages live in commerza_prime_packages (their own "Maximum products" from Package Plans).
       const pkg = primeApp.packageId
-        ? await db.queryOne(DB, 'SELECT code, name, max_products FROM commerza_packages WHERE id = @id LIMIT 1', { id: primeApp.packageId }).catch(() => null)
+        ? await db.queryOne(DB, 'SELECT code, name, max_products FROM dbo.commerza_prime_packages WHERE id = @id LIMIT 1', { id: primeApp.packageId }).catch(() => null)
         : null;
       primePlan = {
         source: 'prime_seller',
@@ -172,6 +173,37 @@ async function getPartnerSubscriptionState(pmid) {
         local_delivery_allowed: true,
         shiprocket_allowed: true,
         expires_at: primeApp.expiresAt,
+        status: 'approved',
+      };
+    }
+  }
+
+  // An approved, active Town Franchise opens the shop too, with its package's "Maximum products".
+  let franchisePlan = null;
+  if (!active && !memberPackage && !primePlan) {
+    const regno = await memberRegnoForPartner(pmid).catch(() => 0);
+    const fr = regno ? await db.queryOne(
+      DB,
+      `SELECT f.package_id, f.expires_at, p.code, p.name, p.max_products
+       FROM dbo.commerza_franchises f
+       LEFT JOIN dbo.commerza_franchise_packages p ON p.id = f.package_id
+       WHERE f.member_regno = @regno
+         AND f.approval_status = 'approved' AND upper(COALESCE(f.status, '')) = 'ACTIVE'
+         AND (f.expires_at IS NULL OR f.expires_at > NOW())
+       ORDER BY f.id DESC LIMIT 1`,
+      { regno: Number(regno) }
+    ).catch(() => null) : null;
+    if (fr) {
+      franchisePlan = {
+        source: 'town_franchise',
+        package_id: fr.package_id == null ? null : Number(fr.package_id),
+        package_type: 'Town Franchise',
+        package_code: fr.code || 'FRANCHISE',
+        package_name: fr.name || 'Town Franchise',
+        max_products: Number(fr.max_products || 0) || 25,
+        local_delivery_allowed: true,
+        shiprocket_allowed: true,
+        expires_at: fr.expires_at || null,
         status: 'approved',
       };
     }
@@ -246,7 +278,7 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
-  const effectivePlan = active || memberPackage || primePlan;
+  const effectivePlan = active || memberPackage || primePlan || franchisePlan;
   const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
   return {
     kycApproved,

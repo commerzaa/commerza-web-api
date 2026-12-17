@@ -218,6 +218,21 @@ router.get('/api/admin/stats', ...guard, asyncHandler(async (_req, res) => {
 }));
 
 // ---- Package Plans & Payment Verification --------------------------------------------------
+/**
+ * GST rate for an HSN / SAC code on Package Plans: the form fills the GST rate as the admin types the code.
+ * SAC codes (99xxxx, services such as packages) are 18 %; goods codes use the product HSN table (src/lib/gstRates.js).
+ */
+router.get('/api/admin/gst', ...guard, asyncHandler(async (req, res) => {
+  const code = String(req.query.hsn || '').replace(/[\s.-]/g, '');
+  if (!/^\d{4,8}$/.test(code)) return res.status(400).json({ status: 'false', message: 'HSN / SAC code must be 4 to 8 digits' });
+  if (code.startsWith('99')) {
+    return res.json({ status: 'true', hsn: code, rate: 18, description: 'Services (SAC)', slab: null });
+  }
+  const out = require('../lib/gstRates').gstForHsn(code, req.query.price);
+  if (out.error) return res.status(400).json({ status: 'false', message: out.error });
+  res.json({ status: 'true', ...out });
+}));
+
 router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
@@ -3639,6 +3654,7 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
   const durationDays = Number(b.durationDays ?? 365);
   const bonusDays = Number(b.bonusDays ?? 0);
   const commissionRate = Number(b.commissionRate ?? 10);
+  const maxProducts = Number(b.maxProducts);
   const features = Array.isArray(b.features) ? b.features.map((feature) => String(feature).trim()).filter(Boolean) : [];
   const offer = resolveOfferChange(b, price);
   const referral = readPackageCommissions(b);
@@ -3653,6 +3669,7 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
     checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }),
     Number.isInteger(bonusDays) ? null : 'Bonus days must be a whole number',
     checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }),
+    Number.isInteger(maxProducts) && maxProducts >= 1 && maxProducts <= 100000 ? null : 'Maximum products is required (1 to 100000)',
     offer.error || null,
     referral.error || null,
   ]);
@@ -3664,15 +3681,15 @@ router.post('/api/admin/franchise-packages', ...guard, asyncHandler(async (req, 
         features_json, commission_rate, quick_delivery_included, description, is_active,
         referral_commission_type, referral_commission_value,
         generation_commission_type, generation_commission_value,
-        buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate)
+        buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate, max_products)
      VALUES (@code, @name, @price, @days, @bonus, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @features::jsonb, @commission, @quick, @description, @active, @refType, @refValue,
-       @genType, @genValue, @cbType, @cbValue, @hsn, @gst)
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst, @maxProducts)
      RETURNING *`,
     {
-      hsn: tax.hsnCode, gst: tax.gstRate,
+      hsn: tax.hsnCode, gst: tax.gstRate, maxProducts,
       code, name, price, days: durationDays, bonus: bonusDays, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
       features: JSON.stringify(features), commission: commissionRate,
       quick: Boolean(b.quickDeliveryIncluded), description, active: b.isActive !== false,
@@ -3696,6 +3713,7 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
   const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
   const features = Array.isArray(b.features) ? JSON.stringify(b.features.map((feature) => String(feature).trim()).filter(Boolean)) : null;
   const commissionRate = b.commissionRate === undefined ? null : Number(b.commissionRate);
+  const maxProducts = b.maxProducts === undefined ? null : Number(b.maxProducts);
   const current = await db.queryOne(
     DB,
     `SELECT price, offer_price, referral_commission_type, referral_commission_value,
@@ -3726,6 +3744,8 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
     bonusDays !== null ? checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }) : null,
     bonusDays !== null && !Number.isInteger(bonusDays) ? 'Bonus days must be a whole number' : null,
     commissionRate !== null ? checkNumber(commissionRate, 'Commission rate', { required: true, min: 0, max: 50 }) : null,
+    maxProducts !== null && !(Number.isInteger(maxProducts) && maxProducts >= 1 && maxProducts <= 100000)
+      ? 'Maximum products is required (1 to 100000)' : null,
   ]);
   if (error) return res.status(400).json({ status: 'false', message: error });
   const row = await db.queryOne(
@@ -3741,6 +3761,7 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
          features_json = COALESCE(@features::jsonb, features_json),
          commission_rate = COALESCE(@commission, commission_rate),
          quick_delivery_included = COALESCE(@quick, quick_delivery_included),
+         max_products = COALESCE(@maxProducts::int, max_products),
          is_active = COALESCE(@active, is_active),
          referral_commission_type = COALESCE(referral_commission_type, @refType),
          referral_commission_value = CASE WHEN referral_commission_type IS NULL THEN @refValue ELSE referral_commission_value END,
@@ -3755,7 +3776,7 @@ router.put('/api/admin/franchise-packages/:id', ...guard, asyncHandler(async (re
       hsn: tax.hsnCode, gst: tax.gstRate,
       id, code, name, description, price, days: durationDays, bonus: bonusDays,
       offerChanged: offer.changed, offerPrice: offer.offerPrice, offerDays: offer.offerDays,
-      features, commission: commissionRate,
+      features, commission: commissionRate, maxProducts,
       quick: b.quickDeliveryIncluded === undefined ? null : Boolean(b.quickDeliveryIncluded),
       active: b.isActive === undefined ? null : Boolean(b.isActive),
       refType: referral.type ?? null, refValue: referral.value ?? null,
