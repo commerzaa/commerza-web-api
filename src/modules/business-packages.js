@@ -634,6 +634,8 @@ router.get('/api/partner/my-packages', ...partnerGuard, asyncHandler(async (req,
   res.json({
     status: 'true',
     requests: own,
+    // Every package of the member (all shop types): the Invoice / Package downloads cover them all.
+    allRequests: requests,
     franchise: fr ? { active: franchiseActive, code: fr.code, name: fr.name, expiresAt: fr.expires_at || null } : null,
     registeredType: reg ? { id: reg.type_id == null ? null : Number(reg.type_id), name: reg.business_type, area: reg.area || 'partner' } : null,
     // Partner panel menus admin enabled for this shop type (Partner Menu Access). null = no recorded type: show all.
