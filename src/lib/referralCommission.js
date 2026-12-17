@@ -291,29 +291,9 @@ async function creditMemberGenerationLevel({ opid, buyerRegno, parentRegno, leve
   });
 }
 
-/** Walks up to maxLevels (10) parents above buyerRegno via introregno / sponserid. */
+/** Walks up to maxLevels (10) parents above buyerRegno along the 10-wide Generation Tree. */
 async function findUplineParents(buyerRegno, maxLevels = 10) {
-  const parents = [];
-  const visited = new Set([Number(buyerRegno)]);
-  let current = Number(buyerRegno);
-  for (let level = 1; level <= maxLevels; level += 1) {
-    if (!current) break;
-    const row = await db.queryOne(
-      'affiliate',
-      `SELECT COALESCE(NULLIF(mm.introregno, 0), sp.regno, 0) AS parent_regno
-       FROM member_master mm
-       LEFT JOIN member_master sp ON COALESCE(mm.introregno, 0) = 0 AND COALESCE(mm.sponserid, '') <> ''
-                                 AND lower(sp.loginid) = lower(mm.sponserid)
-       WHERE mm.regno = @r LIMIT 1`,
-      { r: current }
-    );
-    const parentRegno = Number(row?.parent_regno || 0);
-    if (!parentRegno || visited.has(parentRegno)) break;
-    visited.add(parentRegno);
-    parents.push({ level, regno: parentRegno });
-    current = parentRegno;
-  }
-  return parents;
+  return require('./generationTree').getGenerationUplineParents(buyerRegno, maxLevels);
 }
 
 /** Credits buyer self cashback / share to their linked shopping customer wallet (idempotent by traceno). */

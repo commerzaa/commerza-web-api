@@ -421,6 +421,9 @@ router.post('/api/CustomerSignUp', verifyLimiter, asyncHandler(async (req, res) 
   const regno = Number(parts[1]);
   const memberLoginId = str(parts[2]);
   await markMemberAsCustomer(regno);
+  require('../lib/generationTree').placeMemberInGenerationTree(regno).catch((e) =>
+    console.error('[generationTree] place on signup failed:', e?.message)
+  );
   const linked = await ensureShoppingCustomerForMember(regno, { ip });
   if (!linked) return fail(res, 'Could not link member customer profile.');
 
