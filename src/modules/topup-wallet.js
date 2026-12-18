@@ -5,9 +5,11 @@
  *         TopupWalletBalance, TransferTopupWallet (7)
  */
 const express = require('express');
+const path = require('path');
 const multer = require('multer');
 const { query, queryOne, scalar, procOne, proc } = require('../db');
 const config = require('../config');
+const storage = require('../lib/storage');
 const { auth } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { mapRows, netDate } = require('../utils/shape');
@@ -282,10 +284,18 @@ router.post('/api/TopupRequest', auth, upload.any(), h(async (req, res) => {
     try {
       RegNo = (await scalar('affiliate', 'select regno from member_master where regno = @plid limit 1', { plid: Plid })) || 0;
       if (ChallanImage !== '') {
-        FullUrlWithFolder = `${req.protocol}://${req.get('host')}/Challen_Image/`;
-        ImageName = await UtilityClass.ImageUploadMasterMethod(ChallanImage, '../Challen_Image', '../Challen_Image',
-          UtilityClass.ImageMode ? UtilityClass.ImageMode.Both : 2, String(RegNo));
-        FullUrlWithFolder += ImageName;
+        ImageName = await UtilityClass.ImageUploadMasterMethod(
+          ChallanImage,
+          'Challen_Image',
+          'Challen_Image',
+          UtilityClass.ImageMode ? UtilityClass.ImageMode.Both : 2,
+          String(RegNo)
+        );
+        if (ImageName) {
+          const savedPath = path.join(config.uploadDir, 'Challen_Image', ImageName);
+          await storage.putFile(savedPath).catch((err) => console.error('[topup-wallet] S3 upload failed:', err.message));
+          FullUrlWithFolder = `/uploads/Challen_Image/${ImageName}`;
+        }
       }
       let out = '';
       // Insert Pending deposit request only — wallet is credited after Admin approval.

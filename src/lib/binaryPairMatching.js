@@ -306,17 +306,19 @@ async function runDailyPairSettlement(targetDate = null) {
         ? `Daily settlement (${pairDate}): ${pairsMatched} pair(s) @ ₹${PAIR_MATCH_RATE}${flushedPairs ? ` (${flushedPairs} flushed >25 cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
         : `Daily settlement (${pairDate}): No pair match; Carry L:${closingLeft} R:${closingRight}`;
 
+      const dateKey = Number(String(pairDate).replace(/-/g, '')) || 0;
       await t.exec(
         `INSERT INTO dbo.commerza_binary_pair_history
            (regno, loginid, pair_date, trigger_source, trigger_purchase_id, trigger_member_regno, trigger_member_loginid,
             trigger_side, opening_left, opening_right, added_left, added_right, total_left, total_right,
             pairs_matched, flushed_pairs, pair_rate, pair_income, closing_left_carry, closing_right_carry, paired_members_json, status, note)
          VALUES
-           (@r, @loginid, @d::date, 'daily_settlement', @r, @r, 'DAILY',
+           (@r, @loginid, @d::date, 'daily_settlement', @dateKey, @r, 'DAILY',
             '-', @openL, @openR, @addL, @addR, @totL, @totR,
             @pairs, @flushed, @rate, @income, @closeL, @closeR, @pairedMembers::jsonb, @status, @note)`,
         {
           r: regno,
+          dateKey,
           loginid: node.loginid || '',
           d: pairDate,
           openL: openingLeft,

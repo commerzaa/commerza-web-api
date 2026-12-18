@@ -105,14 +105,32 @@ function featureOfType(type) {
   return 'shop';
 }
 
+function defaultCanAddProducts(type) {
+  const low = String(type?.name || '').trim().toLowerCase();
+  return !['professional', 'service', 'services'].includes(low);
+}
+
+/** Whether a package type is allowed to list/add products. Stored in menu_keys.canAddProducts when overridden. */
+function typeAllowsProducts(type) {
+  if (!type) return true;
+  if (typeof type.can_add_products === 'boolean') return type.can_add_products;
+  const parsed = parseStored(type.menu_keys);
+  if (parsed && typeof parsed.canAddProducts === 'boolean') return parsed.canAddProducts;
+  return defaultCanAddProducts(type);
+}
+
 /**
- * Defaults = shared groups + the type's own feature groups. Every type except Professional / Service has a
- * "Maximum products" limit on its packages, so it also gets the shop menus (Product Management, Orders); they show
- * Locked until a package of that type is approved and active.
+ * Defaults = shared groups + the type's own feature groups. Types with product permission also get
+ * Product Management & Orders; Professional / Service (or types with canAddProducts = false) do not.
  */
 function defaultMenuKeys(type) {
   const feature = featureOfType(type);
-  const own = feature === 'service' ? ['service'] : feature === 'shop' ? ['shop'] : [feature, 'shop'];
+  const canProducts = typeAllowsProducts(type);
+  const own = feature === 'service'
+    ? ['service']
+    : feature === 'shop'
+      ? (canProducts ? ['shop'] : [])
+      : (canProducts ? [feature, 'shop'] : [feature]);
   const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
   if (isSeller || feature === 'service') own.push('seller');
   return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
@@ -121,15 +139,19 @@ function defaultMenuKeys(type) {
 function parseStored(value) {
   if (!value) return null;
   const v = typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return null; } })() : value;
-  if (!v || !Array.isArray(v.enabled)) return null;
-  return { enabled: v.enabled.map(String), seen: Array.isArray(v.seen) ? v.seen.map(String) : ALL_KEYS };
+  if (!v || typeof v !== 'object') return null;
+  return {
+    enabled: Array.isArray(v.enabled) ? v.enabled.map(String) : null,
+    seen: Array.isArray(v.seen) ? v.seen.map(String) : ALL_KEYS,
+    canAddProducts: typeof v.canAddProducts === 'boolean' ? v.canAddProducts : undefined,
+  };
 }
 
 /** Menu keys a shop of this type sees, in catalogue order. `type` is a commerza_package_types row. */
 function resolveMenuKeys(type) {
   const defaults = defaultMenuKeys(type);
   const stored = parseStored(type.menu_keys);
-  if (!stored) return defaults;
+  if (!stored || !stored.enabled) return defaults;
   const on = new Set(stored.enabled);
   const seen = new Set(stored.seen);
   return ALL_KEYS.filter((k) => REQUIRED_KEYS.includes(k) || on.has(k) || (!seen.has(k) && defaults.includes(k)));
@@ -139,15 +161,27 @@ function resolveMenuKeys(type) {
  * Validates admin input. Returns { value } to store (null = back to defaults) or { error }.
  * Saving exactly the defaults stores NULL, so the type keeps following future catalogue defaults.
  */
-function menuKeysForStorage(type, input) {
-  if (input === null) return { value: null };
+function menuKeysForStorage(type, input, canAddProductsOverride = undefined) {
+  const existing = parseStored(type.menu_keys);
+  const nextCanAdd = typeof canAddProductsOverride === 'boolean' ? canAddProductsOverride : existing?.canAddProducts;
+  if (input === null) {
+    if (typeof nextCanAdd === 'boolean' && nextCanAdd !== defaultCanAddProducts(type)) {
+      return { value: { enabled: defaultMenuKeys({ ...type, menu_keys: { canAddProducts: nextCanAdd } }), seen: ALL_KEYS, canAddProducts: nextCanAdd } };
+    }
+    return { value: null };
+  }
   if (!Array.isArray(input)) return { error: 'menuKeys must be a list of menu keys, or null to use the defaults' };
   const unknown = input.filter((k) => !ALL_KEYS.includes(String(k)));
   if (unknown.length) return { error: `Unknown menu: ${unknown.join(', ')}` };
   const enabled = ALL_KEYS.filter((k) => REQUIRED_KEYS.includes(k) || input.map(String).includes(k));
-  const defaults = defaultMenuKeys(type);
+  const defaults = defaultMenuKeys({ ...type, menu_keys: typeof nextCanAdd === 'boolean' ? { canAddProducts: nextCanAdd } : null });
   const same = enabled.length === defaults.length && enabled.every((k) => defaults.includes(k));
-  return { value: same ? null : { enabled, seen: ALL_KEYS } };
+  const hasCanAddOverride = typeof nextCanAdd === 'boolean' && nextCanAdd !== defaultCanAddProducts(type);
+  return {
+    value: same && !hasCanAddOverride
+      ? null
+      : { enabled, seen: ALL_KEYS, ...(typeof nextCanAdd === 'boolean' ? { canAddProducts: nextCanAdd } : {}) },
+  };
 }
 
 /** Catalogue for the admin screen (labels and grouping live here, not in each client). */
@@ -162,5 +196,5 @@ function menuCatalogue() {
 
 module.exports = {
   PARTNER_MENU_GROUPS, ALL_KEYS, REQUIRED_KEYS,
-  featureOfType, defaultMenuKeys, resolveMenuKeys, menuKeysForStorage, menuCatalogue,
+  featureOfType, defaultCanAddProducts, typeAllowsProducts, defaultMenuKeys, resolveMenuKeys, menuKeysForStorage, menuCatalogue,
 };
