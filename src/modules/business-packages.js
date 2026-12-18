@@ -112,7 +112,8 @@ function packageOut(p, area) {
     durationDays: Number(p.duration_days || 365),
     bonusDays: Number(p.bonus_days || 0),
     features: Array.isArray(p.features_json) ? p.features_json : [],
-    maxProducts: area === 'partner' ? Number(p.max_products || 0) : null,
+    // Prime Seller and Town Franchise packages have a product limit too (it opens their shop).
+    maxProducts: p.max_products == null ? null : Number(p.max_products || 0),
     referralCommissionType: p.referral_commission_type || null,
     referralCommissionValue: p.referral_commission_value == null ? null : Number(p.referral_commission_value),
     generationCommissionType: p.generation_commission_type || null,
@@ -194,13 +195,14 @@ async function refundIfPaid(row, why) {
 async function activePackageOfType(m, type) {
   const fromRequests = await db.queryOne(
     DB,
-    `SELECT id, package_name, expires_at FROM dbo.commerza_member_package_requests
+    `SELECT * FROM dbo.commerza_member_package_requests
      WHERE member_regno = @regno AND lower(business_type) = lower(@type) AND status = 'approved'
        AND (expires_at IS NULL OR expires_at > NOW())
      ORDER BY id DESC LIMIT 1`,
     { regno: Number(m.regno), type: type.name }
   );
-  if (fromRequests) return fromRequests;
+  // fromRequest: bought in this flow, so it can be upgraded (its paid value is known).
+  if (fromRequests) return { ...fromRequests, fromRequest: true };
   if (type.area === 'town_franchise') {
     // A franchise from the older Town Franchise flow (waiting for admin, or approved and not expired).
     const fr = await memberFranchise(Number(m.regno));
@@ -231,6 +233,53 @@ async function activePackageOfType(m, type) {
      ORDER BY s.id DESC LIMIT 1`,
     { pmid: acct.pmid, type: type.name }
   );
+}
+
+/** Package tables by area, for the "Maximum products" of a request's package. */
+const PACKAGE_TABLE = { partner: 'commerza_packages', prime_seller: 'commerza_prime_packages', town_franchise: 'commerza_franchise_packages' };
+
+/**
+ * Adds products: { used, max } to approved and pending requests (e.g. 10 / 200), for the member's request list.
+ * used = live products of the shop (same count as the partner subscription); max = the package's Maximum products.
+ * A pending upgrade uses the shop of the package it replaces. No limit (Professional / Service): products is null.
+ */
+async function withProductUsage(requests) {
+  const byId = new Map(requests.map((r) => [r.id, r]));
+  const pmidOf = (r) => r.pmid || (r.upgradeFromId ? byId.get(r.upgradeFromId)?.pmid || 0 : 0);
+  const usedCache = new Map();
+  const maxCache = new Map();
+  const used = (pmid) => {
+    if (!usedCache.has(pmid)) {
+      usedCache.set(pmid, db.scalar(
+        DB,
+        `SELECT COUNT(*)::int FROM ims_subproduct sp
+         JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+         WHERE mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
+        { pmid }
+      ).then(Number).catch(() => 0));
+    }
+    return usedCache.get(pmid);
+  };
+  const max = (area, packageId) => {
+    const table = PACKAGE_TABLE[area];
+    if (!table || !packageId) return Promise.resolve(0);
+    const key = `${area}:${packageId}`;
+    if (!maxCache.has(key)) {
+      maxCache.set(key, db.scalar(DB, `SELECT max_products FROM dbo.${table} WHERE id = @id`, { id: packageId })
+        .then((v) => Number(v || 0)).catch(() => 0));
+    }
+    return maxCache.get(key);
+  };
+  return Promise.all(requests.map(async (r) => {
+    // Only the active package and a waiting request; an expired or replaced package has no count.
+    if (!(r.status === 'pending' || (r.status === 'approved' && r.active))) return { ...r, products: null };
+    const limit = await max(r.area, r.packageId);
+    if (!(limit > 0)) return { ...r, products: null };
+    // A waiting request (new or upgrade) has no products under it yet: 0 / its limit.
+    if (r.status === 'pending') return { ...r, products: { used: 0, max: limit } };
+    const pmid = pmidOf(r);
+    return { ...r, products: { used: pmid ? await used(pmid) : 0, max: limit } };
+  }));
 }
 
 // ---- Member ---------------------------------------------------------------------------------------------------
@@ -265,7 +314,7 @@ const handleOverview = asyncHandler(async (req, res) => {
     },
     types: withPackages,
     primeLevels,
-    requests,
+    requests: await withProductUsage(requests),
   });
 });
 router.get('/api/member/business-packages', ...memberGuard, handleOverview);
@@ -343,8 +392,9 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   const packageId = posId(b.packageId);
   const pkg = await findPackage(type, packageId);
   if (!pkg) return bad(res, `Select a ${type.name} package`);
-  const amount = Math.round(Number(pkg.current_price || 0) * 100) / 100;
-  if (!(amount >= 0)) return bad(res, 'This package has no valid price. Contact Admin.');
+  const price = Math.round(Number(pkg.current_price || 0) * 100) / 100;
+  if (!(price >= 0)) return bad(res, 'This package has no valid price. Contact Admin.');
+  let amount = price;
 
   const open = await db.queryOne(
     DB,
@@ -354,15 +404,38 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   );
   if (open) return conflict(res, `Your ${type.name} request (${open.package_name}) is already waiting for admin approval.`);
   const active = await activePackageOfType(m, type);
+  // Upgrade: an active package can be replaced by a higher one. The member pays the new price minus what the
+  // current package was worth, and the new package's validity starts on approval (today + its days).
+  let upgradeFrom = null;
+  let upgradeCredit = 0;
   if (active) {
-    return conflict(res, active.status === 'pending'
-      ? `Your ${type.name} registration is already waiting for admin approval.`
-      : `You already have an active ${type.name} package${active.expires_at ? ` until ${new Date(active.expires_at).toLocaleDateString('en-IN')}` : ''}.`);
+    if (active.status === 'pending') return conflict(res, `Your ${type.name} registration is already waiting for admin approval.`);
+    if (b.upgrade !== true) {
+      return conflict(res, `You already have an active ${type.name} package${active.expires_at ? ` until ${new Date(active.expires_at).toLocaleDateString('en-IN')}` : ''}. Choose a higher package to upgrade.`);
+    }
+    if (type.area === 'town_franchise') return bad(res, 'A Town Franchise package cannot be upgraded here. Contact Admin.');
+    if (!active.fromRequest) return bad(res, `Your current ${type.name} package was activated by Admin, so it cannot be upgraded here. Contact Admin.`);
+    if (Number(active.package_id) === Number(pkg.id)) return bad(res, `${pkg.name} is your current package. Choose a higher package to upgrade.`);
+    // What the current package was worth: paid now plus any credit it got as an upgrade itself.
+    upgradeCredit = Math.round((Number(active.amount || 0) + Number(active.upgrade_credit || 0)) * 100) / 100;
+    if (!(price > upgradeCredit)) {
+      return bad(res, `${pkg.name} (${money(price)}) is not higher than your current ${active.package_name} (${money(upgradeCredit)}). Choose a higher package to upgrade.`);
+    }
+    amount = Math.round((price - upgradeCredit) * 100) / 100;
+    upgradeFrom = active;
   }
 
   // Prime Seller: level, pincode and category; one partner per category in a pincode.
   let prime = null;
-  if (type.area === 'prime_seller') {
+  if (type.area === 'prime_seller' && upgradeFrom) {
+    // Upgrade keeps the Prime slot (level, pincode, category) of the current package.
+    prime = {
+      level: upgradeFrom.prime_level, pincode: upgradeFrom.prime_pincode,
+      stateId: upgradeFrom.prime_state_id, stateName: upgradeFrom.prime_state_name, district: upgradeFrom.prime_district,
+      categoryId: upgradeFrom.prime_category_id == null ? null : Number(upgradeFrom.prime_category_id),
+      categoryName: upgradeFrom.prime_category_name,
+    };
+  } else if (type.area === 'prime_seller') {
     const levels = await P.getActivePrimeLevels();
     const level = String(b.primeLevel || levels[0]?.code || '').trim().toUpperCase();
     if (!levels.some((l) => l.code === level)) return bad(res, `Select ${levels.map((l) => l.label).join(' or ') || 'a Prime level'}`);
@@ -431,6 +504,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          prime_level, prime_pincode, prime_category_id, prime_category_name, prime_state_id, prime_state_name, prime_district,
          franchise_pincode, franchise_branch, franchise_place, franchise_address,
          direct_member_regno, direct_member_loginid, hsn_code, gst_rate,
+         upgrade_from_id, upgrade_credit,
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
@@ -440,6 +514,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          @level, @pincode, @cid, @cname, @sid, @sname, @district,
          @frPin, @frBranch, @frPlace, @frAddress,
          @directRegno, @directLogin, @hsn, @gst,
+         @upgradeFrom, @upgradeCredit,
          @status
        ) RETURNING *`,
       {
@@ -459,6 +534,8 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         directRegno: directMemberRegno, directLogin: directMemberLoginId,
         hsn: pkg.hsn_code || DEFAULT_PACKAGE_HSN,
         gst: pkg.gst_rate == null ? DEFAULT_PACKAGE_GST_RATE : Number(pkg.gst_rate),
+        upgradeFrom: upgradeFrom ? Number(upgradeFrom.id) : null,
+        upgradeCredit,
         status: paymentMode === 'ewallet' && amount > 0 ? 'paying' : 'pending',
       }
     );
@@ -512,11 +589,14 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     );
   }
 
+  const upgradeNote = upgradeFrom
+    ? ` Upgrade from ${upgradeFrom.package_name}: ${money(price)} - ${money(upgradeCredit)} = ${money(amount)}. The new package runs from approval for ${Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0)} days.`
+    : '';
   res.status(201).json({
     status: 'true',
-    message: paymentMode === 'cash'
+    message: (paymentMode === 'cash'
       ? `${pkg.name} (${type.name}) request sent to admin. Pay ${money(amount)} to admin; the package opens in your partner panel once admin approves it.`
-      : `${pkg.name} (${type.name}) bought with your E-Wallet and sent to admin for approval. ${money(amount)} is held and refunded if admin rejects the request.`,
+      : `${pkg.name} (${type.name}) bought with your E-Wallet and sent to admin for approval. ${money(amount)} is held and refunded if admin rejects the request.`) + upgradeNote,
     request: requestOut(reserved),
     walletBalance: await memberWalletBalance(payerRegno),
   });
@@ -712,6 +792,10 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
   const params = { limit, offset };
   if (['pending', 'approved', 'rejected', 'cancelled'].includes(status)) { where.push('r.status = @status'); params.status = status; }
   if (businessType) { where.push('lower(r.business_type) = lower(@btype)'); params.btype = businessType; }
+  // kind=upgrade: only upgrades of an active package; kind=new: only first purchases.
+  const kind = String(req.query.kind || '').toLowerCase();
+  if (kind === 'upgrade') where.push('r.upgrade_from_id IS NOT NULL');
+  if (kind === 'new') where.push('r.upgrade_from_id IS NULL');
   if (search) {
     where.push(`(r.member_login ILIKE @like OR r.member_name ILIKE @like OR r.member_mobile ILIKE @like
                  OR r.member_email ILIKE @like OR r.package_name ILIKE @like OR COALESCE(r.prime_pincode, '') ILIKE @like
@@ -719,17 +803,27 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     params.like = `%${search}%`;
   }
   const whereSql = where.join(' AND ');
-  const [rows, total, counts, types] = await Promise.all([
-    db.query(DB, `SELECT r.* FROM dbo.commerza_member_package_requests r WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
+  const [rows, total, counts, upgradesPending, types] = await Promise.all([
+    // Upgrades also carry the package they replace (its name and current expiry).
+    db.query(DB, `SELECT r.*, o.package_name AS upgrade_from_name, o.expires_at AS upgrade_from_expires_at
+                  FROM dbo.commerza_member_package_requests r
+                  LEFT JOIN dbo.commerza_member_package_requests o ON o.id = r.upgrade_from_id
+                  WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests r WHERE ${whereSql}`, params),
     db.query(DB, "SELECT status, COUNT(*)::int AS n FROM dbo.commerza_member_package_requests WHERE status <> 'paying' GROUP BY status"),
+    db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND upgrade_from_id IS NOT NULL"),
     sellableTypes(),
   ]);
   res.json({
     status: 'true',
-    requests: rows.map(requestOut),
+    requests: rows.map((r) => ({
+      ...requestOut(r),
+      upgradeFromName: r.upgrade_from_name || '',
+      upgradeFromExpiresAt: r.upgrade_from_expires_at || null,
+    })),
     pagination: buildPagination(page, limit, Number(total || 0)),
     counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
+    upgradesPending: Number(upgradesPending || 0),
     businessTypes: types.map((t) => t.name),
     paymentModes: Object.entries(P.PAYMENT_MODES).map(([value, label]) => ({ value, label })),
   });
@@ -935,7 +1029,8 @@ const approveRequest = asyncHandler(async (req, res) => {
           if (pkg) {
             commission = {
               source: 'prime_seller', purchaseId: primePaymentId, buyerPmid: acct.pmid, buyerRegno: Number(row.member_regno), package: pkg,
-              amountPaid: pay.amount, commissionBaseAmount: Number(pkg.price || 0),
+              // Upgrade: commission only on the difference paid, not the full package price again.
+              amountPaid: pay.amount, commissionBaseAmount: row.upgrade_from_id ? pay.amount : Number(pkg.price || 0),
             };
           }
         }
@@ -961,7 +1056,8 @@ const approveRequest = asyncHandler(async (req, res) => {
             sr: pkg ? Boolean(pkg.shiprocket_allowed) : true,
             features: JSON.stringify(pkg?.features_json || []),
             listPrice: Number(row.list_price || 0), offerPrice: row.offer_price,
-            expected: Number(row.amount || 0), paid: pay.amount, commissionBase: Number(row.list_price || 0),
+            expected: Number(row.amount || 0), paid: pay.amount,
+            commissionBase: row.upgrade_from_id ? pay.amount : Number(row.list_price || 0),
             method: pay.mode === 'member_ewallet' ? 'member_ewallet' : `admin_${pay.mode}`,
             ref: pay.referenceNo || `REQ-${row.id}`,
             notes: `${row.business_type} package from Member Portal request #${row.id}${pay.notes ? ` — ${pay.notes}` : ''}`,
@@ -979,8 +1075,24 @@ const approveRequest = asyncHandler(async (req, res) => {
         if (pay.amount > 0 && pkg) {
           commission = {
             source: 'partner', purchaseId: subscriptionId, buyerPmid: acct.pmid, buyerRegno: Number(row.member_regno), package: pkg,
-            amountPaid: pay.amount, commissionBaseAmount: Number(row.list_price || 0),
+            amountPaid: pay.amount, commissionBaseAmount: row.upgrade_from_id ? pay.amount : Number(row.list_price || 0),
           };
+        }
+      }
+
+      // Upgrade: the replaced package ends now (the new one runs from today), so it no longer shows as active.
+      if (row.upgrade_from_id) {
+        const old = await t.queryOne(
+          `UPDATE dbo.commerza_member_package_requests SET expires_at = NOW(), updated_at = NOW()
+           WHERE id = @oldId AND status = 'approved' AND (expires_at IS NULL OR expires_at > NOW())
+           RETURNING subscription_id`,
+          { oldId: Number(row.upgrade_from_id) }
+        );
+        if (old?.subscription_id && subscriptionId) {
+          await t.query(
+            'UPDATE commerza_partner_subscriptions SET expires_at = NOW() WHERE id = @sid AND (expires_at IS NULL OR expires_at > NOW())',
+            { sid: Number(old.subscription_id) }
+          );
         }
       }
 
@@ -1026,7 +1138,8 @@ const approveRequest = asyncHandler(async (req, res) => {
   }
   res.json({
     status: 'true',
-    message: `${done.package_name} (${done.business_type}) approved for ${done.member_login}.${
+    message: `${done.package_name} (${done.business_type}) ${done.upgrade_from_id ? 'upgrade ' : ''}approved for ${done.member_login}.${
+      done.upgrade_from_id ? ' The previous package has ended; the new one runs from today.' : ''}${
       done.area === 'town_franchise' ? ` Pincode ${done.franchise_pincode} assigned.` : ''} It is now active in their partner panel.${
       done.invoice_number ? ` Tax invoice ${done.invoice_number} issued.` : ''}${commissionNote}`,
     request: requestOut(done),
@@ -1047,7 +1160,10 @@ const rejectRequest = asyncHandler(async (req, res) => {
   );
   if (!row) return conflict(res, 'Only a pending request can be rejected.');
   const refundNote = await refundIfPaid(row, 'rejected');
-  res.json({ status: 'true', message: `Request rejected.${refundNote}` });
+  res.json({
+    status: 'true',
+    message: `${row.upgrade_from_id ? 'Upgrade request' : 'Request'} rejected.${refundNote}${row.upgrade_from_id ? ' The current package stays active.' : ''}`,
+  });
 });
 
 router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, approveRequest);

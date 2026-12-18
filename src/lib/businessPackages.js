@@ -87,6 +87,9 @@ function ensureBusinessPackageSchema() {
       -- HSN / SAC and GST rate of the package at purchase (printed on the tax invoice at approval).
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(8);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2);
+      -- Upgrade: the active request it replaces, and the value of that package taken off the price (amount = price - credit).
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS upgrade_from_id INTEGER;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS upgrade_credit NUMERIC(12,2) NOT NULL DEFAULT 0;
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -147,6 +150,9 @@ function requestOut(row) {
     purchasedByLogin: row.purchased_by_login || '',
     directMemberRegno: row.direct_member_regno == null ? 0 : Number(row.direct_member_regno),
     directMemberLoginId: row.direct_member_loginid || '',
+    upgradeFromId: row.upgrade_from_id == null ? 0 : Number(row.upgrade_from_id),
+    /** Value of the replaced package taken off the price; amount + upgradeCredit = the package's full value. */
+    upgradeCredit: Number(row.upgrade_credit || 0),
     status: row.status,
     active: isActive(row),
     pmid: row.pmid == null ? 0 : Number(row.pmid),

@@ -43,6 +43,7 @@ const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkLis
 const { readProductFile, suggestCategory } = require('../lib/productFileImport');
 const sharePoints = require('../lib/sharePoints');
 const gstRates = require('../lib/gstRates');
+const { suggestHsn } = require('../lib/hsnSuggest');
 const orderInvoice = require('../lib/orderInvoice');
 const router = express.Router();
 const DB = 'shopping';
@@ -2974,8 +2975,13 @@ router.post('/api/partner/products/file-upload/preview', ...guard, requireApprov
   const products = rows.map((r) => {
     const cat = suggestCategory(r.categoryText, categories, subcategories);
     const text = String(r.categoryText || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    // No HSN in the file: suggest one from the product name / category (the seller can change it).
+    const fileHsn = String(r.hsn || '').trim();
+    const autoHsn = fileHsn ? '' : suggestHsn(r.name, r.categoryText);
     return {
       ...r,
+      hsn: fileHsn || autoHsn,
+      hsnAuto: Boolean(autoHsn),
       title: titleWithPack(r.name, r.pack),
       size: sizeCode(r.size),
       catid: cat?.catid || 0,
