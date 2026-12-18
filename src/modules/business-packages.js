@@ -40,7 +40,7 @@ const fval = require('../lib/franchiseValidation');
 const { hashStaffPassword } = require('../lib/staffPassword');
 const { str, checkText, firstError } = require('../lib/validators');
 const {
-  findMemberByRegno, evaluateMemberEligibility, memberLoginId, findPartnerAccount,
+  findMemberByRegno, evaluateMemberEligibility, hasActivePaidPackage, memberLoginId, findPartnerAccount,
   ensurePartnerAccount, memberRegnoForPartner, memberShops,
 } = require('../lib/memberAccount');
 const {
@@ -344,7 +344,10 @@ router.get('/api/member/business-packages/lookup-member', ...memberGuard, asyncH
   if (!q) return bad(res, 'Enter a Member ID to look up.');
   const target = await resolveMemberByInput(q);
   if (!target) return res.status(404).json({ status: 'false', message: `Member "${q}" not found.` });
-  const eligibility = await evaluateMemberEligibility(target);
+  const [eligibility, pkgStatus] = await Promise.all([
+    evaluateMemberEligibility(target),
+    hasActivePaidPackage(target.regno),
+  ]);
   res.json({
     status: 'true',
     member: {
@@ -356,6 +359,7 @@ router.get('/api/member/business-packages/lookup-member', ...memberGuard, asyncH
       city: String(target.cityname || target.ocity || '').trim(),
       state: String(target.statename || '').trim(),
       isSelf: Number(target.regno) === Number(req.user.plid),
+      hasActivePackage: pkgStatus.eligible,
       profileComplete: eligibility.profileComplete,
       profilePercent: eligibility.profilePercent,
       missingProfileFields: eligibility.missingProfileFields,
@@ -1383,7 +1387,7 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
     histWhere.push('(h.loginid ILIKE @like OR h.trigger_member_loginid ILIKE @like OR h.note ILIKE @like)');
     histParams.like = `%${search}%`;
   }
-  if (['credited', 'no_pair', 'ineligible'].includes(status)) {
+  if (['credited', 'no_pair', 'ineligible', 'admin_redirected'].includes(status)) {
     histWhere.push('h.status = @status');
     histParams.status = status;
   }

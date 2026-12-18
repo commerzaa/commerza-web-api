@@ -1,5 +1,6 @@
 'use strict';
 const db = require('../db');
+const { hasActivePaidPackage } = require('./memberAccount');
 
 const PAIR_MIN_PACKAGE_AMOUNT = 1000;
 const PAIR_MATCH_RATE = 200;
@@ -77,7 +78,11 @@ async function ensureTreeNode(t, { regno, loginid, memberName, parentRegno, side
 /**
  * Credits binary pair income and updates Left/Right carry-forward counters in affiliate.dbo.member_performance.
  */
-async function syncAffiliatePairPerformance({ regno, addedLeft, addedRight, pairsMatched, flushedPairs = 0, pairIncome, closingLeft, closingRight }) {
+async function syncAffiliatePairPerformance({
+  regno, addedLeft, addedRight, pairsMatched, flushedPairs = 0, pairIncome, closingLeft, closingRight,
+  redirectedToAdmin = false, companyRegno = 100001,
+}) {
+  const memberIncome = redirectedToAdmin ? 0 : pairIncome;
   return db.tx('affiliate', async (t) => {
     const updated = await t.exec(
       `UPDATE member_performance
@@ -101,7 +106,7 @@ async function syncAffiliatePairPerformance({ regno, addedLeft, addedRight, pair
         addR: addedRight,
         pairs: pairsMatched,
         flushed: flushedPairs,
-        income: pairIncome,
+        income: memberIncome,
       }
     );
     if (!updated) {
@@ -118,9 +123,28 @@ async function syncAffiliatePairPerformance({ regno, addedLeft, addedRight, pair
           addR: addedRight,
           pairs: pairsMatched,
           flushed: flushedPairs,
-          income: pairIncome,
+          income: memberIncome,
         }
       );
+    }
+    if (redirectedToAdmin && pairIncome > 0 && companyRegno > 0) {
+      const compUpdated = await t.exec(
+        `UPDATE member_performance
+         SET pairincome = COALESCE(pairincome, 0) + @income,
+             availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @income,
+             totalincome = COALESCE(totalincome, 0) + @income,
+             currentincome = COALESCE(currentincome, 0) + @income
+         WHERE regno = @r`,
+        { r: companyRegno, income: pairIncome }
+      );
+      if (!compUpdated) {
+        await t.exec(
+          `INSERT INTO member_performance
+             (regno, pairincome, availablecommissionwallet, totalincome, currentincome)
+           VALUES (@r, @income, @income, @income, @income)`,
+          { r: companyRegno, income: pairIncome }
+        );
+      }
     }
   });
 }
@@ -274,6 +298,8 @@ async function runDailyPairSettlement(targetDate = null) {
       const closingRight = totalRight - rawPairs;
       const pairIncome = Math.round(pairsMatched * PAIR_MATCH_RATE * 100) / 100;
       const pairedMembers = Array.isArray(node.pending_members_json) ? node.pending_members_json : [];
+      const pkgCheck = pairsMatched > 0 ? await hasActivePaidPackage(regno) : { eligible: true };
+      const redirectedToAdmin = pairsMatched > 0 && pairIncome > 0 && !pkgCheck.eligible;
 
       await t.exec(
         `UPDATE dbo.commerza_binary_tree_nodes
@@ -297,14 +323,16 @@ async function runDailyPairSettlement(targetDate = null) {
           closeR: closingRight,
           pairs: pairsMatched,
           flushed: flushedPairs,
-          income: pairIncome,
+          income: redirectedToAdmin ? 0 : pairIncome,
         }
       );
 
-      const status = pairsMatched > 0 ? 'credited' : 'no_pair';
-      const note = pairsMatched > 0
-        ? `Daily settlement (${pairDate}): ${pairsMatched} pair(s) @ ₹${PAIR_MATCH_RATE}${flushedPairs ? ` (${flushedPairs} flushed >25 cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
-        : `Daily settlement (${pairDate}): No pair match; Carry L:${closingLeft} R:${closingRight}`;
+      const status = redirectedToAdmin ? 'admin_redirected' : (pairsMatched > 0 ? 'credited' : 'no_pair');
+      const note = redirectedToAdmin
+        ? `Free member ${node.loginid || `CG${regno}`} (no active package) — ${pairsMatched} pair(s) (₹${pairIncome}) redirected to Company (CG100001); Carry L:${closingLeft} R:${closingRight}`
+        : pairsMatched > 0
+          ? `Daily settlement (${pairDate}): ${pairsMatched} pair(s) @ ₹${PAIR_MATCH_RATE}${flushedPairs ? ` (${flushedPairs} flushed >25 cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
+          : `Daily settlement (${pairDate}): No pair match; Carry L:${closingLeft} R:${closingRight}`;
 
       const dateKey = Number(String(pairDate).replace(/-/g, '')) || 0;
       await t.exec(
@@ -347,6 +375,7 @@ async function runDailyPairSettlement(targetDate = null) {
         pairsMatched,
         flushedPairs,
         pairIncome,
+        redirectedToAdmin,
         closingLeft,
         closingRight,
       });

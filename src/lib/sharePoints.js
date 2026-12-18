@@ -11,6 +11,7 @@
 const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
+const { hasActivePaidPackage } = require('./memberAccount');
 
 const DB = 'shopping';
 const MAX_POINTS = 1000000;
@@ -249,7 +250,13 @@ async function settleOrderSharePoints(orderId) {
         const opid = `PS-${row.id}`;
         const commPer = sellerOffered > 0 ? Math.round((perLevel / sellerOffered) * 10000) / 100 : 0;
 
+        const skippedFree = [];
         for (const parent of parents) {
+          const parentEligible = await hasActivePaidPackage(parent.regno);
+          if (!parentEligible.eligible) {
+            skippedFree.push(`L${parent.level}(CG${parent.regno})`);
+            continue;
+          }
           await db.tx('affiliate', async (t) => {
             await t.exec("SELECT pg_advisory_xact_lock(hashtext('level_income_liid'))");
             if (await t.scalar('SELECT 1 FROM dbo.level_income WHERE opid = @opid AND level = @level LIMIT 1', { opid, level: parent.level })) return;
@@ -319,7 +326,7 @@ async function settleOrderSharePoints(orderId) {
              ON CONFLICT (share_point_id, level) DO NOTHING`,
             {
               spId: row.id, orderId: order.id, sharer: regno, amt: remainder,
-              note: `Unallocated share generation (${parents.length}/10 parents paid)`,
+              note: `Unallocated share generation (${parents.length}/10 parents paid${skippedFree.length ? `; Free members skipped to Admin: ${skippedFree.join(', ')}` : ''})`,
             }
           );
         }
