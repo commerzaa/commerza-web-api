@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const express = require('express');
 const QRCode = require('qrcode');
 const db = require('../db');
+const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const config = require('../config');
 const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
@@ -168,16 +169,31 @@ async function resolveActiveMemberOrPartner(rawCode) {
 
   if (!member && !partner) return null;
 
+  // A QR with a partner ID is a merchant payment even when that merchant also
+  // has a matching member account. Keep partner income separate from member wallets.
+  if (partner) {
+    return {
+      targetType: 'partner',
+      id: Number(partner.pmid),
+      pmid: Number(partner.pmid),
+      loginId: partner.loginid || `SHOP${partner.pmid}`,
+      username: partner.loginid || '',
+      name: partner.companyname || partner.loginid || `Partner #${partner.pmid}`,
+      mobile: partner.mobileno || '',
+      email: partner.comemailid || '',
+    };
+  }
+
   if (member) {
     return {
       targetType: 'member',
       id: Number(member.regno),
-      pmid: partner ? Number(partner.pmid) : null,
+      pmid: null,
       loginId: member.loginid || partner?.loginid || '',
       username: member.username || '',
-      name: member.full_name || member.username || partner?.companyname || member.loginid || `Member #${member.regno}`,
-      mobile: member.mobile || partner?.mobileno || '',
-      email: member.emailid || partner?.comemailid || '',
+      name: member.full_name || member.username || member.loginid || `Member #${member.regno}`,
+      mobile: member.mobile || '',
+      email: member.emailid || '',
     };
   }
 
@@ -200,6 +216,31 @@ async function getCustomerWalletBalance(clid) {
     { clid }
   );
   return Number(val || 0);
+}
+
+async function getPayerWallet(req, clid) {
+  let regno = req.user?.userType === 'member' ? Number(req.user.plid || 0) : 0;
+  if (!regno) regno = Number(await db.scalar('shopping',
+    'SELECT COALESCE(member_regno, 0) FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1', { clid }) || 0);
+  if (regno > 0) {
+    const balance = Number(await db.scalar('affiliate',
+      'SELECT COALESCE(availablecommissionwallet, 0) FROM dbo.member_performance WHERE regno = @regno LIMIT 1', { regno }) || 0);
+    return { type: 'member_income', regno, balance };
+  }
+  return { type: 'customer', regno: 0, balance: await getCustomerWalletBalance(clid) };
+}
+
+async function insertMemberWalletStatement(t, { regno, amount, oldBalance, newBalance, trace, remark, direction }) {
+  await t.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
+  const next = await t.queryOne('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
+  await t.exec(
+    `INSERT INTO dbo.money_statements
+       (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, status, traceno, old_bal, balance, transactiontype, referencenumber)
+     VALUES (@pid, @regno, NOW(), @direction, @credit, @debit, @remark, 'Commission', true, @trace, @old, @bal, 2, @trace)`,
+    { pid: Number(next?.pid || 1), regno, direction: direction === 'DR' ? 'Dr' : 'Cr',
+      credit: direction === 'DR' ? 0 : amount, debit: direction === 'DR' ? amount : 0,
+      remark: String(remark || '').slice(0, 500), trace, old: oldBalance, bal: newBalance }
+  );
 }
 
 /**
@@ -249,6 +290,7 @@ router.get('/api/member/unified-qr', ...memberGuard, asyncHandler(async (req, re
 }));
 
 router.post('/api/storefront/member-pay/lookup', ...customerGuard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const clid = customerClid(req);
   if (!Number.isInteger(clid) || clid <= 0) {
     return res.status(401).json({ status: 'false', message: 'Customer sign-in required.' });
@@ -258,9 +300,9 @@ router.post('/api/storefront/member-pay/lookup', ...customerGuard, asyncHandler(
     return res.status(400).json({ status: 'false', message: 'Scan a valid member or partner QR code.' });
   }
 
-  const [member, walletBalance] = await Promise.all([
+  const [member, payerWallet] = await Promise.all([
     resolveActiveMemberOrPartner(code),
-    getCustomerWalletBalance(clid),
+    getPayerWallet(req, clid),
   ]);
 
   if (!member) {
@@ -273,11 +315,14 @@ router.post('/api/storefront/member-pay/lookup', ...customerGuard, asyncHandler(
   res.json({
     status: 'true',
     member,
-    walletBalance,
+    walletBalance: payerWallet.balance,
+    walletType: payerWallet.type,
+    walletLabel: payerWallet.type === 'member_income' ? 'Income Wallet' : 'Customer Wallet',
   });
 }));
 
 router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const clid = customerClid(req);
   if (!Number.isInteger(clid) || clid <= 0) {
     return res.status(401).json({ status: 'false', message: 'Customer sign-in required.' });
@@ -297,6 +342,7 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
     });
   }
   const amount = Number(rawAmount.toFixed(2));
+  const payerWallet = await getPayerWallet(req, clid);
 
   const target = await resolveActiveMemberOrPartner(qrCode);
   if (!target) {
@@ -311,75 +357,42 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
     ? `QR Pay to ${target.name} (${target.loginId || target.id}): ${note}`.slice(0, 500)
     : `QR Pay to ${target.name} (${target.loginId || target.id})`.slice(0, 500);
 
-  // 1. Atomically verify and debit customer wallet in shopping DB
-  const debitResult = await db.tx('shopping', async (t) => {
-    const customer = await t.queryOne(
-      'SELECT clid, loginid, fname, lname FROM dbo.tbl_customerlogin WHERE clid = @clid FOR UPDATE',
-      { clid }
-    );
-    if (!customer) {
-      return { statusCode: 404, error: 'Customer account not found.' };
-    }
-
-    await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', {
-      key: `customer-wallet-pay:${clid}`,
-    });
-
-    const walletRows = await t.query(
-      'SELECT tcwid, availablebalance FROM dbo.tbl_customerwallet WHERE clid = @clid ORDER BY tcwid FOR UPDATE',
-      { clid }
-    );
-    const oldBalance = Number(
-      walletRows.reduce((sum, r) => sum + Number(r.availablebalance || 0), 0).toFixed(2)
-    );
-
-    if (oldBalance < amount) {
-      return {
-        statusCode: 400,
-        code: 'INSUFFICIENT_BALANCE',
-        error: `Insufficient wallet balance. Available: ₹${oldBalance.toFixed(2)}, Required: ₹${amount.toFixed(2)}.`,
-        availableBalance: oldBalance,
-      };
-    }
-
-    let remaining = amount;
-    for (const row of walletRows) {
-      if (remaining <= 0) break;
-      const rowBal = Number(row.availablebalance || 0);
-      if (rowBal <= 0) continue;
-      const deduct = Math.min(rowBal, remaining);
-      const nextRowBal = Number((rowBal - deduct).toFixed(2));
-      await t.exec(
-        'UPDATE dbo.tbl_customerwallet SET availablebalance = @bal, updateddate = NOW() WHERE tcwid = @tcwid',
-        { tcwid: row.tcwid, bal: nextRowBal }
-      );
-      remaining = Number((remaining - deduct).toFixed(2));
-    }
-
-    const newBalance = Number((oldBalance - amount).toFixed(2));
-    await t.exec(
-      `INSERT INTO dbo.tbl_customerwallet_statements
-        (clid, processdate, crdrtype, cramt, dramt, old_balance, balance, remarks, traceno, status)
-       VALUES (@clid, NOW(), 'DR', 0, @amount, @oldBalance, @newBalance, @remarks, @trace, 1)`,
-      {
-        clid,
-        amount,
-        oldBalance,
-        newBalance,
-        remarks: debitRemark,
-        trace,
+  // Debit the same wallet returned by lookup. Members and linked customers use
+  // their Income Wallet; standalone customers retain the Customer Wallet path.
+  const debitResult = payerWallet.type === 'member_income'
+    ? await db.tx('affiliate', async (t) => {
+      await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `member-income-pay:${payerWallet.regno}` });
+      const row = await t.queryOne('SELECT COALESCE(availablecommissionwallet, 0) AS balance FROM dbo.member_performance WHERE regno = @regno FOR UPDATE', { regno: payerWallet.regno });
+      const oldBalance = Number(row?.balance || 0);
+      if (oldBalance < amount) return { statusCode: 400, code: 'INSUFFICIENT_BALANCE', error: `Insufficient Income Wallet balance. Available: ₹${oldBalance.toFixed(2)}, Required: ₹${amount.toFixed(2)}.`, availableBalance: oldBalance };
+      const newBalance = Number((oldBalance - amount).toFixed(2));
+      await t.exec('UPDATE dbo.member_performance SET availablecommissionwallet = @bal WHERE regno = @regno', { regno: payerWallet.regno, bal: newBalance });
+      await insertMemberWalletStatement(t, { regno: payerWallet.regno, amount, oldBalance, newBalance, trace, remark: debitRemark, direction: 'DR' });
+      const customer = await db.queryOne('shopping', 'SELECT loginid, fname, lname FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1', { clid });
+      return { ok: true, customerLoginId: customer?.loginid || String(clid), customerName: [customer?.fname, customer?.lname].filter(Boolean).join(' ').trim() || customer?.loginid || `Member #${payerWallet.regno}`, oldBalance, newBalance };
+    })
+    : await db.tx('shopping', async (t) => {
+      const customer = await t.queryOne('SELECT clid, loginid, fname, lname FROM dbo.tbl_customerlogin WHERE clid = @clid FOR UPDATE', { clid });
+      if (!customer) return { statusCode: 404, error: 'Customer account not found.' };
+      await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `customer-wallet-pay:${clid}` });
+      const walletRows = await t.query('SELECT tcwid, availablebalance FROM dbo.tbl_customerwallet WHERE clid = @clid ORDER BY tcwid FOR UPDATE', { clid });
+      const oldBalance = Number(walletRows.reduce((sum, row) => sum + Number(row.availablebalance || 0), 0).toFixed(2));
+      if (oldBalance < amount) return { statusCode: 400, code: 'INSUFFICIENT_BALANCE', error: `Insufficient Customer Wallet balance. Available: ₹${oldBalance.toFixed(2)}, Required: ₹${amount.toFixed(2)}.`, availableBalance: oldBalance };
+      let remaining = amount;
+      for (const wallet of walletRows) {
+        if (remaining <= 0) break;
+        const rowBal = Number(wallet.availablebalance || 0);
+        const deduct = Math.min(rowBal, remaining);
+        await t.exec('UPDATE dbo.tbl_customerwallet SET availablebalance = @bal, updateddate = NOW() WHERE tcwid = @tcwid', { tcwid: wallet.tcwid, bal: Number((rowBal - deduct).toFixed(2)) });
+        remaining = Number((remaining - deduct).toFixed(2));
       }
-    );
-
-    return {
-      ok: true,
-      customerLoginId: customer.loginid || String(clid),
-      customerName: [customer.fname, customer.lname].filter(Boolean).join(' ').trim() || customer.loginid || `Customer #${clid}`,
-      oldBalance,
-      newBalance,
-    };
-  });
-
+      const newBalance = Number((oldBalance - amount).toFixed(2));
+      await t.exec(`INSERT INTO dbo.tbl_customerwallet_statements
+        (clid, processdate, crdrtype, cramt, dramt, old_balance, balance, remarks, traceno, status)
+        VALUES (@clid, NOW(), 'DR', 0, @amount, @oldBalance, @newBalance, @remarks, @trace, 1)`,
+        { clid, amount, oldBalance, newBalance, remarks: debitRemark, trace });
+      return { ok: true, customerLoginId: customer.loginid || String(clid), customerName: [customer.fname, customer.lname].filter(Boolean).join(' ').trim() || customer.loginid || `Customer #${clid}`, oldBalance, newBalance };
+    });
   if (!debitResult.ok) {
     return res.status(debitResult.statusCode || 400).json({
       status: 'false',
@@ -402,35 +415,35 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
       targetBalance = await db.tx('affiliate', async (t) => {
         let row = await t.queryOne(
           `UPDATE member_performance
-           SET available_fund = COALESCE(available_fund, 0) + @amt
+           SET availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @amt
            WHERE regno = @regno
-           RETURNING available_fund`,
+           RETURNING availablecommissionwallet`,
           { regno: target.id, amt: amount }
         );
         if (!row) {
           row = await t.queryOne(
-            `INSERT INTO member_performance (regno, available_fund)
+            `INSERT INTO member_performance (regno, availablecommissionwallet)
              VALUES (@regno, @amt)
-             RETURNING available_fund`,
+             RETURNING availablecommissionwallet`,
             { regno: target.id, amt: amount }
           );
         }
-        const nextMemberBal = Number(row.available_fund || 0);
-        await t.exec(
-          `INSERT INTO tbl_fund_history
-            (regno, type, amount, byuser, date, remark, status, active, generatedby, isverifiedbyadmin, currentbalance, p_type)
-           VALUES (@regno, 'Cr', @amt, @regno, NOW(), @remark, 1, 1, 1, 1, @bal, 'CUSTOMER QR PAY')`,
-          { regno: target.id, amt: amount, remark: creditRemark, bal: nextMemberBal }
-        );
+        const nextMemberBal = Number(row.availablecommissionwallet || 0);
+        await insertMemberWalletStatement(t, { regno: target.id, amount, oldBalance: Number((nextMemberBal - amount).toFixed(2)),
+          newBalance: nextMemberBal, trace, remark: creditRemark, direction: 'CR' });
         return nextMemberBal;
       });
     } else {
       await db.exec(
         'shopping',
-        `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, amount, description, ref_id)
-         VALUES (@pmid, 'income', 'credit', @amt, @desc, @refId)`,
+        `INSERT INTO commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, ref_id)
+         VALUES (@pmid, 'income', 'credit', 'qr_pay', @amt, @desc, @refId)`,
         { pmid: target.id, amt: amount, desc: creditRemark, refId: trace }
       );
+      targetBalance = Number(await db.scalar('shopping',
+        `SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2)
+           FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid
+             AND COALESCE(wallet_type, 'income') = 'income'`, { pmid: target.id }) || 0);
     }
 
     return res.json({
@@ -438,13 +451,27 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
       message: `₹${amount.toFixed(2)} paid to ${target.name}.`,
       transactionId: trace,
       amount,
-      customerWalletBalance: debitResult.newBalance,
+      customerWalletBalance: payerWallet.type === 'customer' ? debitResult.newBalance : undefined,
       memberWalletBalance: targetBalance,
+      partnerIncomeWalletBalance: target.targetType === 'partner' ? targetBalance : undefined,
+      incomeWalletBalance: payerWallet.type === 'member_income' ? debitResult.newBalance : undefined,
+      walletType: payerWallet.type,
       member: target,
     });
   } catch (creditErr) {
-    // Compensate customer wallet so no funds are lost if credit fails
+    // Compensate the exact payer wallet so no funds are lost if credit fails.
     try {
+      if (payerWallet.type === 'member_income') {
+        await db.tx('affiliate', async (t) => {
+          await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `member-income-pay:${payerWallet.regno}` });
+          const row = await t.queryOne('SELECT COALESCE(availablecommissionwallet, 0) AS balance FROM dbo.member_performance WHERE regno = @regno FOR UPDATE', { regno: payerWallet.regno });
+          const oldBalance = Number(row?.balance || 0);
+          const restored = Number((oldBalance + amount).toFixed(2));
+          await t.exec('UPDATE dbo.member_performance SET availablecommissionwallet = @bal WHERE regno = @regno', { regno: payerWallet.regno, bal: restored });
+          await insertMemberWalletStatement(t, { regno: payerWallet.regno, amount, oldBalance, newBalance: restored,
+            trace: `${trace}-REV`, remark: `Reversal for failed QR Pay ${trace}`, direction: 'CR' });
+        });
+      } else {
       await db.tx('shopping', async (t) => {
         await t.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', {
           key: `customer-wallet-pay:${clid}`,
@@ -475,6 +502,7 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
           }
         );
       });
+      }
     } catch (revErr) {
       console.error('[member-pay] compensation failed:', revErr.message);
     }

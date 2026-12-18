@@ -18,6 +18,365 @@ const MAX_POINTS = 1000000;
 /** 1 cashback point is worth Rs 1 when converted. */
 const CP_TO_RUPEE = 1;
 const CONVERT_DESTINATIONS = ['ewallet', 'commission'];
+let orderCpSchemaReady = null;
+
+async function ensureOrderCpSchema() {
+  if (!orderCpSchemaReady) {
+    orderCpSchemaReady = (async () => {
+      await require('./commerzaSchema').ensureCommerzaSchema();
+      await require('../modules/partnerCashback').ensureCashbackSchema();
+      await db.query(DB, `
+        ALTER TABLE dbo.commerza_orders
+          ADD COLUMN IF NOT EXISTS return_status VARCHAR(20) NOT NULL DEFAULT 'none',
+          ADD COLUMN IF NOT EXISTS return_requested_at TIMESTAMP,
+          ADD COLUMN IF NOT EXISTS return_reason TEXT NOT NULL DEFAULT '';
+        CREATE TABLE IF NOT EXISTS dbo.commerza_order_cp_holds (
+          id BIGSERIAL PRIMARY KEY,
+          order_id INTEGER NOT NULL REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+          share_point_id INTEGER NOT NULL REFERENCES dbo.commerza_share_points(id) ON DELETE CASCADE,
+          pmid BIGINT NOT NULL,
+          sprid BIGINT NOT NULL,
+          beneficiary_regno BIGINT NOT NULL,
+          buyer_clid BIGINT,
+          buyer_member_regno BIGINT,
+          cp_points NUMERIC(12,2) NOT NULL CHECK (cp_points >= 0),
+          replacement_days INTEGER NOT NULL DEFAULT 7,
+          distribution_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          status VARCHAR(20) NOT NULL DEFAULT 'held',
+          delivered_at TIMESTAMP,
+          release_at TIMESTAMP,
+          processing_at TIMESTAMP,
+          credited_at TIMESTAMP,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+          UNIQUE (share_point_id)
+        );
+        ALTER TABLE dbo.commerza_order_cp_holds ADD COLUMN IF NOT EXISTS buyer_clid BIGINT;
+        ALTER TABLE dbo.commerza_order_cp_holds ADD COLUMN IF NOT EXISTS buyer_member_regno BIGINT;
+        ALTER TABLE dbo.commerza_order_cp_holds ADD COLUMN IF NOT EXISTS distribution_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE dbo.commerza_order_cp_holds ADD COLUMN IF NOT EXISTS processing_at TIMESTAMP;
+        CREATE INDEX IF NOT EXISTS ix_commerza_order_cp_holds_due
+          ON dbo.commerza_order_cp_holds (status, release_at);
+        CREATE TABLE IF NOT EXISTS dbo.commerza_order_cp_distributions (
+          hold_id BIGINT PRIMARY KEY REFERENCES dbo.commerza_order_cp_holds(id) ON DELETE CASCADE,
+          buyer_gross NUMERIC(12,2) NOT NULL DEFAULT 0,
+          buyer_net NUMERIC(12,2) NOT NULL DEFAULT 0,
+          direct_gross NUMERIC(12,2) NOT NULL DEFAULT 0,
+          direct_net NUMERIC(12,2) NOT NULL DEFAULT 0,
+          generation_gross NUMERIC(12,2) NOT NULL DEFAULT 0,
+          generation_paid NUMERIC(12,2) NOT NULL DEFAULT 0,
+          admin_pool NUMERIC(12,2) NOT NULL DEFAULT 0,
+          generation_levels_paid INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+        ALTER TABLE dbo.commerza_share_point_conversions
+          ADD COLUMN IF NOT EXISTS order_cp_hold_id BIGINT;
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_share_point_conversion_order_hold
+          ON dbo.commerza_share_point_conversions (order_cp_hold_id)
+          WHERE order_cp_hold_id IS NOT NULL;
+      `);
+    })().catch((e) => { orderCpSchemaReady = null; throw e; });
+  }
+  return orderCpSchemaReady;
+}
+
+/** Reserve all share-link CP for a shop order before the shop accepts it. */
+async function reserveOrderSharePoints(orderId, pmid) {
+  await ensureOrderCpSchema();
+  return db.tx(DB, async (t) => {
+    const order = await t.queryOne(
+      'SELECT id, pmid, fulfillment_status FROM dbo.commerza_orders WHERE id = @id AND pmid = @pmid FOR UPDATE',
+      { id: orderId, pmid }
+    );
+    if (!order) return { error: 'ORDER_NOT_FOUND' };
+    const existing = await t.queryOne(
+      `SELECT status, COALESCE(SUM(cp_points), 0)::numeric(12,2) AS cp
+       FROM dbo.commerza_order_cp_holds WHERE order_id = @id GROUP BY status LIMIT 1`,
+      { id: orderId }
+    );
+    if (existing) return { requiredCp: Number(existing.cp || 0), alreadyReserved: true };
+
+    const points = await t.query(
+      `SELECT id, sprid, sharer_regno, sharer_pmid, buyer_clid, points, seller_offered_amount
+       FROM dbo.commerza_share_points
+       WHERE order_id = @id AND status = 'pending' AND (points > 0 OR seller_offered_amount > 0)
+       ORDER BY id FOR UPDATE`,
+      { id: orderId }
+    );
+    if (!points.length) return { requiredCp: 0, alreadyReserved: false };
+    if (points.some((row) => !Number(row.buyer_clid || 0))) return { error: 'CP_CUSTOMER_REQUIRED' };
+
+    const sprids = [...new Set(points.map((p) => Number(p.sprid)).filter((n) => n > 0))];
+    const productRows = sprids.length ? await t.query(
+      `SELECT sprid, GREATEST(0, COALESCE(replacementday, 7))::int AS replacement_days
+       FROM dbo.ims_subproduct WHERE sprid = ANY(@sprids::bigint[])`,
+      { sprids }
+    ) : [];
+    const daysBySprid = new Map(productRows.map((r) => [Number(r.sprid), Number(r.replacement_days || 0)]));
+    const buyerClids = [...new Set(points.map((p) => Number(p.buyer_clid || 0)).filter((n) => n > 0))];
+    const buyerRows = buyerClids.length ? await t.query(
+      'SELECT clid, COALESCE(member_regno, 0)::bigint AS member_regno FROM dbo.tbl_customerlogin WHERE clid = ANY(@clids::bigint[])',
+      { clids: buyerClids }
+    ) : [];
+    const buyerRegnoByClid = new Map(buyerRows.map((r) => [Number(r.clid), Number(r.member_regno || 0)]));
+    const { memberRegnoForPartner } = require('./memberAccount');
+    const beneficiaryByPmid = new Map();
+    for (const row of points) {
+      if (Number(row.sharer_regno || 0) > 0) continue;
+      const sharerPmid = Number(row.sharer_pmid || 0);
+      if (!sharerPmid) return { error: 'CP_RECIPIENT_MISSING' };
+      if (!beneficiaryByPmid.has(sharerPmid)) {
+        beneficiaryByPmid.set(sharerPmid, await memberRegnoForPartner(sharerPmid));
+      }
+      if (!Number(beneficiaryByPmid.get(sharerPmid) || 0)) return { error: 'CP_RECIPIENT_MISSING' };
+    }
+    const beneficiaryRegnos = [...new Set(points.map((row) => Number(
+      row.sharer_regno || beneficiaryByPmid.get(Number(row.sharer_pmid || 0)) || 0
+    )).filter((n) => n > 0))];
+    const validBeneficiaries = beneficiaryRegnos.length ? await db.query(
+      'affiliate',
+      'SELECT regno FROM dbo.member_master WHERE regno = ANY(@regnos::bigint[])',
+      { regnos: beneficiaryRegnos }
+    ) : [];
+    if (validBeneficiaries.length !== beneficiaryRegnos.length) return { error: 'CP_RECIPIENT_MISSING' };
+
+    const requiredCp = Number(points.reduce((sum, row) => sum + Number(row.seller_offered_amount || row.points || 0), 0).toFixed(2));
+    await t.exec(
+      `INSERT INTO dbo.commerza_seller_cp_wallet (pmid, credit_cp, used_cp, available_cp, reserved_cp, updated_at)
+       VALUES (@pmid, 0, 0, 0, 0, NOW()) ON CONFLICT (pmid) DO NOTHING`,
+      { pmid }
+    );
+    const wallet = await t.queryOne(
+      'SELECT available_cp FROM dbo.commerza_seller_cp_wallet WHERE pmid = @pmid FOR UPDATE',
+      { pmid }
+    );
+    const availableCp = Number(wallet?.available_cp || 0);
+    if (availableCp < requiredCp) return { error: 'CP_INSUFFICIENT', requiredCp, availableCp };
+
+    await t.exec(
+      `UPDATE dbo.commerza_seller_cp_wallet
+       SET available_cp = available_cp - @cp, reserved_cp = reserved_cp + @cp, updated_at = NOW()
+       WHERE pmid = @pmid`,
+      { pmid, cp: requiredCp }
+    );
+    for (const row of points) {
+      const beneficiaryRegno = Number(row.sharer_regno || beneficiaryByPmid.get(Number(row.sharer_pmid || 0)) || 0);
+      await t.exec(
+        `INSERT INTO dbo.commerza_order_cp_holds
+           (order_id, share_point_id, pmid, sprid, beneficiary_regno, buyer_clid, buyer_member_regno, cp_points, replacement_days, status)
+         VALUES (@orderId, @sharePointId, @pmid, @sprid, @regno, @buyerClid, @buyerRegno, @cp, @days, 'held')
+         ON CONFLICT (share_point_id) DO NOTHING`,
+        {
+          orderId, sharePointId: Number(row.id), pmid, sprid: Number(row.sprid), regno: beneficiaryRegno,
+          buyerClid: Number(row.buyer_clid || 0) || null,
+          buyerRegno: buyerRegnoByClid.get(Number(row.buyer_clid || 0)) || null,
+          cp: Number(row.seller_offered_amount || row.points || 0), days: daysBySprid.get(Number(row.sprid)) ?? 7,
+        }
+      );
+    }
+    return { requiredCp, availableCp, alreadyReserved: false };
+  });
+}
+
+/** Release held CP for an order that was cancelled/returned before payout. */
+async function releaseOrderSharePoints(orderId) {
+  await ensureOrderCpSchema();
+  return db.tx(DB, async (t) => {
+    const holds = await t.query(
+      `SELECT id, pmid, cp_points FROM dbo.commerza_order_cp_holds
+       WHERE order_id = @id AND status IN ('held','waiting') FOR UPDATE`,
+      { id: orderId }
+    );
+    const byPmid = new Map();
+    for (const h of holds) byPmid.set(Number(h.pmid), Number(((byPmid.get(Number(h.pmid)) || 0) + Number(h.cp_points || 0)).toFixed(2)));
+    for (const [pmid, cp] of byPmid) {
+      await t.exec(
+        `UPDATE dbo.commerza_seller_cp_wallet
+         SET available_cp = available_cp + @cp,
+             reserved_cp = GREATEST(0, reserved_cp - @cp), updated_at = NOW()
+         WHERE pmid = @pmid`,
+        { pmid, cp }
+      );
+    }
+    await t.exec(
+      `UPDATE dbo.commerza_order_cp_holds SET status = 'released'
+       WHERE order_id = @id AND status IN ('held','waiting')`, { id: orderId }
+    );
+    await t.exec(
+      `UPDATE dbo.commerza_share_points SET status = 'reversed'
+       WHERE order_id = @id AND status = 'pending'`, { id: orderId }
+    );
+    return { releasedCp: Number([...byPmid.values()].reduce((a, b) => a + b, 0).toFixed(2)) };
+  });
+}
+
+/** Start the product's replacement/return clock when delivery completes. */
+async function markOrderSharePointsDelivered(orderId) {
+  await ensureOrderCpSchema();
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_order_cp_holds
+     SET status = 'waiting', delivered_at = COALESCE(delivered_at, NOW()),
+         release_at = COALESCE(release_at, NOW() + make_interval(days => (
+           SELECT COALESCE(MAX(h2.replacement_days), 7) FROM dbo.commerza_order_cp_holds h2 WHERE h2.order_id = @id
+         )))
+     WHERE order_id = @id AND status = 'held'`,
+    { id: orderId }
+  );
+}
+
+async function creditOrderCpSplit(hold) {
+  const { calculateClusterOfferSplit, creditCustomerWallet, applyAffiliateCashbackSplit } = require('./cashbackSplit');
+  const regno = Number(hold.beneficiary_regno || 0);
+  const clid = Number(hold.buyer_clid || 0);
+  const buyerRegno = Number(hold.buyer_member_regno || 0);
+  const totalCp = Number(hold.cp_points || 0) * CP_TO_RUPEE;
+  if (!clid) throw new Error('The buyer must have a signed-in customer account to receive the order CP share.');
+  if (!regno || !(totalCp > 0)) throw new Error('The share-link referrer is not linked to a member account.');
+  const trace = `ORDER-CP-${hold.id}`;
+  const split = calculateClusterOfferSplit(totalCp);
+  const buyerMember = buyerRegno > 0
+    ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE regno = @regno LIMIT 1', { regno: buyerRegno })
+    : null;
+  if (!buyerMember) {
+    await db.tx(DB, async (t) => creditCustomerWallet(t, {
+      clid, loginid: String(clid), amount: split.selfNet,
+      remark: `Order CP buyer share (50%) · order ${hold.order_id}`,
+      trace: `${trace}-BUYER`,
+    }));
+  }
+  const result = await applyAffiliateCashbackSplit({
+    pmid: Number(hold.pmid),
+    shopName: `Shop #${hold.pmid}`,
+    orderNo: trace,
+    totalCp,
+    selfMemberRegno: buyerMember ? buyerRegno : 0,
+    directReferrerRegno: regno,
+    creditSelfToMember: Boolean(buyerMember),
+    startAtSelf: true,
+    fromLabel: `Order ${hold.order_id}`,
+    idempotencyPrefix: trace,
+  });
+  return {
+    buyerGross: split.selfGross, buyerNet: split.selfNet,
+    directGross: split.directGross, directNet: result.split.directCreditedAmount,
+    generationGross: split.generationPool, generationPaid: result.split.allocatedGenGross,
+    adminPool: result.split.adminPool,
+    generationLevelsPaid: result.levelsCredited.length,
+  };
+}
+
+/** Convert due holds once. The money statement trace makes cross-database retries safe. */
+async function processExpiredOrderSharePoints(orderId = null) {
+  await ensureOrderCpSchema();
+  // Backfill any order accepted before CP holds existed. A low balance leaves it pending here;
+  // the next worker run retries after an admin-approved top-up.
+  const unreserved = await db.query(
+    DB,
+    `SELECT o.id, o.pmid FROM dbo.commerza_orders o
+     WHERE o.fulfillment_status = 'delivered' AND lower(o.payment_status) IN ('paid','cod_paid')
+       AND (@orderId::int IS NULL OR o.id = @orderId)
+       AND EXISTS (SELECT 1 FROM dbo.commerza_share_points sp WHERE sp.order_id = o.id AND sp.status = 'pending' AND (sp.points > 0 OR sp.seller_offered_amount > 0))
+       AND NOT EXISTS (SELECT 1 FROM dbo.commerza_order_cp_holds h WHERE h.order_id = o.id)
+     ORDER BY o.id LIMIT 100`,
+    { orderId: orderId == null ? null : Number(orderId) }
+  );
+  for (const order of unreserved) {
+    const result = await reserveOrderSharePoints(Number(order.id), Number(order.pmid));
+    if (!result.error && Number(result.requiredCp || 0) > 0) await markOrderSharePointsDelivered(Number(order.id));
+  }
+  const candidates = await db.query(
+    DB,
+    `SELECT h.id FROM dbo.commerza_order_cp_holds h
+     JOIN dbo.commerza_orders o ON o.id = h.order_id
+     WHERE h.status = 'waiting' AND h.release_at <= NOW()
+       AND o.fulfillment_status = 'delivered' AND lower(o.payment_status) IN ('paid','cod_paid')
+       AND COALESCE(o.return_status, 'none') <> 'requested'
+       AND (@orderId::int IS NULL OR h.order_id = @orderId)
+     ORDER BY h.id LIMIT 100`,
+    { orderId: orderId == null ? null : Number(orderId) }
+  );
+  await db.exec(DB,
+    `UPDATE dbo.commerza_order_cp_holds SET status = 'waiting', processing_at = NULL
+     WHERE status = 'processing' AND processing_at < NOW() - INTERVAL '30 minutes'`);
+  for (const candidate of candidates) {
+    const hold = await db.tx(DB, async (t) => {
+      const row = await t.queryOne(
+        `SELECT h.*, o.fulfillment_status, o.payment_status, o.return_status
+         FROM dbo.commerza_order_cp_holds h JOIN dbo.commerza_orders o ON o.id = h.order_id
+         WHERE h.id = @id FOR UPDATE OF h`,
+        { id: candidate.id }
+      );
+      if (!row || row.status !== 'waiting' || !row.release_at || new Date(row.release_at) > new Date()
+        || row.fulfillment_status !== 'delivered' || !['paid','cod_paid'].includes(String(row.payment_status || '').toLowerCase())
+        || String(row.return_status || 'none').toLowerCase() === 'requested') return null;
+      await t.exec("UPDATE dbo.commerza_order_cp_holds SET status = 'processing', processing_at = NOW() WHERE id = @id", { id: row.id });
+      return row;
+    });
+    if (!hold) continue;
+    try {
+      const distribution = await creditOrderCpSplit(hold);
+      await db.tx(DB, async (t) => {
+        const current = await t.queryOne('SELECT * FROM dbo.commerza_order_cp_holds WHERE id = @id FOR UPDATE', { id: hold.id });
+        if (!current || current.status !== 'processing') return;
+        await t.exec(
+          `INSERT INTO dbo.commerza_order_cp_distributions
+             (hold_id, buyer_gross, buyer_net, direct_gross, direct_net, generation_gross, generation_paid, admin_pool, generation_levels_paid)
+           VALUES (@id, @buyerGross, @buyerNet, @directGross, @directNet, @generationGross, @generationPaid, @adminPool, @levels)
+           ON CONFLICT (hold_id) DO UPDATE SET
+             buyer_gross = EXCLUDED.buyer_gross, buyer_net = EXCLUDED.buyer_net,
+             direct_gross = EXCLUDED.direct_gross, direct_net = EXCLUDED.direct_net,
+             generation_gross = EXCLUDED.generation_gross, generation_paid = EXCLUDED.generation_paid,
+             admin_pool = EXCLUDED.admin_pool, generation_levels_paid = EXCLUDED.generation_levels_paid`,
+          { id: Number(current.id), ...distribution }
+        );
+        await t.exec(
+          `UPDATE dbo.commerza_seller_cp_wallet
+           SET reserved_cp = GREATEST(0, reserved_cp - @cp), used_cp = used_cp + @cp, updated_at = NOW()
+           WHERE pmid = @pmid`,
+          { pmid: Number(current.pmid), cp: Number(current.cp_points) }
+        );
+        await t.exec(
+          `UPDATE dbo.commerza_share_points SET status = 'credited', credited_at = COALESCE(credited_at, NOW())
+           WHERE id = @id AND status = 'pending'`,
+          { id: Number(current.share_point_id) }
+        );
+        // Partner share CP would otherwise remain convertible a second time from the Share CP page.
+        const share = await t.queryOne(
+          'SELECT sharer_pmid FROM dbo.commerza_share_points WHERE id = @id', { id: Number(current.share_point_id) }
+        );
+        if (Number(share?.sharer_pmid || 0) > 0) {
+          await t.exec(
+            `INSERT INTO dbo.commerza_share_point_conversions
+               (sharer_pmid, member_regno, points, amount, destination, status, order_cp_hold_id, completed_at)
+             VALUES (@pmid, @regno, @points, @amount, 'commission', 'completed', @holdId, NOW())
+             ON CONFLICT (order_cp_hold_id) WHERE order_cp_hold_id IS NOT NULL DO NOTHING`,
+            {
+              pmid: Number(share.sharer_pmid), regno: Number(current.beneficiary_regno), points: Number(share.points || 0),
+              amount: Number(share.points || 0) * CP_TO_RUPEE, holdId: Number(current.id),
+            }
+          );
+        }
+        await t.exec(
+          `UPDATE dbo.commerza_order_cp_holds SET status = 'credited', credited_at = NOW(),
+             processing_at = NULL, distribution_json = @distribution::jsonb WHERE id = @id`,
+          { id: Number(current.id), distribution: JSON.stringify(distribution) }
+        );
+      });
+    } catch (e) {
+      await db.exec(DB, "UPDATE dbo.commerza_order_cp_holds SET status = 'waiting', processing_at = NULL WHERE id = @id AND status = 'processing'", { id: hold.id }).catch(() => {});
+      console.error('[share-points] delayed CP payout failed', hold.id, e.message);
+    }
+  }
+}
+
+/** Periodic worker: the return/replacement window is measured from delivery, not acceptance. */
+function startOrderSharePointWorker({ intervalMs = 5 * 60 * 1000 } = {}) {
+  const timer = setInterval(() => {
+    processExpiredOrderSharePoints().catch((e) => console.error('[share-points] due CP worker failed', e.message));
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
 
 function httpError(message, status = 400) {
   const err = new Error(message);
@@ -197,11 +556,41 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
  * Safe to call more than once.
  */
 async function settleOrderSharePoints(orderId) {
+  await ensureOrderCpSchema();
   const order = await db.queryOne(DB,
-    'SELECT id, payment_status, fulfillment_status FROM dbo.commerza_orders WHERE id = @id', { id: orderId });
+    'SELECT id, pmid, payment_status, fulfillment_status FROM dbo.commerza_orders WHERE id = @id', { id: orderId });
   if (!order) return;
   const fulfilment = String(order.fulfillment_status || '').toLowerCase();
   const payment = String(order.payment_status || '').toLowerCase();
+  const hasOrderHold = await db.scalar(
+    'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
+  );
+  if (!hasOrderHold && fulfilment !== 'cancelled') {
+    const hasPendingOrderCp = await db.scalar(
+      "SELECT 1 FROM dbo.commerza_share_points WHERE order_id = @id AND status = 'pending' AND (points > 0 OR seller_offered_amount > 0) LIMIT 1", { id: order.id }
+    );
+    if (hasPendingOrderCp) {
+      const reserved = await reserveOrderSharePoints(Number(order.id), Number(order.pmid));
+      if (reserved.error) {
+        console.warn('[share-points] unreserved order CP cannot be held yet', order.id, reserved.error);
+        return;
+      }
+    }
+  }
+  const hasHoldAfterReserve = hasOrderHold || await db.scalar(
+    'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
+  );
+  if (hasHoldAfterReserve) {
+    if (fulfilment === 'cancelled') {
+      await releaseOrderSharePoints(order.id);
+      return;
+    }
+    if (fulfilment === 'delivered') {
+      await markOrderSharePointsDelivered(order.id);
+      if (['paid', 'cod_paid'].includes(payment)) await processExpiredOrderSharePoints(order.id);
+    }
+    return;
+  }
   if (fulfilment === 'cancelled') {
     await db.exec(DB,
       "UPDATE dbo.commerza_share_points SET status = 'reversed' WHERE order_id = @id AND status = 'pending'", { id: order.id });
@@ -477,6 +866,12 @@ module.exports = {
   convertSharePoints,
   parseCashbackPoints,
   assertCashbackWithinMrp,
+  ensureOrderCpSchema,
+  reserveOrderSharePoints,
+  releaseOrderSharePoints,
+  markOrderSharePointsDelivered,
+  processExpiredOrderSharePoints,
+  startOrderSharePointWorker,
   makePartnerShareCode,
   makeMemberShareCode,
   parseShareCode,

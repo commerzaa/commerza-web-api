@@ -625,12 +625,20 @@ router.post('/api/CustomerCashback', customerAuth, asyncHandler(async (req, res)
             COALESCE(SUM(self_net) FILTER (WHERE lower(status) = 'approved'), 0)::numeric(12,2) AS credited
        FROM dbo.commerza_qr_cashback_requests WHERE customer_clid = @clid`, { clid });
   const walletBalance = await shop.scalar('SELECT COALESCE(SUM(availablebalance), 0)::numeric(18,2) FROM dbo.tbl_customerwallet WHERE clid = @clid', { clid });
+  const linkedMemberRegno = memberPlidOf(req) || Number(await shop.scalar(
+    'SELECT COALESCE(member_regno, 0) FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1', { clid }) || 0);
+  const incomeWalletBalance = linkedMemberRegno > 0
+    ? Number(await db.scalar('affiliate',
+      'SELECT COALESCE(availablecommissionwallet, 0) FROM dbo.member_performance WHERE regno = @regno LIMIT 1',
+      { regno: linkedMemberRegno }) || 0)
+    : 0;
   res.json({
     status: 'true',
     cashback: {
       pending: Number((Number(bills?.pending || 0) + Number(shopBills?.pending || 0)).toFixed(2)),
       credited: Number((Number(bills?.credited || 0) + Number(shopBills?.credited || 0)).toFixed(2)),
       walletBalance: Number(walletBalance || 0),
+      incomeWalletBalance,
     },
   });
 }));
@@ -703,6 +711,7 @@ router.post('/api/CustomerUpdateProfile', customerAuth, asyncHandler(async (req,
 
 // auth (customer): live orders placed by this customer in dbo.commerza_orders
 router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res) => {
+  await require('../lib/sharePoints').ensureOrderCpSchema();
   const clid = clidOf(req);
   const customer = await loadCustomer(shop, clid);
   if (!customer || customer.active !== 1) return fail(res, 'Account not found or inactive. Please sign in again.', 401);
@@ -712,8 +721,10 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
     `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
             o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.order_source,
             o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
+            COALESCE(o.return_status, 'none') AS return_status,
             o.items_json, o.delivery_breakdown_json, o.assigned_delivery_name, o.assigned_delivery_phone,
             o.created_at, o.updated_at, o.invoice_number,
+            (SELECT MAX(h.release_at) FROM dbo.commerza_order_cp_holds h WHERE h.order_id = o.id) AS cp_return_window_end,
             pm.companyname AS shop_name,
             s.awb_code, s.courier_name, s.tracking_url, s.status AS shipment_status
        FROM dbo.commerza_orders o
@@ -751,6 +762,8 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
       orderSource: str(r.order_source) || 'customer',
       paymentStatus: str(r.payment_status) || 'cod_pending',
       status: str(r.fulfillment_status) || 'pending',
+      returnStatus: str(r.return_status) || 'none',
+      cpReturnWindowEnd: r.cp_return_window_end ? new Date(r.cp_return_window_end).toISOString() : undefined,
       subtotal: Number(r.subtotal || 0),
       shipping: Number(r.delivery_fee || 0),
       total: Number(r.total_amount || 0),
@@ -771,6 +784,37 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
   });
 
   return res.json({ status: 'true', data });
+}));
+
+// A customer can request a return while a share-link CP hold is inside its product replacement window.
+router.post('/api/customer/orders/:id/return-request', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  await require('../lib/sharePoints').ensureOrderCpSchema();
+  const id = parseInt(req.params.id, 10);
+  const order = await shop.queryOne(
+    `SELECT id, fulfillment_status, return_status FROM dbo.commerza_orders
+     WHERE id = @id AND customer_clid = @clid`, { id, clid }
+  );
+  if (!order) return fail(res, 'Order not found for this customer.', 404);
+  if (String(order.fulfillment_status || '').toLowerCase() !== 'delivered') {
+    return fail(res, 'A return can only be requested after delivery.');
+  }
+  if (String(order.return_status || 'none').toLowerCase() === 'approved') {
+    return fail(res, 'This order return has already been approved.');
+  }
+  const windowEnd = await shop.scalar(
+    `SELECT MAX(release_at) FROM dbo.commerza_order_cp_holds WHERE order_id = @id`, { id }
+  );
+  if (!windowEnd || new Date(windowEnd).getTime() < Date.now()) {
+    return fail(res, 'The product return/replacement period has ended.');
+  }
+  const reason = str(req.body?.reason).slice(0, 1000);
+  await shop.query(
+    `UPDATE dbo.commerza_orders
+     SET return_status = 'requested', return_requested_at = NOW(), return_reason = @reason, updated_at = NOW()
+     WHERE id = @id AND customer_clid = @clid`, { id, clid, reason }
+  );
+  res.json({ status: 'true', message: 'Return request sent to the shop. Related CP will remain on hold until the shop reviews it.' });
 }));
 
 // auth (customer): GST tax invoice of one of the customer's own orders ({ OrderId }: commerza_orders.id).

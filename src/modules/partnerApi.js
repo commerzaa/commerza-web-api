@@ -4151,6 +4151,12 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
   const sharersBySprid = await sharePoints.shareRefsFromItems(items)
     .catch((e) => { console.error('shareRefsFromItems:', e.message); return new Map(); });
+  if (sharersBySprid.size > 0 && !customerClid) {
+    return res.status(401).json({
+      status: 'false', code: 'CP_CUSTOMER_LOGIN_REQUIRED',
+      message: 'Sign in to your customer account before placing an order through a CP share link so the buyer share can be credited to your wallet.',
+    });
+  }
 
   const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
   const createdOrders = [];
@@ -4444,6 +4450,40 @@ router.get('/api/partner/orders/:id/invoice', ...guard, asyncHandler(async (req,
   res.json({ status: 'true', invoice: out.invoice, html: out.html });
 }));
 
+async function reserveOrderCpBeforeAccept(orderId, pmid, res) {
+  const result = await sharePoints.reserveOrderSharePoints(orderId, pmid);
+  if (result.error === 'ORDER_NOT_FOUND') {
+    res.status(404).json({ status: 'false', message: 'Order not found' });
+    return false;
+  }
+  if (result.error === 'CP_RECIPIENT_MISSING') {
+    res.status(409).json({
+      status: 'false', code: 'CP_RECIPIENT_MISSING',
+      message: 'This share-link CP recipient is not linked to a member income wallet. Contact support before accepting this order.',
+    });
+    return false;
+  }
+  if (result.error === 'CP_CUSTOMER_REQUIRED') {
+    res.status(409).json({
+      status: 'false', code: 'CP_CUSTOMER_REQUIRED',
+      message: 'This share-link order has no signed-in customer account to receive the 50% buyer share. Ask the customer to sign in and place the order again.',
+    });
+    return false;
+  }
+  if (result.error === 'CP_INSUFFICIENT') {
+    const requiredCp = Number(result.requiredCp || 0);
+    const availableCp = Number(result.availableCp || 0);
+    const shortfallCp = Number(Math.max(0, requiredCp - availableCp).toFixed(2));
+    res.status(409).json({
+      status: 'false', code: 'CP_INSUFFICIENT',
+      message: `This order needs ${requiredCp.toFixed(2)} CP, but your Seller CP Wallet has ${availableCp.toFixed(2)} CP. Request ${shortfallCp.toFixed(2)} more CP and accept after Admin approves it.`,
+      requiredCp, availableCp, shortfallCp, redirectTo: '/cashback/cp-request',
+    });
+    return false;
+  }
+  return true;
+}
+
 router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -4472,6 +4512,9 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
     if (!rider) return res.status(404).json({ status: 'false', message: 'Selected delivery boy not found for this shop' });
     if (!rider.is_active) return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
+
+  if (String(existing.fulfillment_status || '').toLowerCase() === 'pending'
+    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
 
   const nextStatus = existing.fulfillment_status === 'pending' ? 'accepted' : existing.fulfillment_status;
   const updated = await db.queryOne(
@@ -4646,6 +4689,11 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
 
+  const beforeAssign = await db.queryOne(DB, 'SELECT fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!beforeAssign) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (String(beforeAssign.fulfillment_status || '').toLowerCase() === 'pending' && Boolean(markOutForDelivery)
+    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
+
   const updatedRow = await db.queryOne(
     DB,
     `UPDATE commerza_orders
@@ -4693,6 +4741,8 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   if (['out_for_delivery', 'delivered', 'cancelled'].includes(String(existingOrder.fulfillment_status || '').toLowerCase())) {
     return res.status(400).json({ status: 'false', message: `Cannot switch delivery method when order is ${existingOrder.fulfillment_status}` });
   }
+  if (String(existingOrder.fulfillment_status || '').toLowerCase() === 'pending'
+    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
 
   const updatedOrder = await db.queryOne(
     DB,
@@ -4727,7 +4777,7 @@ router.patch('/api/partner/orders/:id/payment', ...guard, requireApprovedSubscri
   const row = await db.queryOne(
     DB,
     `UPDATE commerza_orders SET payment_status = 'paid', updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid AND payment_status IN ('pending', 'cod_pending') AND fulfillment_status <> 'cancelled'
+     WHERE id = @id AND pmid = @pmid AND payment_status IN ('pending', 'cod_pending', 'payment_pending') AND fulfillment_status <> 'cancelled'
      RETURNING id, payment_status`,
     { id, pmid }
   );
@@ -4749,7 +4799,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const status = String(req.body?.status || '').trim();
-  const existing = await db.queryOne(DB, 'SELECT delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  const existing = await db.queryOne(DB, 'SELECT delivery_method, fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
   // Pickup orders are collected at the shop (delivered = collected); they never go out for delivery.
   const isPickup = String(existing.delivery_method || '').toLowerCase() === 'pickup';
@@ -4759,6 +4809,8 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   if (!allowed.includes(status)) {
     return res.status(400).json({ status: 'false', message: `Invalid status for a ${isPickup ? 'pickup' : 'delivery'} order. Allowed: ${allowed.join(', ')}` });
   }
+  if (String(existing.fulfillment_status || '').toLowerCase() === 'pending' && !['pending', 'cancelled'].includes(status)
+    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
   const updatedOrder = await db.queryOne(
     DB,
     'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid RETURNING *',
@@ -4785,13 +4837,49 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   res.json({ status: 'true', message: 'Order status updated', statusValue: status });
 }));
 
+router.patch('/api/partner/orders/:id/return-request', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await sharePoints.ensureOrderCpSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: "action must be 'approve' or 'reject'" });
+  }
+  const order = await db.queryOne(
+    DB,
+    `SELECT id, return_status FROM commerza_orders WHERE id = @id AND pmid = @pmid`, { id, pmid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (String(order.return_status || 'none').toLowerCase() !== 'requested') {
+    return res.status(409).json({ status: 'false', message: `There is no pending return request (${order.return_status || 'none'}).` });
+  }
+  const next = action === 'approve' ? 'approved' : 'rejected';
+  await db.exec(
+    DB,
+    'UPDATE commerza_orders SET return_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid',
+    { id, pmid, status: next }
+  );
+  if (action === 'approve') {
+    await sharePoints.releaseOrderSharePoints(id);
+  } else {
+    await sharePoints.processExpiredOrderSharePoints(id);
+  }
+  emitShopOrderEvent(pmid, 'order_updated', { id, returnStatus: next });
+  res.json({
+    status: 'true',
+    message: action === 'approve'
+      ? 'Return approved. Held CP has been returned to the Seller CP Wallet.'
+      : 'Return rejected. CP will be credited after the replacement window if the order remains delivered and paid.',
+    returnStatus: next,
+  });
+}));
+
 router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const order = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
-
   const settings = await db.queryOne(DB, 'SELECT * FROM commerza_shop_delivery_settings WHERE pmid = @pmid', { pmid });
   const weight = Number(req.body?.weightKg || settings?.default_weight_kg || 0.5);
   const length = Number(req.body?.lengthCm || settings?.default_length_cm || 15);
@@ -4804,6 +4892,9 @@ router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubsc
       message: 'Shiprocket credentials are not configured in backend .env (SHIPROCKET_EMAIL / SHIPROCKET_PASSWORD)',
     });
   }
+
+  if (String(order.fulfillment_status || '').toLowerCase() === 'pending'
+    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
 
   const items = Array.isArray(order.items_json) ? order.items_json : [];
   const srPayload = {

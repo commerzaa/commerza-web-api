@@ -74,8 +74,11 @@ function ensureCashbackSchema() {
           credit_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
           used_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
           available_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
+          reserved_cp NUMERIC(18,2) NOT NULL DEFAULT 0,
           updated_at TIMESTAMP NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE dbo.commerza_seller_cp_wallet
+          ADD COLUMN IF NOT EXISTS reserved_cp NUMERIC(18,2) NOT NULL DEFAULT 0;
         CREATE TABLE IF NOT EXISTS dbo.commerza_seller_cp_requests (
           id BIGSERIAL PRIMARY KEY,
           pmid BIGINT NOT NULL,
@@ -181,7 +184,7 @@ async function getCpWallet(pmid, t = null) {
   await ensureCashbackSchema();
   const runner = t || { queryOne: (sql, params) => db.queryOne(DB, sql, params) };
   let row = await runner.queryOne(
-    'SELECT pmid, credit_cp, used_cp, available_cp FROM dbo.commerza_seller_cp_wallet WHERE pmid = @pmid',
+    'SELECT pmid, credit_cp, used_cp, available_cp, reserved_cp FROM dbo.commerza_seller_cp_wallet WHERE pmid = @pmid',
     { pmid }
   );
   if (!row) {
@@ -189,7 +192,7 @@ async function getCpWallet(pmid, t = null) {
       `INSERT INTO dbo.commerza_seller_cp_wallet (pmid, credit_cp, used_cp, available_cp)
        VALUES (@pmid, 0, 0, 0)
        ON CONFLICT (pmid) DO UPDATE SET updated_at = NOW()
-       RETURNING pmid, credit_cp, used_cp, available_cp`,
+       RETURNING pmid, credit_cp, used_cp, available_cp, reserved_cp`,
       { pmid }
     );
   }
@@ -197,6 +200,7 @@ async function getCpWallet(pmid, t = null) {
     totalCredit: Number(row?.credit_cp || 0),
     totalUsed: Number(row?.used_cp || 0),
     availableCp: Number(row?.available_cp || 0),
+    reservedCp: Number(row?.reserved_cp || 0),
   };
 }
 
@@ -370,7 +374,7 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
   );
   const custLogin = !cust ? await db.queryOne(
     DB,
-    `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+    `SELECT clid, loginid, username, fname, lname, phone, emailid, member_regno, referred_member_regno
      FROM dbo.tbl_customerlogin
      WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR phone = @q OR lower(emailid) = lower(@q)
      LIMIT 1`,
@@ -630,8 +634,12 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
     { id, pmid }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'QR request not found' });
-  if (String(row.status).toLowerCase() !== 'pending') {
+  const requestStatus = String(row.status).toLowerCase();
+  if (!['pending', 'processing'].includes(requestStatus)) {
     return res.status(400).json({ status: 'false', message: `Request already ${row.status}` });
+  }
+  if (requestStatus === 'processing' && action !== 'approve') {
+    return res.status(409).json({ status: 'false', message: 'This approval is being finalized. Retry Approve to safely resume it.' });
   }
 
   if (action === 'reject') {
@@ -661,9 +669,10 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       'SELECT id, status FROM dbo.commerza_qr_cashback_requests WHERE id = @id AND pmid = @pmid FOR UPDATE',
       { id, pmid }
     );
-    if (!locked || String(locked.status).toLowerCase() !== 'pending') return 'ALREADY_PROCESSED';
+    if (!locked || !['pending', 'processing'].includes(String(locked.status).toLowerCase())) return 'ALREADY_PROCESSED';
+    const wasProcessing = String(locked.status).toLowerCase() === 'processing';
 
-    if (cpPoints > 0) {
+    if (!wasProcessing && cpPoints > 0) {
       const debited = await t.queryOne(
         `UPDATE dbo.commerza_seller_cp_wallet
          SET used_cp = used_cp + @cp,
@@ -676,7 +685,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       if (!debited) return 'INSUFFICIENT_CP';
     }
 
-    if (isCustomerRequester && customerClid > 0 && split.selfNet > 0) {
+    if (!wasProcessing && isCustomerRequester && memberRegno <= 0 && customerClid > 0 && split.selfNet > 0) {
       await creditCustomerWallet(t, {
         clid: customerClid,
         loginid: row.customer_username || String(customerClid),
@@ -688,7 +697,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
 
     await t.query(
       `UPDATE dbo.commerza_qr_cashback_requests
-       SET status = 'Approved',
+       SET status = 'Processing',
            self_gross = @selfGross,
            admin_charge = @adm,
            tds_amount = @tds,
@@ -714,7 +723,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       }
     );
 
-    await t.query(
+    if (!wasProcessing) await t.query(
       `INSERT INTO dbo.commerza_seller_cp_ledger
          (pmid, customer_regno, customer_username, customer_name, customer_mobile, customer_email, order_id, direction, cp_points, remark)
        VALUES (@pmid, @regno, @uname, @name, @mobile, @email, @orderNo, 'DEBIT', @cp, @remark)`,
@@ -754,7 +763,20 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
     levelsCredited: [],
   };
   if (isCustomerRequester) {
-    if (referralMemberRegno > 0) {
+    if (memberRegno > 0) {
+      affRes = await applyAffiliateCashbackSplit({
+        pmid,
+        shopName,
+        orderNo: row.order_no || `SQR-${id}`,
+        totalCp: cpPoints,
+        selfMemberRegno: memberRegno,
+        directReferrerRegno: referralMemberRegno,
+        creditSelfToMember: true,
+        startAtSelf: true,
+        idempotencyPrefix: `SQR-${id}`,
+        fromLabel: row.customer_username || row.customer_name || `C${customerClid}`,
+      });
+    } else if (referralMemberRegno > 0) {
       affRes = await applyAffiliateCashbackSplit({
         pmid,
         shopName,
@@ -764,6 +786,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
         directReferrerRegno: referralMemberRegno,
         creditSelfToMember: false,
         startAtSelf: true,
+        idempotencyPrefix: `SQR-${id}`,
         fromLabel: row.customer_username || row.customer_name || `C${customerClid}`,
       });
     }
@@ -777,6 +800,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       directReferrerRegno: 0,
       creditSelfToMember: true,
       startAtSelf: false,
+      idempotencyPrefix: `SQR-${id}`,
       fromLabel: row.customer_username || `M${memberRegno}`,
     });
   }
@@ -786,7 +810,8 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
   await db.query(
     DB,
     `UPDATE dbo.commerza_qr_cashback_requests
-     SET direct_pool = @dirPool,
+     SET status = 'Approved',
+         direct_pool = @dirPool,
          direct_net = @dirNet,
          direct_member_regno = @dirRegno,
          direct_member_loginid = @dirLogin,
@@ -1029,13 +1054,14 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
   if (req.user?.userType === 'customer' && Number(req.user?.clid) > 0) {
     const clRow = await db.queryOne(
       DB,
-      `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+      `SELECT clid, loginid, username, fname, lname, phone, emailid, member_regno, referred_member_regno
        FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1`,
       { clid: Number(req.user.clid) }
     );
     if (!clRow) return res.status(401).json({ status: 'false', message: 'Customer account not found' });
     requesterType = 'customer';
     customerClid = Number(clRow.clid);
+    memberRegno = Number(clRow.member_regno || 0);
     referralMemberRegno = Number(clRow.referred_member_regno || 0);
     uname = clRow.loginid || clRow.username || clRow.phone || `C${customerClid}`;
     custName = [clRow.fname, clRow.lname].filter(Boolean).join(' ').trim() || uname;
@@ -1065,7 +1091,7 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
     } else {
       const clRow = await db.queryOne(
         DB,
-        `SELECT clid, loginid, username, fname, lname, phone, emailid, referred_member_regno
+        `SELECT clid, loginid, username, fname, lname, phone, emailid, member_regno, referred_member_regno
          FROM dbo.tbl_customerlogin
          WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR phone = @q OR lower(emailid) = lower(@q)
          LIMIT 1`,
@@ -1074,6 +1100,7 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
       if (!clRow) return res.status(404).json({ status: 'false', message: 'Customer or Member account not found' });
       requesterType = 'customer';
       customerClid = Number(clRow.clid);
+      memberRegno = Number(clRow.member_regno || 0);
       referralMemberRegno = Number(clRow.referred_member_regno || 0);
       uname = clRow.loginid || clRow.username || clRow.phone || memberId;
       custName = [clRow.fname, clRow.lname].filter(Boolean).join(' ').trim() || uname;
