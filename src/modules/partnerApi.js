@@ -25,6 +25,8 @@ const {
   getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
 const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
+const { shopOrderStreams, emitShopOrderEvent } = require('../lib/shopEvents');
+const fcmPush = require('../lib/fcmPush');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
 const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { ensureBrandSchema } = require('./brands-admin');
@@ -57,21 +59,7 @@ const guard = [auth, requireType('merchant'), partnerMenuAccess];
 const PRODUCT_DELETED = 3;
 router.use('/api/partner', portalMethodLimiter);
 
-// Live per-shop SSE subscribers (`pmid -> Set<express.Response>`) so new storefront
-// orders appear in the shop's Partner Portal immediately without waiting for a refresh.
-const shopOrderStreams = new Map();
-function emitShopOrderEvent(pmid, event, payload) {
-  const subs = shopOrderStreams.get(Number(pmid));
-  if (!subs || subs.size === 0) return;
-  const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const res of subs) {
-    try {
-      res.write(frame);
-    } catch {
-      subs.delete(res);
-    }
-  }
-}
+// Live per-shop SSE subscribers imported from ../lib/shopEvents
 
 async function getPartnerSubscriptionState(pmid) {
   await ensureCommerzaSchema();
@@ -4151,12 +4139,9 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         breakdown: JSON.stringify(breakdown),
         sub: shopSubtotal,
         total: totalAmount,
-        // The storefront does not receive verified gateway callbacks yet. Never mark an online
-        // payment as paid simply because the client selected UPI/card.
-        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
         // No online payment is taken on this public endpoint, so the order is never marked paid here: COD waits for
         // cash, anything else waits for payment until the shop confirms it (PATCH /api/partner/orders/:id/payment).
-        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'pending',
+        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
         items: JSON.stringify(storeQuote.items),
       }
     );
@@ -4170,9 +4155,8 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
         .catch((e) => console.error('recordOrderSharePoints:', e.message));
     }
-    if (row && String(row.delivery_method || '').toLowerCase() === 'local') {
-      await notifyNearbyDeliveryBoys(row).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
-    }
+    // Do NOT dispatch riders on unapproved 'pending' orders — riders are notified only after
+    // the partner accepts the order and chooses Local Delivery (POST /api/partner/orders/:id/approve).
     if (row) {
       await routeOrderToTerritoryFranchise(row, storeQuote).catch((e) =>
         console.error('routeOrderToTerritoryFranchise:', e.message)
@@ -4354,11 +4338,13 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
     `SELECT o.*, s.provider, s.awb_code, s.courier_name, s.status AS shipment_status, s.tracking_url,
             sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
             pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode,
-            du.vehicle_type AS delivery_vehicle_type, du.vehicle_number AS delivery_vehicle_number
+            du.vehicle_type AS delivery_vehicle_type, du.vehicle_number AS delivery_vehicle_number,
+            du.current_latitude AS rider_latitude, du.current_longitude AS rider_longitude,
+            du.location_updated_at AS rider_location_updated_at
      FROM commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN commerza_shop_details sd ON sd.pmid = o.pmid
-     LEFT JOIN commerza_partner_staff du ON du.id = o.assigned_delivery_user_id AND du.pmid = o.pmid
+     LEFT JOIN commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
      LEFT JOIN LATERAL (
        SELECT * FROM commerza_shipments sh WHERE sh.order_id = o.id ORDER BY sh.id DESC LIMIT 1
      ) s ON TRUE
@@ -4464,9 +4450,9 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
         billing_customer_name: updated.customer_name || 'Customer',
         billing_last_name: '',
         billing_address: updated.delivery_address || 'NA',
-        billing_city: 'City',
+        billing_city: String(updated.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || 'City',
         billing_pincode: updated.delivery_pincode || '110001',
-        billing_state: 'State',
+        billing_state: updated.delivery_state || 'State',
         billing_country: 'India',
         billing_email: updated.customer_email || 'customer@commerzaa.com',
         billing_phone: updated.customer_phone || '9999999999',
@@ -4534,6 +4520,15 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   }
 
   emitShopOrderEvent(pmid, 'order_updated', { id: updated.id, fulfillmentStatus: updated.fulfillment_status, deliveryMethod: method });
+  fcmPush.notifyCustomerOrderStatus(
+    id,
+    `Order #${updated.order_number} Accepted`,
+    method === 'shiprocket'
+      ? (shiprocketBooked ? `Shipped via ${courierName || 'Shiprocket'}${awbCode ? ` (AWB: ${awbCode})` : ''}.` : 'Your order was accepted for courier dispatch.')
+      : method === 'pickup'
+        ? 'Your order was accepted for Store Pickup.'
+        : (rider ? `Rider ${rider.full_name} is assigned to your order.` : 'Your order was accepted! Finding a nearby delivery rider.')
+  ).catch(() => {});
 
   res.json({
     status: 'true',
@@ -4609,6 +4604,7 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name, riderPhone: rider.phone || '', force: true });
   }
 
+  emitShopOrderEvent(pmid, 'order_updated', { id, fulfillmentStatus: updatedRow.fulfillment_status, assignedDeliveryName: rider.full_name });
   res.json({ status: 'true', message: `Order assigned to ${rider.full_name}`, deliveryBoy: rider });
 }));
 
@@ -4621,10 +4617,20 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
   }
 
+  const existingOrder = await db.queryOne(DB, 'SELECT fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!existingOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (['out_for_delivery', 'delivered', 'cancelled'].includes(String(existingOrder.fulfillment_status || '').toLowerCase())) {
+    return res.status(400).json({ status: 'false', message: `Cannot switch delivery method when order is ${existingOrder.fulfillment_status}` });
+  }
+
   const updatedOrder = await db.queryOne(
     DB,
     `UPDATE commerza_orders
      SET delivery_method = @method,
+         assigned_delivery_user_id = CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_delivery_user_id END,
+         assigned_delivery_name = CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_name END,
+         assigned_delivery_phone = CASE WHEN @method = 'shiprocket' THEN '' ELSE assigned_delivery_phone END,
+         assigned_at = CASE WHEN @method = 'shiprocket' THEN NULL ELSE assigned_at END,
          fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted'
                                    WHEN fulfillment_status = 'ready_for_pickup' THEN 'preparing' -- was a pickup order
                                    ELSE fulfillment_status END,
@@ -4638,6 +4644,7 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
   orderEmails.notifyOrderStatus(id, updatedOrder.fulfillment_status);
+  emitShopOrderEvent(pmid, 'order_updated', { id, fulfillmentStatus: updatedOrder.fulfillment_status, deliveryMethod: method });
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
 }));
 
@@ -4695,9 +4702,15 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   if (status === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
   if (status === 'delivered') orderSms.notifyDelivered(id); // customer SMS
   orderEmails.notifyOrderStatus(id, status);
-  if (['pending', 'accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
+  if (['accepted', 'preparing'].includes(status) && String(updatedOrder.delivery_method || '').toLowerCase() === 'local') {
     await notifyNearbyDeliveryBoys(updatedOrder).catch(() => { });
   }
+  emitShopOrderEvent(pmid, 'order_updated', { id, fulfillmentStatus: status });
+  fcmPush.notifyCustomerOrderStatus(
+    id,
+    `Order #${updatedOrder.order_number} Update`,
+    `Your order status is now: ${status.replace(/_/g, ' ')}.`
+  ).catch(() => {});
   res.json({ status: 'true', message: 'Order status updated', statusValue: status });
 }));
 
@@ -4729,9 +4742,9 @@ router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubsc
     billing_customer_name: order.customer_name || 'Customer',
     billing_last_name: '',
     billing_address: order.delivery_address || 'NA',
-    billing_city: 'City',
+    billing_city: String(order.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || 'City',
     billing_pincode: order.delivery_pincode || '110001',
-    billing_state: 'State',
+    billing_state: order.delivery_state || 'State',
     billing_country: 'India',
     billing_email: order.customer_email || 'customer@commerzaa.com',
     billing_phone: order.customer_phone || '9999999999',
@@ -4792,6 +4805,7 @@ router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubsc
     courierName,
     trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
   });
+  emitShopOrderEvent(pmid, 'order_updated', { id: order.id, fulfillmentStatus: 'shipped', deliveryMethod: 'shiprocket', awbCode });
 
   res.json({ status: 'true', message: 'Shiprocket shipment created', awbCode, courierName, shiprocket: srRes });
 }));

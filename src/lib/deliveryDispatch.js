@@ -1,6 +1,7 @@
 'use strict';
 const db = require('../db');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
+const fcmPush = require('./fcmPush');
 
 const DB = 'shopping';
 const DEFAULT_RADIUS_KM = 3.0;
@@ -82,15 +83,16 @@ const HAVERSINE_SQL = (latA, lngA, latB, lngB) => `(
 )`;
 
 /**
- * Notify all active & online delivery boys within 3 km of the pickup premises
- * for an unassigned local order (from customer, website/app, merchant, or franchise).
+ * Notify active & online delivery boys for an unassigned local order:
+ *   Tier 1: Partner's own active & available riders (matching order.pmid).
+ *   Tier 2: Nearby active & available franchise/network riders within radiusKm (fallback when Tier 1 has 0 riders).
  */
 async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } = {}) {
   if (!order || !order.id) return [];
   if (String(order.delivery_method || 'local').toLowerCase() !== 'local') return [];
   if (order.assigned_delivery_user_id != null) return [];
   const status = String(order.fulfillment_status || 'pending').toLowerCase();
-  if (!['pending', 'accepted', 'preparing'].includes(status)) return [];
+  if (!['accepted', 'preparing'].includes(status)) return [];
 
   await ensureDispatchSchema();
 
@@ -104,14 +106,8 @@ async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } 
     { pmid: Number(order.pmid || 1) }
   );
 
-  const pickupLat =
-    shop?.shop_lat != null
-      ? Number(shop.shop_lat)
-      : (order.customer_latitude != null ? Number(order.customer_latitude) : null);
-  const pickupLng =
-    shop?.shop_lng != null
-      ? Number(shop.shop_lng)
-      : (order.customer_longitude != null ? Number(order.customer_longitude) : null);
+  const pickupLat = shop?.shop_lat != null ? Number(shop.shop_lat) : null;
+  const pickupLng = shop?.shop_lng != null ? Number(shop.shop_lng) : null;
 
   const riders = await db.query(
     DB,
@@ -134,33 +130,12 @@ async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } 
   const sourceLabel = sourceLabelMap[sourceKey] || 'Local';
   const shopName = shop?.shop_name || 'Nearby Premises';
   const fee = Number(order.delivery_fee || 40);
+  const orderPmid = Number(order.pmid || 1);
 
-  const notified = [];
-  for (const r of riders) {
-    const hasBothCoords =
-      pickupLat != null &&
-      pickupLng != null &&
-      r.current_latitude != null &&
-      r.current_longitude != null;
-
-    let distKm = 0;
-    if (hasBothCoords) {
-      distKm = haversineKm(
-        Number(r.current_latitude),
-        Number(r.current_longitude),
-        pickupLat,
-        pickupLng
-      );
-      if (distKm > radiusKm) continue;
-    } else if (Number(r.pmid) !== Number(order.pmid)) {
-      // Without coordinates, only fall back to riders belonging to the same shop/premises
-      continue;
-    }
-
+  const insertNotif = async (r, distKm, tierLabel) => {
     const title = `New ${sourceLabel} Order #${order.order_number || order.id}`;
-    const body = `${shopName} (${distKm.toFixed(1)} km away) • Earn ₹${fee.toFixed(0)} • Tap to pick before another partner accepts.`;
-
-    const inserted = await db.queryOne(
+    const body = `${shopName} (${distKm.toFixed(1)} km away • ${tierLabel}) • Earn ₹${fee.toFixed(0)} • Tap to pick before another partner accepts.`;
+    return db.queryOne(
       DB,
       `INSERT INTO dbo.commerza_delivery_notifications
          (uid, order_id, order_number, pmid, order_source, title, body, distance_km)
@@ -172,14 +147,54 @@ async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } 
         uid: Number(r.id),
         orderId: Number(order.id),
         orderNumber: String(order.order_number || `CMZ-${order.id}`),
-        pmid: Number(order.pmid || 1),
+        pmid: orderPmid,
         orderSource: sourceKey,
         title,
         body,
         distKm,
       }
     );
+  };
+
+  // Tier 1: Partner's own riders (same pmid)
+  const notified = [];
+  for (const r of riders) {
+    if (Number(r.pmid) !== orderPmid) continue;
+    let distKm = 0;
+    if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
+      distKm = haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng);
+    }
+    const inserted = await insertNotif(r, distKm, 'Store Rider');
     if (inserted) notified.push(inserted);
+  }
+
+  // Tier 2: Nearby franchise / network riders fallback when partner has 0 available riders
+  if (notified.length === 0) {
+    const fallbackRadius = Math.max(Number(radiusKm || DEFAULT_RADIUS_KM), 10);
+    for (const r of riders) {
+      if (Number(r.pmid) === orderPmid) continue;
+      const hasBothCoords =
+        pickupLat != null &&
+        pickupLng != null &&
+        r.current_latitude != null &&
+        r.current_longitude != null;
+
+      if (!hasBothCoords) continue;
+      const distKm = haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng);
+      if (distKm > fallbackRadius) continue;
+
+      const inserted = await insertNotif(r, distKm, 'Nearby Franchise');
+      if (inserted) notified.push(inserted);
+    }
+  }
+
+  if (notified.length > 0) {
+    fcmPush.notifyRiderIds(
+      notified.map((n) => n.uid),
+      `New ${sourceLabel} Order #${order.order_number || order.id}`,
+      `${shopName} • Earn ₹${fee.toFixed(0)} • Tap to pick before another rider accepts.`,
+      { type: 'new_local_order', orderId: order.id, orderNumber: order.order_number || '' }
+    ).catch(() => {});
   }
 
   return notified;

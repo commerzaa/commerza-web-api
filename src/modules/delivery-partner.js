@@ -13,6 +13,8 @@ const { checkEmailVerifiedToken, sendEmailOtpFor, verifyEmailOtpFor } = require(
 // customer SMS & email copies: delivery OTP at pickup, status updates, "delivered" at the end
 const orderSms = require('../lib/orderSms');
 const orderEmails = require('../lib/orderEmails');
+const { emitShopOrderEvent } = require('../lib/shopEvents');
+const fcmPush = require('../lib/fcmPush');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -780,6 +782,25 @@ router.post('/api/delivery/location', ...guard, asyncHandler(async (req, res) =>
      WHERE id = @uid`,
     { lat, lng, uid: req.user.uid }
   );
+  const activeOrders = await db.query(
+    DB,
+    `SELECT id, order_number, pmid
+     FROM dbo.commerza_orders
+     WHERE assigned_delivery_user_id = @uid
+       AND fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')`,
+    { uid: req.user.uid }
+  );
+  const updatedAt = new Date().toISOString();
+  for (const ord of activeOrders) {
+    emitShopOrderEvent(ord.pmid, 'rider_location', {
+      orderId: ord.id,
+      orderNumber: ord.order_number,
+      riderId: req.user.uid,
+      latitude: lat,
+      longitude: lng,
+      updatedAt,
+    });
+  }
   res.json({ status: 'true', latitude: lat, longitude: lng });
 }));
 
@@ -1093,30 +1114,32 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
 }));
 
 function buildNearbyOrderFilter(rider) {
+  const notifiedClause = `EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = o.id AND dn.uid = @uid)`;
   const hasRiderCoords = rider?.current_latitude != null && rider?.current_longitude != null;
   if (!hasRiderCoords) {
     return {
       distSelect: '0.8::numeric AS pickup_distance_km',
-      radiusWhere: 'o.pmid = @pmid',
+      radiusWhere: `(o.pmid = @pmid OR ${notifiedClause})`,
       params: {},
     };
   }
   const distExpr = HAVERSINE_SQL(
     '@riderLat',
     '@riderLng',
-    'COALESCE(sd.latitude, o.customer_latitude)',
-    'COALESCE(sd.longitude, o.customer_longitude)'
+    'sd.latitude',
+    'sd.longitude'
   );
   return {
-    distSelect: `CASE WHEN COALESCE(sd.latitude, o.customer_latitude) IS NOT NULL AND COALESCE(sd.longitude, o.customer_longitude) IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
+    distSelect: `CASE WHEN sd.latitude IS NOT NULL AND sd.longitude IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
     radiusWhere: `(
-      (COALESCE(sd.latitude, o.customer_latitude) IS NOT NULL AND COALESCE(sd.longitude, o.customer_longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)
-      OR (COALESCE(sd.latitude, o.customer_latitude) IS NULL AND o.pmid = @pmid)
+      ${notifiedClause}
+      OR (sd.latitude IS NOT NULL AND sd.longitude IS NOT NULL AND ${distExpr} <= @radiusKm)
+      OR (sd.latitude IS NULL AND o.pmid = @pmid)
     )`,
     params: {
       riderLat: Number(rider.current_latitude),
       riderLng: Number(rider.current_longitude),
-      radiusKm: DEFAULT_RADIUS_KM,
+      radiusKm: Math.max(DEFAULT_RADIUS_KM, 10),
     },
   };
 }
@@ -1153,10 +1176,8 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
       ) ca ON TRUE
        WHERE o.delivery_method = 'local'
          AND ${ radiusWhere }
-         AND(
-        (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN('pending', 'accepted', 'preparing'))
-           OR(o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
-    )
+         AND o.assigned_delivery_user_id IS NULL
+         AND o.fulfillment_status IN ('accepted', 'preparing')
   ) sub
      ORDER BY
        CASE WHEN sub.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
@@ -1199,10 +1220,8 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
      ) ca ON TRUE
      WHERE o.delivery_method = 'local'
        AND ${radiusWhere}
-       AND (
-         (o.assigned_delivery_user_id IS NULL AND o.fulfillment_status IN ('pending', 'accepted', 'preparing'))
-         OR (o.assigned_delivery_user_id = @uid AND o.fulfillment_status = 'pending')
-       )
+       AND o.assigned_delivery_user_id IS NULL
+       AND o.fulfillment_status IN ('accepted', 'preparing')
      ORDER BY
        CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
        pickup_distance_km ASC,
@@ -1219,8 +1238,7 @@ router.get('/api/delivery/orders/history', ...guard, asyncHandler(async (req, re
   const rows = await db.query(
     DB,
     `${ORDER_SELECT}
-     WHERE o.pmid = @pmid
-       AND o.assigned_delivery_user_id = @uid
+     WHERE o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('delivered', 'cancelled')
      ORDER BY o.updated_at DESC, o.id DESC
      LIMIT 50`,
@@ -1246,6 +1264,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const distCheckSql = hasRiderCoords
     ? `AND (
          assigned_delivery_user_id = @uid
+         OR EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = dbo.commerza_orders.id AND dn.uid = @uid)
          OR NOT EXISTS (
            SELECT 1
            FROM dbo.commerza_shop_details sd
@@ -1270,7 +1289,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
      WHERE id = @id
        AND delivery_method = 'local'
        AND (
-         (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('pending', 'accepted', 'preparing'))
+         (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('accepted', 'preparing'))
          OR assigned_delivery_user_id = @uid
   )
        ${ distCheckSql }
@@ -1283,7 +1302,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
       phone: rider.phone || '',
       riderLat: hasRiderCoords ? Number(rider.current_latitude) : 0,
       riderLng: hasRiderCoords ? Number(rider.current_longitude) : 0,
-      radiusKm: DEFAULT_RADIUS_KM,
+      radiusKm: Math.max(DEFAULT_RADIUS_KM, 10),
     }
   );
   if (!updated) {
@@ -1304,7 +1323,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     }
     return res.status(409).json({ status: 'false', message: 'Order is no longer available for local delivery' });
   }
-  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
+  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id`, { id });
 
   await db.exec(
     DB,
@@ -1313,13 +1332,24 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   ).catch(() => {});
 
   orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name || '', riderPhone: rider.phone || '', force: true });
+  if (row) {
+    emitShopOrderEvent(row.pmid, 'order_updated', {
+      id: row.id,
+      fulfillmentStatus: row.fulfillment_status,
+      assignedDeliveryName: row.assigned_delivery_name,
+    });
+    fcmPush.notifyCustomerOrderStatus(
+      id,
+      `Rider Assigned for #${row.order_number}`,
+      `${rider.full_name || 'A delivery partner'} picked your order and is heading to the store.`
+    ).catch(() => {});
+  }
 
   res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
 router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
-  const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
   const appStatus = String(req.body?.status || '').trim();
   const mapToDb = {
@@ -1332,18 +1362,37 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
     cancelled: 'cancelled',
   };
   const dbStatus = mapToDb[appStatus] || 'out_for_delivery';
+  if (dbStatus === 'delivered') {
+    await orderSms.ensureColumns();
+    const check = await db.queryOne(
+      DB,
+      'SELECT delivery_otp_verified_at FROM dbo.commerza_orders WHERE id = @id AND assigned_delivery_user_id = @uid',
+      { id, uid: req.user.uid }
+    );
+    if (!check?.delivery_otp_verified_at) {
+      return res.status(400).json({ status: 'false', message: 'Customer Delivery OTP must be verified before marking delivered' });
+    }
+  }
   await db.exec(
     DB,
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = @status, updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid AND assigned_delivery_user_id = @uid`,
-    { id, pmid, uid: req.user.uid, status: dbStatus }
+     WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid, status: dbStatus }
   );
   if (dbStatus === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
   if (dbStatus === 'delivered') orderSms.notifyDelivered(id);
   orderEmails.notifyOrderStatus(id, dbStatus);
-const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id AND o.pmid = @pmid`, { id, pmid });
-res.json({ status: 'true', data: formatOrderForApp(row) });
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
+  if (row) {
+    emitShopOrderEvent(row.pmid, 'order_updated', { id: row.id, fulfillmentStatus: row.fulfillment_status });
+    fcmPush.notifyCustomerOrderStatus(
+      id,
+      `Order #${row.order_number} Update`,
+      `Your delivery status is now: ${dbStatus.replace(/_/g, ' ')}.`
+    ).catch(() => {});
+  }
+  res.json({ status: 'true', data: formatOrderForApp(row) });
 }));
 
 router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(async (req, res) => {
@@ -1359,7 +1408,7 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = 'out_for_delivery', updated_at = NOW()
      WHERE id = @id AND assigned_delivery_user_id = @uid
-     RETURNING id`,
+     RETURNING id, pmid`,
     { id, uid: req.user.uid }
   );
   if (!updated) {
@@ -1367,23 +1416,52 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
   }
   await orderSms.sendDeliveryOtp(id); // the customer gets the code to give the rider at the door
   orderEmails.notifyOrderStatus(id, 'out_for_delivery');
+  emitShopOrderEvent(updated.pmid, 'order_updated', { id: updated.id, fulfillmentStatus: 'out_for_delivery' });
+  fcmPush.notifyCustomerOrderStatus(
+    id,
+    'Order Picked Up & Out for Delivery!',
+    'Your order is on the way. Check your SMS/email for the 4-digit delivery OTP.'
+  ).catch(() => {});
   res.json({ status: 'true', verified: true });
 }));
 
 router.post('/api/delivery/orders/:id/verify-delivery', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
+  await orderSms.ensureColumns();
   const id = parseInt(req.params.id, 10);
   const otp = String(req.body?.deliveryOtp || '').trim();
   const expectedOtp = await orderSms.storedDeliveryOtp(id);
   if (!expectedOtp || otp !== expectedOtp) {
     return res.status(400).json({ status: 'false', message: 'Invalid Customer Delivery OTP' });
   }
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_orders SET delivery_otp_verified_at = NOW(), updated_at = NOW() WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid }
+  );
   res.json({ status: 'true', verified: true });
 }));
 
 router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
+  await orderSms.ensureColumns();
   const id = parseInt(req.params.id, 10);
+  const existing = await db.queryOne(
+    DB,
+    'SELECT id, pmid, delivery_otp_verified_at FROM dbo.commerza_orders WHERE id = @id AND assigned_delivery_user_id = @uid',
+    { id, uid: req.user.uid }
+  );
+  if (!existing) {
+    return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
+  }
+  if (!existing.delivery_otp_verified_at) {
+    const providedOtp = String(req.body?.deliveryOtp || '').trim();
+    const expectedOtp = await orderSms.storedDeliveryOtp(id);
+    if (!providedOtp || !expectedOtp || providedOtp !== expectedOtp) {
+      return res.status(400).json({ status: 'false', message: 'Customer Delivery OTP verification is required to complete delivery' });
+    }
+    await db.exec(DB, 'UPDATE dbo.commerza_orders SET delivery_otp_verified_at = NOW() WHERE id = @id', { id });
+  }
   const isCodCollected = Boolean(req.body?.isCodCollected);
   await db.exec(
     DB,
@@ -1401,7 +1479,30 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
   orderSms.notifyDelivered(id);
   orderEmails.notifyOrderStatus(id, 'delivered');
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
+  if (row) {
+    emitShopOrderEvent(row.pmid, 'order_updated', { id: row.id, fulfillmentStatus: 'delivered' });
+    fcmPush.notifyCustomerOrderStatus(
+      id,
+      `Order #${row.order_number} Delivered!`,
+      'Your order has been delivered. Thank you for shopping with Commerzaa!'
+    ).catch(() => {});
+  }
   res.json({ status: 'true', data: formatOrderForApp(row) });
+}));
+
+// Register / refresh delivery rider device FCM token for free push notifications
+router.post('/api/delivery/fcm-token', ...guard, asyncHandler(async (req, res) => {
+  await fcmPush.ensureFcmColumns();
+  const fcmToken = String(req.body?.fcmToken || req.body?.token || '').trim();
+  if (!fcmToken) {
+    return res.status(400).json({ status: 'false', message: 'fcmToken is required' });
+  }
+  await db.exec(
+    DB,
+    'UPDATE dbo.commerza_partner_staff SET fcm_token = @tok WHERE id = @uid',
+    { tok: fcmToken, uid: req.user.uid }
+  );
+  res.json({ status: 'true', message: 'Rider FCM token saved' });
 }));
 
 // ---- Delivery Partner Notifications (3km nearby local order alerts) -------------------------
