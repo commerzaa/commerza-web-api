@@ -3157,7 +3157,16 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     if (!unit) return fail(`Unknown unit '${row.unit}'. Use one of: ${units.map((u) => u.code).join(', ')}`);
     const hsnCheck = gstRates.checkHsn(row.hsn);
     if (hsnCheck.error) return fail(hsnCheck.error);
+    // Optional offer: % off the selling price from a start date to an end date, optionally between two times each day.
+    let offer = null;
+    if (row.offer && String(row.offer.offerValue ?? '').trim() !== '') {
+      if (!row.offer.endDate) return fail('Offer: choose the end date');
+      const read = productOffers.readOffer({ ...row.offer, offerType: 'percent' });
+      if (read.error) return fail(`Offer: ${read.error}`);
+      offer = read.values;
+    }
     return {
+      offer,
       title,
       catid,
       subcatid,
@@ -3288,14 +3297,16 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
       await t.query('UPDATE commerza_product_meta SET upload_id = @uploadId WHERE sprid = @sprid', { uploadId, sprid });
       // Products from an Excel upload need no admin approval: approved and live at once (Add Product still waits).
       await t.query('UPDATE ims_subproduct SET isverified = 1, isactive = true WHERE sprid = @sprid', { sprid });
+      if (r.offer) await productOffers.applyOffer(t, [sprid], r.offer);
       out.push({ mprid, sprid, title: r.title });
     }
-    return { uploadId, products: out, replaced, newSubcategories: newSubs };
+    return { uploadId, products: out, replaced, newSubcategories: newSubs, offers: rows.filter((r) => r.offer).length };
   });
 
   res.status(201).json({
     status: 'true',
     message: `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded and live in your shop`
+      + (created.offers ? `. Offer set on ${created.offers} product${created.offers === 1 ? '' : 's'}` : '')
       + (created.newSubcategories.length ? `. New subcategor${created.newSubcategories.length === 1 ? 'y' : 'ies'} added: ${created.newSubcategories.join(', ')}` : '')
       + (created.replaced ? `. Replaced ${created.replaced.fileName}: its ${created.replaced.deletedProducts} product${created.replaced.deletedProducts === 1 ? '' : 's'} deleted` : ''),
     replaced: created.replaced,

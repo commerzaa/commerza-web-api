@@ -39,7 +39,7 @@ function at(dateStr, hhmm, seconds = 0) {
 const addDays = (date, n) => { const d = new Date(date); d.setDate(d.getDate() + n); return d; };
 
 /**
- * Reads { offerType, offerValue, startDate, days, dailyStart, dailyEnd } into what is saved, or { error }.
+ * Reads { offerType, offerValue, startDate, days | endDate, dailyStart, dailyEnd } into what is saved, or { error }.
  * dailyStart / dailyEnd empty = all day. An end time before the start time runs past midnight (10 PM to 2 AM).
  */
 function readOffer(input = {}) {
@@ -50,11 +50,19 @@ function readOffer(input = {}) {
   if (!Number.isFinite(value) || value <= 0) return { error: 'Enter the offer value (more than 0)' };
   if (type === 'percent' && (value < 1 || value > 90)) return { error: 'Offer percentage must be between 1 and 90' };
 
-  const days = Number(input.days);
-  if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) return { error: `Number of days must be a whole number from 1 to ${MAX_DAYS}` };
   const startDate = String(input.startDate || todayIst()).slice(0, 10);
   if (!DATE_RE.test(startDate) || Number.isNaN(at(startDate, '00:00').getTime())) return { error: 'Enter a valid offer start date' };
   if (startDate < todayIst()) return { error: 'The offer start date cannot be in the past' };
+  // An end date (last day, included) may be given instead of the number of days.
+  let days = Number(input.days);
+  if (input.endDate !== undefined && input.endDate !== null) {
+    const endDate = String(input.endDate).slice(0, 10);
+    if (!DATE_RE.test(endDate) || Number.isNaN(at(endDate, '00:00').getTime())) return { error: 'Enter a valid offer end date' };
+    if (endDate < startDate) return { error: 'The offer end date cannot be before the start date' };
+    days = Math.round((at(endDate, '00:00').getTime() - at(startDate, '00:00').getTime()) / 86400000) + 1;
+    if (days > MAX_DAYS) return { error: `The offer can run for at most ${MAX_DAYS} days` };
+  }
+  if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) return { error: `Number of days must be a whole number from 1 to ${MAX_DAYS}` };
 
   const ds = String(input.dailyStart || '').trim();
   const de = String(input.dailyEnd || '').trim();

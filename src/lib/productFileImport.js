@@ -6,6 +6,7 @@
  * Every file becomes a grid (rows of cells). A row whose cells look like column titles (Item / Product Name, MRP,
  * Rate / Offer Price, Stock, ...) starts a table; the rows under it become products until the next header. A row
  * with a single text cell between tables (e.g. "Rice & Grains") is kept as the section name, used to suggest a category.
+ * Optional offer columns: Offer % (or Discount %), Offer Start Date, Offer End Date, Offer Start Time, Offer End Time.
  */
 const XLSX = require('xlsx');
 
@@ -14,6 +15,12 @@ const MAX_ROWS = 1000;
 /** Column titles, checked in this order (first match wins), against the header cell text in lower case. */
 const HEADER_FIELDS = [
   ['skip', /^(s\.?\s*no\.?|sl\.?\s*no\.?|sr\.?\s*no\.?|#|no\.?)$/],
+  // Offer columns before 'price' ("Offer ..." would otherwise be read as the selling price). Times before dates.
+  ['offerStartTime', /\b(offer|discount)\b.*\b(start|from)\s*time\b|^(start|from)\s*time$/],
+  ['offerEndTime', /\b(offer|discount)\b.*\b(end|to|till)\s*time\b|^(end|to)\s*time$/],
+  ['offerStartDate', /\b(offer|discount)\b.*\b(start|from)\b|^(start|from)\s*date$/],
+  ['offerEndDate', /\b(offer|discount)\b.*\b(end|to|till|until|expiry|expires)\b|^(end|to)\s*date$|valid\s*(till|until|upto)/],
+  ['offerPercent', /^(?!.*\b(gst|tax|cgst|sgst|igst|margin|commission)\b).*(%|\bpercent(age)?\b|\bpct\b)/],
   ['mrp', /\bm\.?r\.?p\b|max(imum)?\s*retail/],
   // Before 'code': "HSN Code" / "HSN/SAC" is the HSN, not the product code.
   ['hsn', /\bhsn\b/],
@@ -62,6 +69,44 @@ function money(v) {
 function hsnCell(v) {
   const s = clean(v).replace(/[\s.-]/g, '');
   return /^\d{3}$|^\d{5}$|^\d{7}$/.test(s) ? `0${s}` : s;
+}
+
+/** "20", "20%", "20 %" → 20; a fraction from a % cell ("0.2") → 20; else null. */
+function percentCell(v) {
+  const s = clean(v).replace(/\s*%$/, '').trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) return null;
+  const n = Number(s);
+  return Number((n > 0 && n < 1 && !/%/.test(clean(v)) ? n * 100 : n).toFixed(2));
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+/** "2026-12-20", "20-12-2026", "20/12/2026", "20.12.26", "20 Dec 2026" → "2026-12-20"; else ''. Day first (India). */
+function dateCell(v) {
+  const s = clean(v).toLowerCase();
+  const out = (y, m, d) => {
+    const yy = y < 100 ? 2000 + y : y;
+    const dt = new Date(yy, m - 1, d);
+    return dt.getFullYear() === yy && dt.getMonth() === m - 1 && dt.getDate() === d
+      ? `${yy}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : '';
+  };
+  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return out(+m[1], +m[2], +m[3]);
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/);
+  if (m) return out(+m[3], +m[2], +m[1]);
+  m = s.match(/^(\d{1,2})[\s-]*([a-z]{3})[a-z]*[\s,-]*(\d{2}|\d{4})$/);
+  if (m && MONTHS.includes(m[2])) return out(+m[3], MONTHS.indexOf(m[2]) + 1, +m[1]);
+  return '';
+}
+
+/** "13:00", "1:00 PM", "1 pm", "13:00:00" → "13:00"; else ''. */
+function timeCell(v) {
+  const m = clean(v).toLowerCase().match(/^(\d{1,2})(?:[:.](\d{2}))?(?::\d{2})?\s*(am|pm)?$/);
+  if (!m) return '';
+  let h = Number(m[1]);
+  const min = Number(m[2] || 0);
+  if (m[3]) { if (h < 1 || h > 12) return ''; h = (h % 12) + (m[3] === 'pm' ? 12 : 0); }
+  if (!m[2] && !m[3]) return ''; // a bare number is not a time
+  return h <= 23 && min <= 59 ? `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}` : '';
 }
 
 function wholeNumber(v) {
@@ -146,6 +191,11 @@ function rowsFromGrid(grid, source) {
       categoryText: r.category || section || '',
       description: r.description || '',
       hsn: hsnCell(r.hsn),
+      offerPercent: percentCell(r.offerPercent),
+      offerStartDate: dateCell(r.offerStartDate),
+      offerEndDate: dateCell(r.offerEndDate),
+      offerStartTime: timeCell(r.offerStartTime),
+      offerEndTime: timeCell(r.offerEndTime),
     });
     if (rows.length >= MAX_ROWS) break;
   }
@@ -157,10 +207,11 @@ function rowsFromGrid(grid, source) {
 function gridFromSheet(buffer) {
   // sheetRows: read at most this many rows of each sheet (a small zipped file can hold millions of rows and would
   // block the server while it is expanded); extra rows are over the import limit anyway.
-  const wb = XLSX.read(buffer, { type: 'buffer', raw: false, sheetRows: MAX_ROWS + 100 });
+  // cellDates + dateNF: date cells come out as 2026-12-20 (not 12/20/26), for the offer dates.
+  const wb = XLSX.read(buffer, { type: 'buffer', raw: false, sheetRows: MAX_ROWS + 100, cellDates: true, dateNF: 'yyyy-mm-dd' });
   const grid = [];
   for (const name of wb.SheetNames.slice(0, 20)) {
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '', raw: false, blankrows: false });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: '', raw: false, blankrows: false, dateNF: 'yyyy-mm-dd' });
     grid.push(...rows.map((r) => r.map((c) => String(c ?? ''))));
     grid.push([]);
   }
@@ -220,4 +271,4 @@ function suggestCategory(text, categories, subcategories) {
   return best ? { catid: best.catid, subcatid: 0 } : null;
 }
 
-module.exports = { readProductFile, rowsFromGrid, parsePack, money, suggestCategory, MAX_ROWS };
+module.exports = { readProductFile, rowsFromGrid, parsePack, money, percentCell, dateCell, timeCell, suggestCategory, MAX_ROWS };
