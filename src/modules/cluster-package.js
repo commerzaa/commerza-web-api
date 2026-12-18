@@ -138,32 +138,66 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
   // PORT-NOTE: @TotalCount OUT was only parsed into an unused local; not re-parsed here.
   const LRMember = mapRows(rows, PAID_PROPS);
 
-  // Include new Business Package purchases (commerza_member_package_requests) for this member.
+  // Include new Business Package purchases (commerza_member_package_requests) for this member,
+  // along with who received the Direct Income (level = 0).
   const reqRows = await require('../db').query(
     'shopping',
-    `SELECT id, business_type, package_name, amount, payment_mode, status, invoice_number,
-            member_login, member_name, purchased_by_regno, created_at, expires_at
-     FROM dbo.commerza_member_package_requests
-     WHERE (member_regno = @plid OR purchased_by_regno = @plid)
-       AND (@from = '' OR created_at::date >= @from::date)
-       AND (@to = '' OR created_at::date <= @to::date)
-     ORDER BY id DESC`,
+    `SELECT r.id, r.member_regno, r.business_type, r.area, r.package_name, r.amount, r.payment_mode, r.status,
+            r.invoice_number, r.member_login, r.member_name, r.purchased_by_regno, r.created_at, r.expires_at,
+            c.referrer_kind, c.referrer_regno, c.commission_amount, c.status AS comm_status, c.note AS comm_note
+     FROM dbo.commerza_member_package_requests r
+     LEFT JOIN LATERAL (
+       SELECT referrer_kind, referrer_regno, commission_amount, status, note
+       FROM dbo.commerza_referral_commissions c
+       WHERE c.buyer_regno = r.member_regno
+         AND c.level = 0
+         AND c.package_name = r.package_name
+         AND c.amount_paid = r.amount
+       ORDER BY c.id DESC
+       LIMIT 1
+     ) c ON TRUE
+     WHERE (r.member_regno = @plid OR r.purchased_by_regno = @plid)
+       AND (@from = '' OR r.created_at::date >= @from::date)
+       AND (@to = '' OR r.created_at::date <= @to::date)
+     ORDER BY r.id DESC`,
     { plid: Plid, from: String(fromdate).trim(), to: String(todate).trim() }
   ).catch(() => []);
 
+  const refRegnos = [...new Set(reqRows.map((r) => Number(r.referrer_regno || 0)).filter((n) => n > 0))];
+  const refMap = new Map();
+  if (refRegnos.length > 0) {
+    const refs = await require('../db').query(
+      'affiliate',
+      "SELECT regno, COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid, TRIM(CONCAT_WS(' ', fname, lname)) AS name FROM dbo.member_master WHERE regno = ANY(@ids::bigint[])",
+      { ids: refRegnos }
+    ).catch(() => []);
+    for (const m of refs) refMap.set(Number(m.regno), m);
+  }
+
   const fmtD = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—');
-  const bizHistory = reqRows.map((r) => ({
-    RequestId: `#${r.id}`,
-    BusinessType: r.business_type,
-    PackageName: r.package_name,
-    Amount: Number(r.amount || 0),
-    PaymentMode: r.payment_mode === 'cash' ? 'Cash / UPI to Admin' : 'E-Wallet',
-    Status: String(r.status || '').toUpperCase(),
-    InvoiceNo: r.invoice_number || '—',
-    PurchasedDate: fmtD(r.created_at),
-    ValidUntil: r.status === 'approved' ? fmtD(r.expires_at) : '—',
-    PurchasedFor: Number(r.purchased_by_regno || 0) === Plid && r.member_login ? `${r.member_name || ''} (${r.member_login})`.trim() : 'Self',
-  }));
+  const bizHistory = reqRows.map((r) => {
+    const refMem = r.referrer_regno ? refMap.get(Number(r.referrer_regno)) : null;
+    const directTo = r.referrer_kind === 'admin_pool'
+      ? 'Company (CG100001)'
+      : refMem
+        ? `${refMem.name || refMem.loginid} (${refMem.loginid})`
+        : (r.referrer_regno ? `CG${r.referrer_regno}` : '—');
+    return {
+      RequestId: `#${r.id}`,
+      BusinessType: r.business_type,
+      PackageName: r.package_name,
+      Amount: Number(r.amount || 0),
+      PaymentMode: r.payment_mode === 'cash' ? 'Cash / UPI to Admin' : 'E-Wallet',
+      Status: String(r.status || '').toUpperCase(),
+      DirectIncomeTo: directTo,
+      DirectIncomeAmount: Number(r.commission_amount || 0),
+      DirectIncomeStatus: r.comm_status ? String(r.comm_status).toUpperCase() : '—',
+      InvoiceNo: r.invoice_number || '—',
+      PurchasedDate: fmtD(r.created_at),
+      ValidUntil: r.status === 'approved' ? fmtD(r.expires_at) : '—',
+      PurchasedFor: Number(r.purchased_by_regno || 0) === Plid && r.member_login ? `${r.member_name || ''} (${r.member_login})`.trim() : 'Self',
+    };
+  });
 
   await UtilityClass.GridNumbersPerPage();
   responseData.push({ status: 'true', message: 'success', data: [...bizHistory, ...LRMember] });

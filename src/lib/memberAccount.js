@@ -269,9 +269,15 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
     const phone = String(m.mobile || '').trim();
     const address = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
     const pincode = String(m.pincode || '').trim();
+    const existingShops = await memberShops(m, tx).catch(() => []);
+    const verifiedShop = existingShops.find((s) => s.activated && s.active !== false);
+    const reusedPwRow = verifiedShop
+      ? await tx.queryOne('SELECT password FROM portal_login WHERE plid = @plid LIMIT 1', { plid: verifiedShop.plid }).catch(() => null)
+      : null;
+    const isAutoVerified = Boolean(reusedPwRow?.password);
     // Random and never told to anyone (portal_login.password is varchar(100), so keep it short before encryption).
     const secret = crypto.randomBytes(9).toString('hex');
-    const unusablePassword = Encryptword(secret) || secret;
+    const initialPassword = reusedPwRow?.password || Encryptword(secret) || secret;
 
     const pmid = Number(await tx.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master'));
     const plid = Number(await tx.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login'));
@@ -279,8 +285,8 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
       `INSERT INTO portal_master
         (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
        VALUES
-        (@pmid, @name, @phone, @address, @pincode, true, @area, '', @email, 0, NOW())`,
-      { pmid, name, phone, address, pincode, area: String(m.cityname || ''), email }
+        (@pmid, @name, @phone, @address, @pincode, true, @area, '', @email, @verified, NOW())`,
+      { pmid, name, phone, address, pincode, area: String(m.cityname || ''), email, verified: isAutoVerified ? 1 : 0 }
     );
     await tx.query(
       `INSERT INTO portal_login
@@ -290,7 +296,7 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
         (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
          @refCode, 0, NOW())`,
       {
-        plid, pmid, login: loginId, pw: unusablePassword,
+        plid, pmid, login: loginId, pw: initialPassword,
         fname: String(m.fname || loginId), lname: String(m.lname || ''),
         phone, email, refCode: `CMZ-P${pmid}`,
       }
@@ -302,7 +308,7 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
       { pmid, pincode }
     );
     if (businessType) await linkShop(tx, pmid, m, businessType);
-    return { plid, pmid, loginId, activated: false, companyName: name, businessType, created: true };
+    return { plid, pmid, loginId, activated: isAutoVerified, companyName: name, businessType, created: true };
   };
   return t ? run(t) : db.tx(DB, run);
 }
