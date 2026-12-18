@@ -409,173 +409,80 @@ async function payReferralCommission(p, t = null) {
       const entry = { ...base, level: 0, buyerRegno: buyerRegno || null, kind: 'member', refRegno: directRegno || null };
       if (!(amount > 0)) {
         directId = await claim(runner, { ...entry, status: 'zero', note: type ? '' : 'Package has no referral commission' });
-      } else if (!directRegno || directRegno === buyerRegno) {
-        if (buyerRegno) {
-          const adminHalf = Math.round((amount / 2) * 100) / 100;
-          const buyerHalf = Math.round((amount - adminHalf) * 100) / 100;
+      } else {
+        // If no referral (or self-referral), 100% of direct commission goes to the company account (CG100001).
+        let isCompanyFallback = false;
+        let companyRegno = 100001;
+        if (!directRegno || directRegno === buyerRegno) {
+          isCompanyFallback = true;
+          const comp = await db.queryOne(
+            'affiliate',
+            "SELECT regno FROM member_master WHERE lower(loginid) = 'cg100001' OR lower(username) = 'cg100001' LIMIT 1"
+          ).catch(() => null);
+          companyRegno = Number(comp?.regno || 100001);
+          directRegno = companyRegno;
+        }
+
+        if (isCompanyFallback && buyerRegno === companyRegno) {
           directId = await claim(runner, {
             ...entry,
-            amount: adminHalf,
             kind: 'admin_pool',
-            refRegno: null,
+            refRegno: companyRegno,
             status: 'credited',
-            note: 'No referral — 50% direct commission to Company/Admin',
+            note: 'No referral — direct commission to Company (CG100001)',
           });
           if (directId) {
             await runner.exec('UPDATE dbo.commerza_referral_commissions SET credited_at = NOW() WHERE id = @id', { id: directId });
-          }
-          if (buyerHalf > 0) {
-            const buyerShareId = await claim(runner, {
-              ...entry,
-              level: -2,
-              amount: buyerHalf,
-              kind: 'buyer_no_ref_share',
-              refRegno: buyerRegno,
-              status: 'pending',
-              note: 'No referral — 50% direct commission to Buyer',
-            });
-            if (buyerShareId) {
-              try {
-                const st = await creditBuyerSelfCashback({
-                  trace: `PKGNOREF-${OPID_CODES[p.source] || 'XX'}-${p.purchaseId}`,
-                  buyerRegno,
-                  cashbackAmount: buyerHalf,
-                  packageName: pkgLabel,
-                  remark: `No-referral 50% direct share: ${pkgLabel}`,
-                });
-                if (st === 'credited' || st === 'already') {
-                  await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'credited', credited_at = NOW() WHERE id = @id", { id: buyerShareId });
-                } else {
-                  await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'failed', note = 'Buyer has no linked shopping wallet' WHERE id = @id", { id: buyerShareId });
-                }
-              } catch (e) {
-                await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'failed', note = @note WHERE id = @id", { id: buyerShareId, note: String(e.message || e).slice(0, 300) }).catch(() => {});
-              }
-            }
           }
         } else {
-          directId = await claim(runner, {
+          const directEntry = {
             ...entry,
-            kind: 'admin_pool',
-            refRegno: null,
-            status: 'credited',
-            note: 'Buyer not linked to a member — full direct commission to Company/Admin',
-          });
-          if (directId) {
-            await runner.exec('UPDATE dbo.commerza_referral_commissions SET credited_at = NOW() WHERE id = @id', { id: directId });
-          }
-        }
-      } else {
-        directId = await claim(runner, { ...entry, status: 'pending' });
-        if (!directId) {
-          const existing = await runner.queryOne(
-            'SELECT id, status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId AND level = 0',
-            { source: p.source, purchaseId: p.purchaseId }
-          );
-          if (existing && ['pending', 'failed'].includes(String(existing.status))) {
-            directId = Number(existing.id);
-            await runner.exec(
-              `UPDATE dbo.commerza_referral_commissions
-               SET amount_paid = @amountPaid, commission_base_amount = @commissionBaseAmount,
-                   commission_type = @type, commission_value = @value, commission_amount = @amount, referrer_regno = @refRegno
-               WHERE id = @id AND status IN ('pending', 'failed')`,
-              { id: directId, amountPaid, commissionBaseAmount, type, value, amount, refRegno: directRegno }
-            );
-          }
-        }
-        if (directId) {
-          try {
-            await creditMemberWallet({
-              opid, buyerRegno, sponsorRegno: directRegno, amountPaid, commission: amount, packageName: pkgLabel,
-            });
-            await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'credited', credited_at = NOW() WHERE id = @id", { id: directId });
-          } catch (e) {
-            await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'failed', note = @note WHERE id = @id", { id: directId, note: String(e.message || e).slice(0, 300) }).catch(() => {});
-            console.error('[referral-commission] direct credit failed', p.source, p.purchaseId, e.message);
-          }
-        }
-      }
-    }
-
-    // 2. Generation Income (levels 1..10: pool / 10 per parent, remainder -> level 99 admin_pool)
-    if (genTotal > 0 && buyerRegno) {
-      const perLevelAmount = Math.round((genTotal / 10) * 100) / 100;
-      const perLevelPer = amountPaid > 0 ? Math.round((perLevelAmount / amountPaid) * 10000) / 100 : 0;
-      const parents = await findUplineParents(buyerRegno, 10);
-      let distributedAmount = 0;
-
-      if (perLevelAmount > 0) {
-        for (const parent of parents) {
-          const genEntry = {
-            ...base,
-            level: parent.level,
-            buyerRegno,
-            type: genType,
-            value: genValue,
-            amount: perLevelAmount,
-            kind: 'generation',
-            refRegno: parent.regno,
-            status: 'pending',
-            note: `Generation Level ${parent.level} (1/10 of pool)`,
+            refRegno: directRegno,
+            note: isCompanyFallback ? 'No referral — direct commission to Company (CG100001)' : '',
           };
-          let genId = await claim(runner, genEntry);
-          if (!genId) {
+          directId = await claim(runner, { ...directEntry, status: 'pending' });
+          if (!directId) {
             const existing = await runner.queryOne(
-              'SELECT id, status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId AND level = @level',
-              { source: p.source, purchaseId: p.purchaseId, level: parent.level }
+              'SELECT id, status FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId AND level = 0',
+              { source: p.source, purchaseId: p.purchaseId }
             );
-            if (existing && ['pending', 'failed'].includes(String(existing.status))) genId = Number(existing.id);
-          }
-          if (genId) {
-            try {
-              await creditMemberGenerationLevel({
-                opid,
-                buyerRegno,
-                parentRegno: parent.regno,
-                level: parent.level,
-                amountPaid,
-                commission: perLevelAmount,
-                commPer: perLevelPer,
-                packageName: pkgLabel,
-              });
-              await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'credited', credited_at = NOW() WHERE id = @id", { id: genId });
-              distributedAmount = Math.round((distributedAmount + perLevelAmount) * 100) / 100;
-            } catch (e) {
-              await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'failed', note = @note WHERE id = @id", { id: genId, note: String(e.message || e).slice(0, 300) }).catch(() => {});
-              console.error('[referral-commission] generation credit failed', p.source, p.purchaseId, parent.level, e.message);
+            if (existing && ['pending', 'failed'].includes(String(existing.status))) {
+              directId = Number(existing.id);
+              await runner.exec(
+                `UPDATE dbo.commerza_referral_commissions
+                 SET amount_paid = @amountPaid, commission_base_amount = @commissionBaseAmount,
+                     commission_type = @type, commission_value = @value, commission_amount = @amount, referrer_regno = @refRegno,
+                     note = @note
+                 WHERE id = @id AND status IN ('pending', 'failed')`,
+                {
+                  id: directId,
+                  amountPaid,
+                  commissionBaseAmount,
+                  type,
+                  value,
+                  amount,
+                  refRegno: directRegno,
+                  note: directEntry.note,
+                }
+              );
             }
-          } else {
-            // Already credited on an earlier run; count towards distributed total
-            const prev = await runner.queryOne(
-              "SELECT commission_amount FROM dbo.commerza_referral_commissions WHERE source = @source AND purchase_id = @purchaseId AND level = @level AND status = 'credited'",
-              { source: p.source, purchaseId: p.purchaseId, level: parent.level }
-            );
-            if (prev) distributedAmount = Math.round((distributedAmount + Number(prev.commission_amount || 0)) * 100) / 100;
           }
-        }
-      }
-
-      const remainderAmount = Math.round(Math.max(0, genTotal - distributedAmount) * 100) / 100;
-      if (remainderAmount > 0) {
-        const poolId = await claim(runner, {
-          ...base,
-          level: 99,
-          buyerRegno,
-          type: genType,
-          value: genValue,
-          amount: remainderAmount,
-          kind: 'admin_pool',
-          refRegno: null,
-          status: 'credited',
-          note: `Unallocated generation pool (${parents.length}/10 parents paid)`,
-        });
-        if (poolId) {
-          await runner.exec('UPDATE dbo.commerza_referral_commissions SET credited_at = NOW() WHERE id = @id', { id: poolId });
+          if (directId) {
+            try {
+              await creditMemberWallet({
+                opid, buyerRegno: buyerRegno || companyRegno, sponsorRegno: directRegno, amountPaid, commission: amount, packageName: pkgLabel,
+              });
+              await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'credited', credited_at = NOW() WHERE id = @id", { id: directId });
+            } catch (e) {
+              await runner.exec("UPDATE dbo.commerza_referral_commissions SET status = 'failed', note = @note WHERE id = @id", { id: directId, note: String(e.message || e).slice(0, 300) }).catch(() => {});
+              console.error('[referral-commission] direct credit failed', p.source, p.purchaseId, e.message);
+            }
+          }
         }
       }
     }
 
-    // 3. Binary Pair Matching (₹200 per 1:1 L/R pair when package >= ₹1,000; upline needs no paid package)
+    // 2. Binary Pair Matching (₹200 per 1:1 L/R pair when package >= ₹1,000; upline needs no paid package)
     if (buyerRegno) {
       await processBinaryPairMatching({
         source: p.source,

@@ -68,6 +68,7 @@ async function getPartnerSubscriptionState(pmid) {
     DB,
     `SELECT s.*, pkg.code AS package_code,
             COALESCE(s.max_products, pkg.max_products) AS max_products,
+            COALESCE(pkg.can_add_products, TRUE) AS can_add_products,
             COALESCE(s.local_delivery_allowed, pkg.local_delivery_allowed) AS local_delivery_allowed,
             COALESCE(s.shiprocket_allowed, pkg.shiprocket_allowed) AS shiprocket_allowed
      FROM commerza_partner_subscriptions s
@@ -80,6 +81,7 @@ async function getPartnerSubscriptionState(pmid) {
     DB,
     `SELECT s.*, pkg.code AS package_code,
             COALESCE(s.max_products, pkg.max_products) AS max_products,
+            COALESCE(pkg.can_add_products, TRUE) AS can_add_products,
             COALESCE(s.local_delivery_allowed, pkg.local_delivery_allowed) AS local_delivery_allowed,
             COALESCE(s.shiprocket_allowed, pkg.shiprocket_allowed) AS shiprocket_allowed
      FROM commerza_partner_subscriptions s
@@ -175,7 +177,7 @@ async function getPartnerSubscriptionState(pmid) {
     const regno = await memberRegnoForPartner(pmid).catch(() => 0);
     const fr = regno ? await db.queryOne(
       DB,
-      `SELECT f.package_id, f.expires_at, p.code, p.name, p.max_products
+      `SELECT f.package_id, f.expires_at, p.code, p.name, p.max_products, COALESCE(p.can_add_products, TRUE) AS can_add_products
        FROM dbo.commerza_franchises f
        LEFT JOIN dbo.commerza_franchise_packages p ON p.id = f.package_id
        WHERE f.member_regno = @regno
@@ -192,6 +194,7 @@ async function getPartnerSubscriptionState(pmid) {
         package_code: fr.code || 'FRANCHISE',
         package_name: fr.name || 'Town Franchise',
         max_products: Number(fr.max_products || 0) || 25,
+        can_add_products: fr.can_add_products !== false,
         local_delivery_allowed: true,
         shiprocket_allowed: true,
         expires_at: fr.expires_at || null,
@@ -269,15 +272,48 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
+  const shopTypeRow = await db.queryOne(
+    DB,
+    `SELECT COALESCE(t.name, b.business_type) AS business_type, t.area, t.menu_keys
+     FROM dbo.commerza_partner_business_type b
+     LEFT JOIN dbo.commerza_package_types t
+       ON t.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(t.name) = lower(b.business_type))
+     WHERE b.pmid = @pmid
+     LIMIT 1`,
+    { pmid }
+  ).catch(() => null);
+  const { typeAllowsProducts } = require('../lib/partnerMenus');
+  const businessType = shopTypeRow?.business_type || '';
+  const typeAllows = shopTypeRow ? typeAllowsProducts({ name: businessType, area: shopTypeRow.area, menu_keys: shopTypeRow.menu_keys }) : true;
+
   const effectivePlan = active || primePlan || franchisePlan || memberPackage;
-  const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
+  const planAllows = effectivePlan
+    ? (effectivePlan.can_add_products !== undefined && effectivePlan.can_add_products !== null
+        ? Boolean(effectivePlan.can_add_products)
+        : typeAllows)
+    : false;
+  const rawMax = effectivePlan ? Number(effectivePlan.max_products || 0) : 0;
+  const maxProducts = effectivePlan && typeAllows && planAllows ? (rawMax > 0 ? rawMax : 25) : 0;
+  const canAddProducts = Boolean(effectivePlan && shopCompleted && typeAllows && planAllows && maxProducts > 0);
+  const productPermissionReason = !effectivePlan
+    ? (latest?.status === 'pending'
+        ? 'Your package payment is pending admin verification. You can add products once approved.'
+        : `Please purchase a ${businessType || 'Partner'} package first.`)
+    : (!typeAllows || !planAllows || maxProducts <= 0)
+      ? `Product catalog is not enabled for ${businessType || effectivePlan.package_type || 'this'} package.`
+      : '';
+
   return {
     kycApproved,
     kycStatus,
     kycRemark,
     shopCompleted,
+    businessType,
+    typeAllowsProducts: typeAllows,
+    planAllowsProducts: planAllows,
+    productPermissionReason,
     // KYC approval is not needed to add products or run the shop (cashback features still check it).
-    canAddProducts: Boolean(effectivePlan && shopCompleted),
+    canAddProducts,
     activeSubscription: effectivePlan || null,
     latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
@@ -298,12 +334,13 @@ const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
     });
   }
   if (!state.canAddProducts) {
+    const permDenied = Boolean(state.activeSubscription) && (!state.typeAllowsProducts || !state.planAllowsProducts || state.maxProducts <= 0);
     return res.status(403).json({
       status: 'false',
-      code: 'SUBSCRIPTION_REQUIRED',
-      message: state.latestSubscription?.status === 'pending'
+      code: permDenied ? 'PRODUCT_PERMISSION_DENIED' : 'SUBSCRIPTION_REQUIRED',
+      message: state.productPermissionReason || (state.latestSubscription?.status === 'pending'
         ? 'Your package payment is pending admin verification. You can add products once approved.'
-        : 'Please purchase a Member Package or Partner Plan first.',
+        : 'Please purchase a Member Package or Partner Plan first.'),
     });
   }
   req.subscriptionState = state;
@@ -945,19 +982,39 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
   }
 
   if (matchingShops.length > 0) {
-    const chosen = matchingShops[0];
+    // Check whether each matched shop has an active approved package (Free vs Package-Purchased member).
+    const enriched = await Promise.all(
+      matchingShops.map(async (u) => {
+        const sub = await getPartnerSubscriptionState(Number(u.pmid)).catch(() => null);
+        return {
+          ...u,
+          hasActivePackage: Boolean(sub?.activeSubscription),
+          packageName: sub?.activeSubscription?.package_name || '',
+          canAddProducts: Boolean(sub?.canAddProducts),
+        };
+      })
+    );
+    const packagedShops = enriched.filter((u) => u.hasActivePackage);
+    const isFreeMember = packagedShops.length === 0;
+    const chosen = (packagedShops.length > 0 ? packagedShops[0] : enriched[0]);
     const accountState = member ? await memberAccountLoginState(member) : null;
-    const availableShops = matchingShops.map((u) => ({
+    // Free members or members with only 1 active packaged shop enter directly without "Login as who".
+    const shopsForPicker = packagedShops.length > 1 ? packagedShops : [];
+    const availableShops = (shopsForPicker.length > 0 ? shopsForPicker : [chosen]).map((u) => ({
       plid: Number(u.plid),
       pmid: Number(u.pmid),
       loginId: u.loginid,
       companyName: u.companyname || '',
       businessType: u.business_type || 'Partner Shop',
+      hasActivePackage: Boolean(u.hasActivePackage),
+      packageName: u.packageName || '',
+      canAddProducts: Boolean(u.canAddProducts),
     }));
     const payload = await issuePartnerSessionResponse(chosen, identifier, {
       accountState,
+      isFreeMember,
       availableShops,
-      requiresShopSelection: availableShops.length > 1,
+      requiresShopSelection: shopsForPicker.length > 1,
     });
     return res.json(payload);
   }

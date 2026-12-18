@@ -43,11 +43,13 @@ router.post('/api/member/referral-qr', auth, asyncHandler(async (req, res) => {
   await require('../db').exec('shopping', 'INSERT INTO dbo.commerza_member_referral_settings (member_regno) VALUES (@regno) ON CONFLICT (member_regno) DO NOTHING', { regno });
   const commission = await require('../db').queryOne('shopping', 'SELECT commission_type, commission_percent, commission_amount FROM dbo.commerza_member_referral_settings WHERE member_regno = @regno', { regno });
   const qrCode = `CMZ-M-${regno}-${secret}`;
-  res.json({ status: 'true', qrCode, qrData: qrCode, signupUrl: `${req.protocol}://${req.get('host')}/member/signup/${encodeURIComponent(row[0].loginid)}`,
+  res.json({
+    status: 'true', qrCode, qrData: qrCode, signupUrl: `${req.protocol}://${req.get('host')}/member/signup/${encodeURIComponent(row[0].loginid)}`,
     member: { id: regno, loginId: row[0].loginid, username: row[0].username, name: row[0].full_name, email: row[0].emailid, mobile: row[0].mobile },
     commissionType: commission?.commission_type || 'percent',
     commissionPercent: Number(commission?.commission_percent ?? 5),
-    commissionAmount: Number(commission?.commission_amount ?? 0) });
+    commissionAmount: Number(commission?.commission_amount ?? 0)
+  });
 }));
 
 // ---- Plain-SQL replacements for the dashboard procedures (see PORT-NOTE in the route) -----------------------------------
@@ -218,8 +220,8 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
     const act = (await query('affiliate', `select coalesce(k.title, 'Inactive Account') as title, m.kitprice,
       k.kid, k.pcode, k.type as pkgtype, k.amount as pkgamount, k.pv, k.bv, k.directincome, k.binaryincome, k.capping, k.noofmonth, k.decription
       from member_master m left join kit_master k on k.kid = m.kid where m.regno = @plid limit 1`, { plid: Math.trunc(Plid) }))[0];
-    const activation = act ? (num(act.kitprice) > 0 ? `${act.title} (${num(act.kitprice).toFixed(4)})` : act.title) : '';
-    const activepackage = act && act.kid ? {
+    let activation = act ? (num(act.kitprice) > 0 ? `${act.title} (${num(act.kitprice).toFixed(4)})` : act.title) : '';
+    let activepackage = act && act.kid ? {
       kid: Number(act.kid),
       pcode: act.pcode || '',
       title: act.title || '',
@@ -233,6 +235,40 @@ router.post('/api/RefferalDashboard', auth, asyncHandler(async (req, res) => {
       noofmonth: num(act.noofmonth),
       features: act.decription ? String(act.decription).split('|').map((s) => s.trim()).filter(Boolean) : [],
     } : null;
+
+    if (!activepackage) {
+      const bizPkg = (await query(
+        'shopping',
+        `SELECT business_type, package_id, package_code, package_name, amount, duration_days, bonus_days
+         FROM dbo.commerza_member_package_requests
+         WHERE member_regno = @plid
+           AND status = 'approved'
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY reviewed_at DESC NULLS LAST, id DESC
+         LIMIT 1`,
+        { plid: Math.trunc(Plid) }
+      ).catch(() => []))[0];
+      if (bizPkg) {
+        const amt = num(bizPkg.amount);
+        activation = amt > 0
+          ? `${bizPkg.package_name} (₹${amt.toLocaleString('en-IN')})`
+          : String(bizPkg.package_name || 'Active');
+        activepackage = {
+          kid: Number(bizPkg.package_id || 0),
+          pcode: bizPkg.package_code || bizPkg.business_type || '',
+          title: bizPkg.package_name || bizPkg.business_type || 'Active Package',
+          type: bizPkg.business_type || 'Paid',
+          amount: amt,
+          pv: 0,
+          bv: 0,
+          directincome: 0,
+          binaryincome: 0,
+          capping: 0,
+          noofmonth: Math.max(1, Math.round((Number(bizPkg.duration_days || 365) + Number(bizPkg.bonus_days || 0)) / 30)),
+          features: [],
+        };
+      }
+    }
 
     // Member_Master.Get_member_details(Plid)
     const mrows = await query('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Math.trunc(Plid) });

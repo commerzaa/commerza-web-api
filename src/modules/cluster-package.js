@@ -137,8 +137,36 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
   });
   // PORT-NOTE: @TotalCount OUT was only parsed into an unused local; not re-parsed here.
   const LRMember = mapRows(rows, PAID_PROPS);
+
+  // Include new Business Package purchases (commerza_member_package_requests) for this member.
+  const reqRows = await require('../db').query(
+    'shopping',
+    `SELECT id, business_type, package_name, amount, payment_mode, status, invoice_number,
+            member_login, member_name, purchased_by_regno, created_at, expires_at
+     FROM dbo.commerza_member_package_requests
+     WHERE (member_regno = @plid OR purchased_by_regno = @plid)
+       AND (@from = '' OR created_at::date >= @from::date)
+       AND (@to = '' OR created_at::date <= @to::date)
+     ORDER BY id DESC`,
+    { plid: Plid, from: String(fromdate).trim(), to: String(todate).trim() }
+  ).catch(() => []);
+
+  const fmtD = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—');
+  const bizHistory = reqRows.map((r) => ({
+    RequestId: `#${r.id}`,
+    BusinessType: r.business_type,
+    PackageName: r.package_name,
+    Amount: Number(r.amount || 0),
+    PaymentMode: r.payment_mode === 'cash' ? 'Cash / UPI to Admin' : 'E-Wallet',
+    Status: String(r.status || '').toUpperCase(),
+    InvoiceNo: r.invoice_number || '—',
+    PurchasedDate: fmtD(r.created_at),
+    ValidUntil: r.status === 'approved' ? fmtD(r.expires_at) : '—',
+    PurchasedFor: Number(r.purchased_by_regno || 0) === Plid && r.member_login ? `${r.member_name || ''} (${r.member_login})`.trim() : 'Self',
+  }));
+
   await UtilityClass.GridNumbersPerPage();
-  responseData.push({ status: 'true', message: 'success', data: LRMember });
+  responseData.push({ status: 'true', message: 'success', data: [...bizHistory, ...LRMember] });
   res.json(responseData);
 }));
 

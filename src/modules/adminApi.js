@@ -254,10 +254,19 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
 // ---- Package types (Package Plans tabs + partner signup pills) ------------------------------
 router.get('/api/admin/package-types', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const types = await db.query(
+  const rows = await db.query(
     DB,
-    'SELECT id, name, area, is_active, is_system, sort_order FROM dbo.commerza_package_types ORDER BY sort_order, id'
+    'SELECT id, name, area, is_active, is_system, sort_order, menu_keys FROM dbo.commerza_package_types ORDER BY sort_order, id'
   );
+  const types = rows.map((t) => ({
+    id: t.id,
+    name: t.name,
+    area: t.area,
+    is_active: t.is_active,
+    is_system: t.is_system,
+    sort_order: t.sort_order,
+    can_add_products: partnerMenus.typeAllowsProducts(t),
+  }));
   res.json({ status: 'true', types });
 }));
 
@@ -305,14 +314,38 @@ router.put('/api/admin/package-types/:id', ...guard, asyncHandler(async (req, re
         await t.exec('UPDATE commerza_packages SET package_type = @name WHERE lower(package_type) = lower(@old)', { name, old: current.name });
       }
     }
+    let nextMenuKeys = current.menu_keys;
+    if (b.canAddProducts !== undefined) {
+      const want = Boolean(b.canAddProducts);
+      const parsed = partnerMenus.menuKeysForStorage(current, partnerMenus.resolveMenuKeys({ ...current, menu_keys: { ...(current.menu_keys || {}), canAddProducts: want } }), want);
+      if (!parsed.error) nextMenuKeys = parsed.value;
+      if (current.area === 'partner') {
+        await t.exec('UPDATE commerza_packages SET can_add_products = @canAdd WHERE lower(package_type) = lower(@name)', { canAdd: want, name });
+      }
+    }
     const type = await t.queryOne(
       `UPDATE dbo.commerza_package_types
-       SET name = @name, is_active = COALESCE(@active, is_active), updated_at = NOW()
+       SET name = @name, is_active = COALESCE(@active, is_active), menu_keys = @menuKeys::jsonb, updated_at = NOW()
        WHERE id = @id
-       RETURNING id, name, area, is_active, is_system, sort_order`,
-      { id, name, active: b.isActive === undefined ? null : Boolean(b.isActive) }
+       RETURNING id, name, area, is_active, is_system, sort_order, menu_keys`,
+      {
+        id,
+        name,
+        active: b.isActive === undefined ? null : Boolean(b.isActive),
+        menuKeys: nextMenuKeys == null ? null : JSON.stringify(nextMenuKeys),
+      }
     );
-    return { type };
+    return {
+      type: type ? {
+        id: type.id,
+        name: type.name,
+        area: type.area,
+        is_active: type.is_active,
+        is_system: type.is_system,
+        sort_order: type.sort_order,
+        can_add_products: partnerMenus.typeAllowsProducts(type),
+      } : null,
+    };
   });
   if (!result.type) return res.status(result.code).json({ status: 'false', message: result.message });
   res.json({ status: 'true', type: result.type });
@@ -365,9 +398,13 @@ router.get('/api/admin/partner-menus', ...guard, asyncHandler(async (req, res) =
 router.put('/api/admin/package-types/:id/menus', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const id = parseInt(req.params.id, 10);
-  const type = await db.queryOne(DB, 'SELECT id, name, area FROM dbo.commerza_package_types WHERE id = @id', { id });
+  const type = await db.queryOne(DB, 'SELECT id, name, area, menu_keys FROM dbo.commerza_package_types WHERE id = @id', { id });
   if (!type) return res.status(404).json({ status: 'false', message: 'Type not found' });
-  const parsed = partnerMenus.menuKeysForStorage(type, req.body?.menuKeys === undefined ? undefined : req.body.menuKeys);
+  const parsed = partnerMenus.menuKeysForStorage(
+    type,
+    req.body?.menuKeys === undefined ? undefined : req.body.menuKeys,
+    req.body?.canAddProducts === undefined ? undefined : Boolean(req.body.canAddProducts)
+  );
   if (parsed.error) return res.status(400).json({ status: 'false', message: parsed.error });
   const row = await db.queryOne(
     DB,
@@ -436,8 +473,10 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   const {
     code, name, description = '', minAmount, maxAmount, price,
     packageType = 'Seller', durationDays = 365, bonusDays = 0, maxProducts = 25,
-    localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
+    canAddProducts, localDeliveryAllowed = true, shiprocketAllowed = true, features = [], isActive = true,
   } = req.body || {};
+  const typeRow = await db.queryOne(DB, 'SELECT id, name, area, menu_keys FROM dbo.commerza_package_types WHERE lower(name) = lower(@t) LIMIT 1', { t: String(packageType || 'Seller') });
+  const allowProducts = canAddProducts !== undefined ? Boolean(canAddProducts) : partnerMenus.typeAllowsProducts(typeRow || { name: packageType });
   const offer = resolveOfferChange(req.body || {}, price);
   const commission = readPackageCommissions(req.body);
   const tax = readPackageTax(req.body);
@@ -451,7 +490,7 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     checkNumber(bonusDays, 'Bonus days', { required: false, min: 0, max: 3650 }),
     Number.isInteger(Number(bonusDays)) ? null : 'Bonus days must be a whole number',
     offer.error || null,
-    checkNumber(maxProducts, 'Max products', { required: false, min: 1, max: 100000 }),
+    allowProducts ? checkNumber(maxProducts, 'Max products', { required: false, min: 1, max: 100000 }) : null,
     checkText(description, 'Description', { required: false, max: 500 }),
   ]);
   if (validationErr) {
@@ -463,7 +502,7 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     `INSERT INTO commerza_packages (
        code, name, description, min_amount, max_amount, price, package_type,
        duration_days, bonus_days, offer_price, offer_starts_at, offer_ends_at,
-       max_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
+       max_products, can_add_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
        referral_commission_type, referral_commission_value,
        generation_commission_type, generation_commission_value,
        buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate
@@ -472,7 +511,7 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        @durationDays, @bonusDays, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
-       @maxProducts, @local, @sr, @features::jsonb, @active, @commType, @commValue,
+       @maxProducts, @canAdd, @local, @sr, @features::jsonb, @active, @commType, @commValue,
        @genType, @genValue, @cbType, @cbValue, @hsn, @gst
      ) RETURNING *`,
     {
@@ -489,7 +528,8 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
       bonusDays: parseInt(bonusDays, 10),
       offerPrice: offer.offerPrice,
       offerDays: offer.offerDays,
-      maxProducts: parseInt(maxProducts, 10),
+      maxProducts: allowProducts ? parseInt(maxProducts, 10) : 0,
+      canAdd: allowProducts,
       local: Boolean(localDeliveryAllowed),
       sr: Boolean(shiprocketAllowed),
       features: JSON.stringify(Array.isArray(features) ? features : []),
@@ -556,6 +596,7 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          offer_starts_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END ELSE offer_starts_at END,
          offer_ends_at = CASE WHEN @offerChanged THEN CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END ELSE offer_ends_at END,
          max_products = COALESCE(@maxProducts, max_products),
+         can_add_products = COALESCE(@canAdd, can_add_products),
          local_delivery_allowed = COALESCE(@local, local_delivery_allowed),
          shiprocket_allowed = COALESCE(@sr, shiprocket_allowed),
          features_json = COALESCE(@features::jsonb, features_json),
@@ -586,7 +627,8 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
       offerChanged: offer.changed,
       offerPrice: offer.offerPrice,
       offerDays: offer.offerDays,
-      maxProducts: b.maxProducts !== undefined ? parseInt(b.maxProducts, 10) : null,
+      maxProducts: b.canAddProducts === false ? 0 : (b.maxProducts !== undefined ? parseInt(b.maxProducts, 10) : null),
+      canAdd: b.canAddProducts !== undefined ? Boolean(b.canAddProducts) : null,
       local: b.localDeliveryAllowed !== undefined ? Boolean(b.localDeliveryAllowed) : null,
       sr: b.shiprocketAllowed !== undefined ? Boolean(b.shiprocketAllowed) : null,
       features: Array.isArray(b.features) ? JSON.stringify(b.features) : null,
@@ -2554,7 +2596,7 @@ router.get('/api/admin/topups', ...guard, asyncHandler(async (req, res) => {
     db.query(
       'affiliate',
       `SELECT d.tfhid, d.regno, d.amount, d.remark, d.status, d.paymentmodename, d.challanimage,
-              d.bankname, d.referencenumber, d.remarkbymember, d.transactionid, d.created_on,
+              d.bankname, d.branchname, d.referencenumber, d.referencedate, d.remarkbymember, d.transactionid, d.created_on,
               m.loginid, m.username, m.mobile, m.emailid,
               TRIM(CONCAT_WS(' ', m.fname, m.mname, m.lname)) AS fullname
        FROM dbo.tbl_deposit_request d
@@ -2575,9 +2617,12 @@ router.get('/api/admin/topups', ...guard, asyncHandler(async (req, res) => {
     mobileno: d.mobile || '',
     amount: Number(d.amount || 0),
     payment_method: d.paymentmodename || 'Deposit',
+    bank_name: d.bankname || '',
+    branch_name: d.branchname || '',
+    reference_date: d.referencedate || '',
     transaction_ref: d.referencenumber || d.transactionid || '',
     payment_proof_url: d.challanimage || '',
-    notes: d.remarkbymember || d.bankname || '',
+    notes: d.remarkbymember || '',
     status: String(d.status || 'pending').toLowerCase(),
     admin_remark: d.remark || '',
     created_at: d.created_on,
