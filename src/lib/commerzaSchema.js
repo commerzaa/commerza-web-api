@@ -754,13 +754,15 @@ async function _runEnsureCommerzaSchema() {
       category VARCHAR(40) NOT NULL DEFAULT 'referral_bonus',
       amount NUMERIC(12,2) NOT NULL DEFAULT 0,
       source_pmid BIGINT,
+      ref_id VARCHAR(120),
       description TEXT NOT NULL DEFAULT '',
       status VARCHAR(30) NOT NULL DEFAULT 'completed',
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
 
     ALTER TABLE dbo.commerza_partner_wallet_tx
-      ADD COLUMN IF NOT EXISTS wallet_type VARCHAR(20) NOT NULL DEFAULT 'income';
+      ADD COLUMN IF NOT EXISTS wallet_type VARCHAR(20) NOT NULL DEFAULT 'income',
+      ADD COLUMN IF NOT EXISTS ref_id VARCHAR(120);
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_partner_topup_requests (
       id SERIAL PRIMARY KEY,

@@ -1,0 +1,800 @@
+%PDF-1.4
+%Commerzaa
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R 11 0 R 13 0 R 15 0 R 17 0 R 19 0 R 21 0 R 23 0 R 25 0 R 27 0 R 29 0 R] /Count 13 >>
+endobj
+4 0 obj
+<< /Length 5569 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (Commerzaa: registrations, wallets and orders) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (A plain language guide to what the projects currently do) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 21 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 735 Tm (One customer journey, from joining to the doorstep) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 85.6 642.6 28.799999999999997 28.799999999999997 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 85.6 642.6 28.799999999999997 28.799999999999997 re B
+0.459 0.722 0.957 rg 0.145 0.224 0.341 RG 1 w 80.8 609 38.4 33.6 re B
+0.145 0.224 0.341 RG 2 w 89.2 647.4 m 96.4 647.4 l S 103.6 647.4 m 110.8 647.4 l S
+BT /F2 7.199999999999999 Tf 0.220 0.322 0.427 rg 1 0 0 1 71.2 594.6 Tm (MEMBER) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 282.6 642.6 28.799999999999997 28.799999999999997 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 282.6 642.6 28.799999999999997 28.799999999999997 re B
+0.478 0.796 0.604 rg 0.145 0.224 0.341 RG 1 w 277.8 609 38.4 33.6 re B
+0.145 0.224 0.341 RG 2 w 286.2 647.4 m 293.4 647.4 l S 300.6 647.4 m 307.8 647.4 l S
+BT /F2 7.199999999999999 Tf 0.220 0.322 0.427 rg 1 0 0 1 268.2 594.6 Tm (SHOP) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 480.6 642.6 28.799999999999997 28.799999999999997 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 480.6 642.6 28.799999999999997 28.799999999999997 re B
+0.965 0.722 0.000 rg 0.145 0.224 0.341 RG 1 w 475.8 609 38.4 33.6 re B
+0.145 0.224 0.341 RG 2 w 484.2 647.4 m 491.4 647.4 l S 498.6 647.4 m 505.8 647.4 l S
+BT /F2 7.199999999999999 Tf 0.220 0.322 0.427 rg 1 0 0 1 466.2 594.6 Tm (RIDER) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 51 547 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 60 578 Tm (MEMBER) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 60 563 Tm (joins + signs in) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 248 547 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 257 578 Tm (PARTNER) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 257 563 Tm (shop accepts order) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 446 547 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 455 578 Tm (RIDER) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 455 563 Tm (picks and delivers) Tj ET
+0.447 0.565 0.710 RG 2 w 151 657 m 239 657 l S
+0.447 0.565 0.710 rg 239 657 m 232.8569220667674 660.3559787702294 l 232.8569220667674 653.6440212297706 l h f
+0.447 0.565 0.710 RG 2 w 350 657 m 438 657 l S
+0.447 0.565 0.710 rg 438 657 m 431.85692206676737 660.3559787702294 l 431.85692206676737 653.6440212297706 l h f
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 404 525 112 re B
+0.086 0.459 0.820 rg 35 511 5 -102 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 494 Tm (How to read this guide) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 474 Tm (It follows the live backend and the mobile / partner clients. A few similarly named websites are) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 462 Tm (prototypes, so those differences are called out.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 445 Tm ("Customer" is the shopping identity. In the current customer app registration path, that same signup) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 433 Tm (creates a Member record and links a shopping profile.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 378 Tm (The short version) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 360 Tm (Member registers -> member signs into the customer app -> browses and checks out -> the order appears in) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 347.4 Tm (the shop partner panel -> shop accepts and chooses local rider, Shiprocket or customer pickup -> status and) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 334.79999999999995 Tm (messages update as the order moves.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 183.19999999999993 255 115 re B
+0.086 0.459 0.820 rg 35 293.19999999999993 5 -105 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 276.19999999999993 Tm (Systems in the journey) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 256.19999999999993 Tm (Customer Flutter app: backend catalog, auth and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 244.19999999999993 Tm (checkout APIs.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 227.19999999999993 Tm (Backend: Node / Express API; affiliate and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 215.19999999999993 Tm (shopping databases.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 305 183.19999999999993 255 115 re B
+0.882 0.541 0.000 rg 305 293.19999999999993 5 -105 re f
+BT /F2 11 Tf 0.882 0.541 0.000 rg 1 0 0 1 319 276.19999999999993 Tm (Other project folders) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 256.19999999999993 Tm (Partner portal: shop operations and packages.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 244.19999999999993 Tm (Delivery app: rider workflow. Admin panels:) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 232.19999999999993 Tm (review / configuration.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 215.19999999999993 Tm (The public site uses backend live orders; CP) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 203.19999999999993 Tm (returns are described on page 10.) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 4 0 R >>
+endobj
+6 0 obj
+<< /Length 4348 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (1. Member registration and customer access) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (There are two different member registration surfaces in the folders) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 738 Tm (A. Customer app: "Create Member Account") Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 720 Tm (The Flutter app sends FullName, MobileNo, EmailId, Password, SponsorId, Side and location to POST) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 707.4 Tm (/api/CustomerSignUp. The backend calls the legacy member registration routine, marks the member as a) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 694.8 Tm (customer, places the member in the generation tree \(background\), links or creates the shopping customer row,) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 682.1999999999999 Tm (records a login session and returns access + refresh tokens.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 540.5999999999999 525 112 re B
+0.086 0.459 0.820 rg 35 647.5999999999999 5 -102 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 630.5999999999999 Tm (What gets created / linked) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 610.5999999999999 Tm (Affiliate database: member_master registration with sponsor/side and location. Shopping database:) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 598.5999999999999 Tm (tbl_customerlogin profile linked by member_regno. Session: customer login history plus refresh-token) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 586.5999999999999 Tm (record.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 569.5999999999999 Tm (A new signup therefore has member identity and customer shopping identity together.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 515.5999999999999 Tm (B. Member portal website signup) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 497.5999999999999 Tm (The Partner website folder contains a member signup form that checks sponsor placement, username) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 484.9999999999999 Tm (availability, location, and email OTP; successful submission uses the legacy) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 472.39999999999986 Tm (/member/visitor_signup/SignUpNow route. Referral links can prefill sponsor and side. This is a separate) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 459.79999999999984 Tm (older member-portal path, not the same screen/API as the Flutter customer app.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 438.1999999999998 Tm (Sign in and restore session) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 420.1999999999998 Tm (Flutter app UI currently uses Member ID / username / mobile / email plus password \(POST) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 407.5999999999998 Tm (/api/CustomerSignIn\); successful login marks the member as a customer and links the shopping profile. The) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 394.9999999999998 Tm (backend also exposes CustomerSendOTP / OTP sign-in endpoints, but the app screen/service shown in this code) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 382.39999999999975 Tm (uses password sign-in/sign-up. Do not assume OTP is the app's current login just because that API exists.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 243.79999999999973 525 112 re B
+0.133 0.576 0.420 rg 35 350.7999999999997 5 -102 re f
+BT /F2 11 Tf 0.133 0.576 0.420 rg 1 0 0 1 49 333.7999999999997 Tm (After sign-in) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 313.7999999999997 Tm (The app stores tokens securely, fetches the profile and can restore a session. Access token is short) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 301.7999999999997 Tm (lived; refresh token rotates on renewal. Logout ends the session; logout-all ends every device session.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 284.7999999999997 Tm (Saved addresses belong to the authenticated customer/member, not an ID supplied by the screen.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 6 0 R >>
+endobj
+8 0 obj
+<< /Length 3619 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (2. Registration scenarios and checkpoints) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (What can stop registration, and what happens next) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 742 Tm (Sponsor / referral supplied) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 724 Tm (Member signup can validate sponsor and selected left/right placement. If the sponsor code is invalid, the) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 711.4 Tm (form flow cannot establish that placement. The Flutter app's customer signup passes SponsorId and Side to) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 698.8 Tm (the legacy registration function.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 677.1999999999999 Tm (No sponsor) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 659.1999999999999 Tm (The website form allows its configured default / blank sponsor behavior. The exact placement fallback is) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 646.5999999999999 Tm (determined by legacy registration logic and environment settings.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 624.9999999999999 Tm (Duplicate / missing details) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 606.9999999999999 Tm (Mobile/name/password are checked in the customer app and server. Existing member/customer constraints may) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 594.3999999999999 Tm (reject the registration; a failed member create does not return a signed-in session.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 572.7999999999998 Tm (Member already exists) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 554.7999999999998 Tm (Use sign-in. CustomerSignIn verifies member credentials, marks is_customer and links the shopping profile) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 542.1999999999998 Tm (if needed.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 520.5999999999998 Tm (Network or database linking failure) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 502.5999999999998 Tm (Signup can fail after member creation if shopping linkage fails; support may need to reconcile the member) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 489.9999999999998 Tm (and customer rows. The code's response explicitly reports failure to link.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 40 468.39999999999975 Tm (The first account has no shop) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 450.39999999999975 Tm (That is normal. Partner access is an additional business account/activation step; member login stays) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 40 437.7999999999997 Tm (separate.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 79 525 95 re B
+0.882 0.541 0.000 rg 35 169 5 -85 re f
+BT /F2 11 Tf 0.882 0.541 0.000 rg 1 0 0 1 49 152 Tm (Plain language identity map) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 132 Tm (Member = person/account in the affiliate database. Customer = shopping profile used for addresses and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 120 Tm (orders. The app registration links both. Partner = shop portal login and shop record \(PMID\), linked to a) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 108 Tm (member only on the member-to-partner route.) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 8 0 R >>
+endobj
+10 0 obj
+<< /Length 4083 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (3. Member becomes a shop partner) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Activation, business package and shop readiness are related but separate steps) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+0.086 0.459 0.820 rg 42 736 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 743 Tm (1) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 738 Tm (Already a member) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 720 Tm (Member enters affiliate ID in partner signup. The backend refuses this path if no existing member) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 707.4 Tm (is found.) Tj ET
+0.086 0.459 0.820 rg 42 678.8 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 685.8 Tm (2) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 680.8 Tm (Verify email) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 662.8 Tm (Send activation OTP, verify OTP, choose a business type, set a separate partner password. Current) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 650.1999999999999 Tm (implementation uses default OTP 1234 when configured/fallback.) Tj ET
+0.086 0.459 0.820 rg 42 621.5999999999999 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 628.5999999999999 Tm (3) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 623.5999999999999 Tm (Create shop access) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 605.5999999999999 Tm (Backend creates/links portal_master + portal_login \(PMID/PLID\) to member; response gives partner) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 592.9999999999999 Tm (session. One shop per member for this route.) Tj ET
+0.086 0.459 0.820 rg 42 564.3999999999999 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 571.3999999999999 Tm (4) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 566.3999999999999 Tm (Buy business package) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 548.3999999999999 Tm (Member Portal -> Business Packages. Choose seller / Prime Seller / Town Franchise package; pay) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 535.7999999999998 Tm (with member E-Wallet or mark cash paid to admin.) Tj ET
+0.086 0.459 0.820 rg 42 507.1999999999998 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 514.1999999999998 Tm (5) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 509.1999999999998 Tm (Admin review) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 491.1999999999998 Tm (Purchase is a request. Pending purchase does not mean live shop features. Admin approves/rejects;) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 478.5999999999998 Tm (rejection/cancellation of wallet purchase refunds member E-Wallet.) Tj ET
+0.086 0.459 0.820 rg 42 449.9999999999998 24 24 re f
+BT /F2 10 Tf 1.000 1.000 1.000 rg 1 0 0 1 50 456.9999999999998 Tm (6) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 80 451.9999999999998 Tm (Operate shop) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 433.9999999999998 Tm (Approved active package/subscription unlocks product, order and delivery tools \(package/type) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 80 421.39999999999975 Tm (dependent\). Partner login uses Affiliate ID and its own partner password.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 52 525 78 re B
+0.882 0.541 0.000 rg 35 125 5 -68 re f
+BT /F2 11 Tf 0.882 0.541 0.000 rg 1 0 0 1 49 108 Tm (Important distinction) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 88 Tm (Direct /api/partner/register is another path for a brand-new shop account. It creates a shop that is) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 76 Tm (pending admin verification and initially cannot add products. The member activation flow is the one that) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 64 Tm (explicitly requires an existing member and its ID.) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 10 0 R >>
+endobj
+12 0 obj
+<< /Length 5143 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (4. Wallets: same word, different balances) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Do not treat every "wallet" as one pot of money) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 584 255 156 re B
+0.086 0.459 0.820 rg 35 735 5 -146 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 718 Tm (Member E-Wallet / available_fund) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 698 Tm (Affiliate member balance. Used by the Member) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 686 Tm (Portal's business-package purchase \(and other) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 674 Tm (member features\). Legacy TopupRequest submits a) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 662 Tm (deposit for admin verification.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 650 Tm (TopupWalletAddFund is an instant balance) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 638 Tm (increment endpoint; it does not show an external) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 626 Tm (gateway confirmation in this route.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 305 584 255 156 re B
+0.882 0.541 0.000 rg 305 735 5 -146 re f
+BT /F2 11 Tf 0.882 0.541 0.000 rg 1 0 0 1 319 718 Tm (Partner Top-Up Wallet) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 698 Tm (Shop wallet ledger in shopping database.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 686 Tm (Credited via member-portal top-up request/admin) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 674 Tm (flow; can be transferred partner-to-partner.) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 662 Tm (Partner self top-up route currently returns 403) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 650 Tm (\(member portal only\). Not the same as member) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 638 Tm (E-Wallet.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 402 255 156 re B
+0.133 0.576 0.420 rg 35 553 5 -146 re f
+BT /F2 11 Tf 0.133 0.576 0.420 rg 1 0 0 1 49 536 Tm (Partner Income Wallet) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 516 Tm (Separate partner wallet ledger category for) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 504 Tm (income/earnings. The partner wallet endpoint) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 492 Tm (returns topupBalance and incomeBalance. Keep) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 480 Tm (payout/withdrawal and partner-to-partner) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 468 Tm (transfer rules separate.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 305 402 255 156 re B
+0.604 0.384 0.780 rg 305 553 5 -146 re f
+BT /F2 11 Tf 0.604 0.384 0.780 rg 1 0 0 1 319 536 Tm (Customer shopping / cashback wallet) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 516 Tm (tbl_customerwallet balance on customer/member) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 504 Tm (shopping profile. Shopping-app account shows) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 492 Tm (this balance; approved referral bill cashback) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 480 Tm (credits it. It is not the member E-Wallet used) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 468 Tm (to buy a partner package.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 366 Tm (Legacy member money labels) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 348 Tm (The older member API also exposes E-Wallet statement, Deposit History, Transfer History, Shopping Wallet) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 335.4 Tm (statement, Shipping Wallet statement, and multiple income / commission / growth / voucher / coin wallets.) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 322.79999999999995 Tm (These are distinct legacy ledgers and eligibility rules. This guide names only the flows visible in the) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 310.19999999999993 Tm (requested registration, top-up and shopping journeys; check the specific wallet endpoint before describing) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 297.5999999999999 Tm (any balance as spendable cash.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 178.9999999999999 525 94 re B
+0.831 0.290 0.290 rg 35 267.9999999999999 5 -84 re f
+BT /F2 11 Tf 0.831 0.290 0.290 rg 1 0 0 1 49 250.9999999999999 Tm (Simple test before a top-up) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 230.9999999999999 Tm (Ask: Which account owns this balance \(member, partner shop, customer, rider\)? Which wallet ledger? Which) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 218.9999999999999 Tm (endpoint credits it? Does the code create a pending request or immediately change a balance? Never infer) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 206.9999999999999 Tm (that one wallet tops up another.) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 12 0 R >>
+endobj
+14 0 obj
+<< /Length 4408 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (5. Top-up flows and their outcomes) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Pending request and instant credit are different scenarios) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 740 Tm (Member deposit request: /api/TopupRequest) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 722 Tm (Signed-in member submits amount, payment mode, payment reference/bank fields and optional proof image. API) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 709.4 Tm (checks required fields and inserts tbl_deposit_request with status Pending and IsVerifiedByAdmin = 0. This) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 696.8 Tm (is a request, not an immediate E-Wallet credit. Admin verification / approval is the step that should result) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 684.1999999999999 Tm (in available funds.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 662.5999999999999 Tm (Member wallet balance: /api/TopupWalletBalance) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 644.5999999999999 Tm (Reads member_performance.available_fund. Deposit history and E-Wallet statement read legacy stored) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 631.9999999999999 Tm (procedures. Read the ledger/history to confirm the completed credit rather than trusting the request) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 619.3999999999999 Tm (receipt.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 597.7999999999998 Tm (Instant legacy add: /api/TopupWalletAddFund) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 579.7999999999998 Tm (This endpoint directly increments available_fund and credited_fund after checking member ID and positive) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 567.1999999999998 Tm (amount. The route itself does not show gateway payment verification. Treat this as an) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 554.5999999999998 Tm (internal/admin-controlled or test-style operation unless the caller and surrounding controls prove) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 541.9999999999998 Tm (otherwise.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 520.3999999999997 Tm (Partner shop top-up) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 502.39999999999975 Tm (Partner panel lists top-up and income balances / requests. POST /api/partner/wallet/topup is explicitly) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 489.7999999999997 Tm (blocked with 403 and says requests must be submitted from Member Portal. Partner-to-partner transfer debits) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 477.1999999999997 Tm (sender Top-Up Wallet and credits recipient Top-Up Wallet transactionally; insufficient balance,) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 464.5999999999997 Tm (self-transfer, inactive/missing recipient are rejected.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 442.99999999999966 Tm (Customer wallet) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 424.99999999999966 Tm (Shopping wallet is credited through customer-related flows such as approved bill cashback. No general) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 412.39999999999964 Tm (customer cash top-up flow was established in the reviewed path. Do not use member or partner top-up API to) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 399.7999999999996 Tm (explain customer wallet funding.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 46 525 78 re B
+0.831 0.290 0.290 rg 35 119 5 -68 re f
+BT /F2 11 Tf 0.831 0.290 0.290 rg 1 0 0 1 49 102 Tm (Top-up cases) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 82 Tm (Bad amount / missing payment method -> rejected. Proof/reference supplied -> pending until checked. Admin) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 70 Tm (rejects -> no funds credited. Duplicate payment / delayed gateway -> verify transaction reference and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 58 Tm (ledger before retrying. The code path must be idempotent before assuming retries are safe.) Tj ET
+endstream
+endobj
+15 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 14 0 R >>
+endobj
+16 0 obj
+<< /Length 5122 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (6. App login, browse and place an order) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (The main shopping flow for a member/customer) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 64.2 660.2 21.6 21.6 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 64.2 660.2 21.6 21.6 re B
+0.459 0.722 0.957 rg 0.145 0.224 0.341 RG 1 w 60.6 635 28.8 25.2 re B
+0.145 0.224 0.341 RG 2 w 66.9 663.8 m 72.3 663.8 l S 77.7 663.8 m 83.1 663.8 l S
+BT /F2 5.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 53.4 624.2 Tm (MEMBER) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 131 644 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 140 675 Tm (APP) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 140 660 Tm (catalog + cart) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 271 644 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 280 675 Tm (API) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 280 660 Tm (quote + save) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 489.2 660.2 21.6 21.6 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 489.2 660.2 21.6 21.6 re B
+0.478 0.796 0.604 rg 0.145 0.224 0.341 RG 1 w 485.6 635 28.8 25.2 re B
+0.145 0.224 0.341 RG 2 w 491.9 663.8 m 497.3 663.8 l S 502.7 663.8 m 508.1 663.8 l S
+BT /F2 5.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 478.4 624.2 Tm (SHOP) Tj ET
+0.447 0.565 0.710 RG 2 w 125 671 m 131 671 l S
+0.447 0.565 0.710 rg 131 671 m 124.8569220667674 674.3559787702294 l 124.8569220667674 667.6440212297706 l h f
+0.447 0.565 0.710 RG 2 w 230 671 m 270 671 l S
+0.447 0.565 0.710 rg 270 671 m 263.85692206676737 674.3559787702294 l 263.85692206676737 667.6440212297706 l h f
+0.447 0.565 0.710 RG 2 w 370 671 m 450 671 l S
+0.447 0.565 0.710 rg 450 671 m 443.85692206676737 674.3559787702294 l 443.85692206676737 667.6440212297706 l h f
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 598 Tm (1. Session and profile) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 580 Tm (Customer app authenticates as a member/customer and restores tokens. Address book and customer identity are) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 567.4 Tm (tied to the logged-in profile. Customer app API can read catalog, categories and products; cart validates) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 554.8 Tm (current item IDs/availability before checkout.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 533.1999999999999 Tm (2. Cart and delivery quote) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 515.1999999999999 Tm (At checkout the app asks /api/storefront/delivery-quote with item/store IDs, pincode, city/state, delivery) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 502.5999999999999 Tm (method and quantities. Quote logic computes per-store options and can report unavailable items or delivery) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 489.9999999999999 Tm (choices.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 468.39999999999986 Tm (3. Place order) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 450.39999999999986 Tm (App posts /api/storefront/orders with customer/address, items, per-item partner, deliveryMethod,) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 437.79999999999984 Tm (paymentMethod, subtotal/shipping/total. The backend saves orders against shops \(multi-store carts can) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 425.1999999999998 Tm (produce separate shop orders\) and returns order summaries. Order status/tracking can be refreshed by order) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 412.5999999999998 Tm (number.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 390.9999999999998 Tm (4. Payment scenarios) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 372.9999999999998 Tm (Payment method is carried into the order. The current storefront account code describes payment as pending) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 360.39999999999975 Tm (until the shop confirms the money; COD is recorded as COD pending. Do not assume order creation alone means) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 347.7999999999997 Tm (online payment succeeded. Shiprocket payload uses Prepaid only when payment_status=paid, otherwise COD.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 62 525 98 re B
+0.086 0.459 0.820 rg 35 155 5 -88 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 138 Tm (Order lifecycle starts here) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 118 Tm (New customer order is normally pending for shop action. The order's pmid owns it. Partner panel lists) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 106 Tm (pending orders and the shop makes the fulfillment decision. A member can view order history/details and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 94 Tm (delivery status through the customer APIs.) Tj ET
+endstream
+endobj
+17 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 16 0 R >>
+endobj
+18 0 obj
+<< /Length 5142 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (7. Shop accepts: choose the fulfillment route) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Partner approval is the branch point) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 248 691 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 257 722 Tm (NEW ORDER) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 257 707 Tm (pending at shop) Tj ET
+0.447 0.565 0.710 RG 2 w 297 686 m 297 647 l S
+0.447 0.565 0.710 rg 297 647 m 300.3559787702294 653.1430779332326 l 293.6440212297706 653.1430779332326 l h f
+0.914 0.973 0.937 rg 0.133 0.576 0.420 RG 1.5 w 56 583 98 54 re B
+BT /F2 9 Tf 0.133 0.576 0.420 rg 1 0 0 1 65 614 Tm (LOCAL) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 65 599 Tm (store / nearby rider) Tj ET
+1.000 0.957 0.863 rg 0.843 0.541 0.000 RG 1.5 w 248 583 98 54 re B
+BT /F2 9 Tf 0.843 0.541 0.000 rg 1 0 0 1 257 614 Tm (SHIPROCKET) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 257 599 Tm (courier booking) Tj ET
+0.953 0.918 0.996 rg 0.529 0.329 0.710 RG 1.5 w 441 583 98 54 re B
+BT /F2 9 Tf 0.529 0.329 0.710 rg 1 0 0 1 450 614 Tm (PICKUP) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 450 599 Tm (customer collects) Tj ET
+0.447 0.565 0.710 RG 2 w 278 651 m 128 639 l S
+0.447 0.565 0.710 rg 128 639 m 134.391137214093 636.1445902026792 l 133.85589066807577 642.8351720278943 l h f
+0.447 0.565 0.710 RG 2 w 297 651 m 297 639 l S
+0.447 0.565 0.710 rg 297 639 m 300.3559787702294 645.1430779332326 l 293.6440212297706 645.1430779332326 l h f
+0.447 0.565 0.710 RG 2 w 316 651 m 470 639 l S
+0.447 0.565 0.710 rg 470 639 m 464.13620201644846 642.8230711748668 l 463.61477296183637 636.1313983073449 l h f
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 553 Tm (Partner approval route) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 535 Tm (POST /api/partner/orders/:id/approve accepts deliveryMethod local, shiprocket, or pickup. Shop must have the) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 522.4 Tm (required approved subscription. Invalid method, unknown shop order, already cancelled or delivered orders) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 509.79999999999995 Tm (are rejected. Partner may assign an active shop rider; if none is selected, local dispatch tries riders.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 344.19999999999993 255 139 re B
+0.133 0.576 0.420 rg 35 478.19999999999993 5 -129 re f
+BT /F2 11 Tf 0.133 0.576 0.420 rg 1 0 0 1 49 461.19999999999993 Tm (Local delivery) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 441.19999999999993 Tm (Shop marks order accepted. Backend notifies the) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 429.19999999999993 Tm (partner's active, available riders first. If) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 417.19999999999993 Tm (there are none, it searches nearby network /) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 405.19999999999993 Tm (franchise riders with location, using fallback) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 393.19999999999993 Tm (radius. Rider claims the order atomically; first) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 381.19999999999993 Tm (successful claim wins.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 305 344.19999999999993 255 139 re B
+0.843 0.541 0.000 rg 305 478.19999999999993 5 -129 re f
+BT /F2 11 Tf 0.843 0.541 0.000 rg 1 0 0 1 319 461.19999999999993 Tm (Shiprocket) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 441.19999999999993 Tm (Shop chooses Shiprocket. Booking may happen) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 429.19999999999993 Tm (during approval if requested and credentials) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 417.19999999999993 Tm (exist, or later via) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 405.19999999999993 Tm (/api/partner/orders/:id/shiprocket. Backend) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 393.19999999999993 Tm (creates courier order, attempts AWB assignment,) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 381.19999999999993 Tm (stores shipment/tracking and marks order) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 369.19999999999993 Tm (shipped.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 232.19999999999993 525 94 re B
+0.529 0.329 0.710 rg 35 321.19999999999993 5 -84 re f
+BT /F2 11 Tf 0.529 0.329 0.710 rg 1 0 0 1 49 304.19999999999993 Tm (Customer pickup) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 284.19999999999993 Tm (No rider or courier. Order is ready for collection at shop; the code sends a status update. This branch) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 272.19999999999993 Tm (does not use the rider OTP loop. Shop must communicate pickup readiness and close out pickup correctly in) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 260.19999999999993 Tm (the partner workflow.) Tj ET
+endstream
+endobj
+19 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 18 0 R >>
+endobj
+20 0 obj
+<< /Length 4972 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (8. Local delivery: order to delivery partner) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (The shop rider or nearby rider works through assigned stages) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 19 663 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 28 694 Tm (ALERT) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 28 679 Tm (rider online) Tj ET
+0.447 0.565 0.710 RG 2 w 117 690 m 128 690 l S
+0.447 0.565 0.710 rg 128 690 m 121.8569220667674 693.3559787702294 l 121.8569220667674 686.6440212297706 l h f
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 129 663 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 138 694 Tm (ACCEPT) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 138 679 Tm (one rider wins) Tj ET
+0.447 0.565 0.710 RG 2 w 227 690 m 244 690 l S
+0.447 0.565 0.710 rg 244 690 m 237.8569220667674 693.3559787702294 l 237.8569220667674 686.6440212297706 l h f
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 245 663 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 254 694 Tm (PICKUP) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 254 679 Tm (store OTP) Tj ET
+0.447 0.565 0.710 RG 2 w 343 690 m 360 690 l S
+0.447 0.565 0.710 rg 360 690 m 353.85692206676737 693.3559787702294 l 353.85692206676737 686.6440212297706 l h f
+0.902 0.953 1.000 rg 0.086 0.459 0.820 RG 1.5 w 361 663 98 54 re B
+BT /F2 9 Tf 0.086 0.459 0.820 rg 1 0 0 1 370 694 Tm (ON ROAD) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 370 679 Tm (customer OTP) Tj ET
+0.447 0.565 0.710 RG 2 w 459 690 m 472 690 l S
+0.447 0.565 0.710 rg 472 690 m 465.85692206676737 693.3559787702294 l 465.85692206676737 686.6440212297706 l h f
+0.914 0.973 0.937 rg 0.133 0.576 0.420 RG 1.5 w 473 663 98 54 re B
+BT /F2 9 Tf 0.133 0.576 0.420 rg 1 0 0 1 482 694 Tm (DONE) Tj ET
+BT /F1 7 Tf 0.220 0.322 0.427 rg 1 0 0 1 482 679 Tm (COD / proof) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 622 Tm (A. Rider must be active and online) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 604 Tm (Delivery partner staff account has delivery_boy role, active status and availability. Current location helps) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 591.4 Tm (nearby selection. Incoming orders appear in delivery app; partner-specific riders get first notification.) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 578.8 Tm (Nearby network fallback needs shop and rider coordinates.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 557.1999999999999 Tm (B. Accept / claim) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 539.1999999999999 Tm (POST /api/delivery/orders/:id/accept performs an atomic order update. Only one rider can claim an unassigned) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 526.5999999999999 Tm (local order. A late second rider sees ORDER_ALREADY_ASSIGNED / unavailable. Customer receives rider-assigned) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 513.9999999999999 Tm (notification.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 492.39999999999986 Tm (C. Shop pickup) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 474.39999999999986 Tm (Rider goes to shop, confirms pickup with store pickup OTP, then order becomes out_for_delivery and customer) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 461.79999999999984 Tm (receives delivery OTP. In this backend path pickup OTP is derived from the order ID \(last four digits\); the) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 449.1999999999998 Tm (app README's demo code is not the production rule.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 427.5999999999998 Tm (D. Doorstep delivery) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 409.5999999999998 Tm (Rider verifies customer delivery OTP. Completing delivery requires verified OTP, records COD collected when) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 396.9999999999998 Tm (applicable, and stores completion/proof details. A status update alone cannot set delivered before OTP) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 384.39999999999975 Tm (verification.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 88 525 94 re B
+0.882 0.541 0.000 rg 35 177 5 -84 re f
+BT /F2 11 Tf 0.882 0.541 0.000 rg 1 0 0 1 49 160 Tm (Cash on Delivery \(COD\)) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 140 Tm (Rider collects due cash at the door and confirms COD collection. Cash remains a settlement liability:) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 128 Tm (rider later records a hub cash deposit; delivery app includes cash-management screens. A prepaid order) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 116 Tm (should not be collected again.) Tj ET
+endstream
+endobj
+21 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 20 0 R >>
+endobj
+22 0 obj
+<< /Length 4369 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (9. Shiprocket, cancellations and exception paths) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Different logistics, different proof and tracking) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 740 Tm (Shiprocket route) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 722 Tm (Partner triggers booking. Backend checks configured credentials, sends customer/address/items/amount/payment) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 709.4 Tm (mode/package dimensions and pickup location, attempts AWB allocation, saves response/shipment, and sets) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 696.8 Tm (fulfillment status to shipped. Tracking URL uses AWB when returned. If credentials are missing, booking) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 684.1999999999999 Tm (returns an error; if AWB assignment alone fails, order/shipment can still be recorded without AWB. A) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 671.5999999999999 Tm (Shiprocket webhook endpoint receives carrier updates.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 649.9999999999999 Tm (Local rider not found / offline) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 631.9999999999999 Tm (Shop can accept the order with no rider selected; local dispatch notifies active partner riders. If none,) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 619.3999999999999 Tm (nearby network search is attempted only when coordinates are available. No rider means it remains) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 606.7999999999998 Tm (unassigned; ops/shop should resolve by making rider available, assigning a shop rider, or selecting another) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 594.1999999999998 Tm (fulfillment method.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 572.5999999999998 Tm (Decline / cancel / no delivery) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 554.5999999999998 Tm (Delivery API supports cancellation/status changes. Shop cannot approve cancelled/delivered order. A delivery) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 541.9999999999998 Tm (issue can be recorded. The reviewed status route does not show a full customer refund policy; payment) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 529.3999999999997 Tm (reversal must be handled by its payment/refund flow and confirmed separately.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 507.7999999999997 Tm (OTP or customer unavailable) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 489.7999999999997 Tm (Wrong pickup or delivery OTP fails verification. Delivery cannot be completed until customer OTP is) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 477.1999999999997 Tm (verified. If customer is unavailable, rider should use issue/support path and not mark complete;) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 464.5999999999997 Tm (retry/reschedule/refund policies depend on operations/payment rules beyond the visible endpoint.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 442.99999999999966 Tm (COD / prepaid mismatch) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 424.99999999999966 Tm (Rider app maps payment status to prepaid versus COD. Check order payment_status before collecting money. COD) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 412.39999999999964 Tm (collection and later deposit reconciliation are separate from partner income wallet and customer cashback) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 399.7999999999996 Tm (wallet.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 69 525 75 re B
+0.086 0.459 0.820 rg 35 139 5 -65 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 122 Tm (Multi-store carts) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 102 Tm (Backend groups products by shop \(pmid\). Expect separate shop orders, possibly separate fulfillment) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 90 Tm (choices, courier bookings, rider assignments and delivery statuses for one customer checkout.) Tj ET
+endstream
+endobj
+23 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 22 0 R >>
+endobj
+24 0 obj
+<< /Length 8631 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (10. Share-link CP: reserve, wait, distribute) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (The shop funds the full product CP amount; delivery starts the return clock) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 93 683 24 24 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 93 683 24 24 re B
+0.459 0.722 0.957 rg 0.145 0.224 0.341 RG 1 w 89 655 32 28 re B
+0.145 0.224 0.341 RG 2 w 96 687 m 102 687 l S 108 687 m 114 687 l S
+BT /F2 6 Tf 0.220 0.322 0.427 rg 1 0 0 1 81 643 Tm (MEMBER) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 285 683 24 24 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 285 683 24 24 re B
+0.478 0.796 0.604 rg 0.145 0.224 0.341 RG 1 w 281 655 32 28 re B
+0.145 0.224 0.341 RG 2 w 288 687 m 294 687 l S 300 687 m 306 687 l S
+BT /F2 6 Tf 0.220 0.322 0.427 rg 1 0 0 1 273 643 Tm (SHOP) Tj ET
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 478 683 24 24 re B
+1.000 0.851 0.682 rg 0.145 0.224 0.341 RG 1 w 478 683 24 24 re B
+0.965 0.722 0.000 rg 0.145 0.224 0.341 RG 1 w 474 655 32 28 re B
+0.145 0.224 0.341 RG 2 w 481 687 m 487 687 l S 493 687 m 499 687 l S
+BT /F2 6 Tf 0.220 0.322 0.427 rg 1 0 0 1 466 643 Tm (RIDER) Tj ET
+0.447 0.565 0.710 RG 2 w 152 695 m 248 695 l S
+0.447 0.565 0.710 rg 248 695 m 241.8569220667674 698.3559787702294 l 241.8569220667674 691.6440212297706 l h f
+0.447 0.565 0.710 RG 2 w 345 695 m 441 695 l S
+0.447 0.565 0.710 rg 441 695 m 434.85692206676737 698.3559787702294 l 434.85692206676737 691.6440212297706 l h f
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 620 Tm (1. Acceptance checks the full CP cost) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 602 Tm (Only orders with an existing valid member or partner share link enter this CP split. Before the shop) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 589.4 Tm (accepts, the API totals each item's seller-funded CP amount \(1 CP = INR 1\) and reserves it from the Seller) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 576.8 Tm (CP Wallet. If the available amount is short, acceptance is blocked and the partner portal opens C Point) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 564.1999999999999 Tm (Request with the shortfall filled in. Admin approval adds CP; the partner returns to Orders and accepts) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 551.5999999999999 Tm (again. A share-link order requires a signed-in customer account so the buyer can receive their share.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 430 97 63 re B
+BT /F2 7.4 Tf 0.086 0.459 0.820 rg 1 0 0 1 41 472 Tm (BUYER 50%) Tj ET
+BT /F1 6.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 41 451 Tm (Customer Wallet*) Tj ET
+0.447 0.565 0.710 RG 2 w 133 461 m 140 461 l S
+0.447 0.565 0.710 rg 140 461 m 133.8569220667674 464.3559787702294 l 133.8569220667674 457.6440212297706 l h f
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 142 430 97 63 re B
+BT /F2 7.4 Tf 0.133 0.576 0.420 rg 1 0 0 1 148 472 Tm (DIRECT 20%) Tj ET
+BT /F1 6.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 148 451 Tm (Referrer Income) Tj ET
+0.447 0.565 0.710 RG 2 w 240 461 m 247 461 l S
+0.447 0.565 0.710 rg 247 461 m 240.8569220667674 464.3559787702294 l 240.8569220667674 457.6440212297706 l h f
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 249 430 97 63 re B
+BT /F2 7.4 Tf 0.529 0.329 0.710 rg 1 0 0 1 255 472 Tm (GEN 20%) Tj ET
+BT /F1 6.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 255 451 Tm (10 x 2% gross) Tj ET
+0.447 0.565 0.710 RG 2 w 347 461 m 354 461 l S
+0.447 0.565 0.710 rg 354 461 m 347.85692206676737 464.3559787702294 l 347.85692206676737 457.6440212297706 l h f
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 356 430 97 63 re B
+BT /F2 7.4 Tf 0.843 0.541 0.000 rg 1 0 0 1 362 472 Tm (ADMIN 10%) Tj ET
+BT /F1 6.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 362 451 Tm (Base admin pool) Tj ET
+0.447 0.565 0.710 RG 2 w 454 461 m 461 461 l S
+0.447 0.565 0.710 rg 461 461 m 454.85692206676737 464.3559787702294 l 454.85692206676737 457.6440212297706 l h f
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 463 430 97 63 re B
+BT /F2 7.4 Tf 0.831 0.290 0.290 rg 1 0 0 1 469 472 Tm (UNUSED GEN) Tj ET
+BT /F1 6.4 Tf 0.220 0.322 0.427 rg 1 0 0 1 469 451 Tm (Adds to admin) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 410 Tm (2. Delivery starts the replacement window) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 392 Tm (Local delivery, customer pickup, and Shiprocket status updates all reach the same backend settlement hook.) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 379.4 Tm (CP stays reserved through the longest Replacement Days value among the CP items in that order, so an) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 366.79999999999995 Tm (order-level return request cannot race with an earlier item payout. The customer app and website show the) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 354.19999999999993 Tm (window and offer Request Return while it is open. Partner approves or rejects the request in Orders.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 200 255 115 re B
+0.133 0.576 0.420 rg 35 310 5 -105 re f
+BT /F2 11 Tf 0.133 0.576 0.420 rg 1 0 0 1 49 293 Tm (3. No return: credit the split) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 273 Tm (After the window expires, if the order is) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 261 Tm (delivered and paid, the worker credits the buyer) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 249 Tm (share and member shares once. A member buyer) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 237 Tm (receives the 50% share in their) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 225 Tm (Commission/Income Wallet; a non-member customer) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 213 Tm (receives it in the Customer Wallet. The) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 201 Tm (share-link member receives the direct 20%; up to) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 189 Tm (ten sponsor-upline members receive 2% gross) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 177 Tm (each.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 305 200 255 115 re B
+0.843 0.541 0.000 rg 305 310 5 -105 re f
+BT /F2 11 Tf 0.843 0.541 0.000 rg 1 0 0 1 319 293 Tm (4. Returns, cancellation, payment) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 273 Tm (Approved return or cancellation before payout) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 261 Tm (releases held CP to the Seller CP Wallet. A) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 249 Tm (rejected return leaves CP on hold until the) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 237 Tm (window ends. Payment must be paid / COD) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 225 Tm (collected before payout; partners can mark) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 213 Tm (online payment received after Shiprocket) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 319 201 Tm (delivery.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 179 Tm (Wallet math from the established cashback flow) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 161 Tm (The percentages are gross allocations. Existing rules apply a 5% admin charge, then 5% TDS on the remainder) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 148.4 Tm (for wallet income. For 100 CP the gross allocation is 50 / 20 / 20 / 10; a non-member buyer wallet receives) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 135.8 Tm (45.12, the direct member receives 18.05 net, and each funded generation level receives 1.80 net from its 2) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 123.20000000000002 Tm (CP gross. Any unfilled direct or generation amount joins the admin pool. The gross/net split is saved with) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 110.60000000000002 Tm (the order CP distribution record.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 35 525 56 re B
+0.831 0.290 0.290 rg 35 86 5 -46 re f
+BT /F2 11 Tf 0.831 0.290 0.290 rg 1 0 0 1 49 69 Tm (Important customer account rule) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 49 Tm (A guest cannot receive a customer-wallet credit. The storefront asks the guest to sign in before placing a) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 37 Tm (qualifying share-link order; legacy unlinked orders cannot be accepted into the CP flow.) Tj ET
+endstream
+endobj
+25 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 24 0 R >>
+endobj
+26 0 obj
+<< /Length 4307 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (11. What the folders show \(and do not show\)) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (Keep prototype screens separate from backend-backed workflows) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 740 Tm (Customer mobile app) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 722 Tm (Flutter customer app calls backend for auth, profile, catalog, delivery quotes, orders and live status. The) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 709.4 Tm (app UI's login is password-based Member ID/mobile/email; API also has OTP endpoints, but this screen does) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 696.8 Tm (not use them.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 675.1999999999999 Tm (Public React website) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 657.1999999999999 Tm (The current `commerzaa-website` checkout posts `/storefront/orders` to the backend and the account uses) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 644.5999999999999 Tm (backend auth, addresses and live orders. The README appears stale where it calls checkout demo-only.) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 631.9999999999999 Tm (Cart/wishlist and some fallback display state are localStorage based; payment selection does not itself) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 619.3999999999999 Tm (prove a payment was collected, and backend order payment can remain pending until the shop confirms it.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 597.7999999999998 Tm (Website login and registration) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 579.7999999999998 Tm (Public site account screens call the customer signup/sign-in backend routes; member portal signup is a) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 567.1999999999998 Tm (separate legacy member-registration journey with sponsor placement and email OTP. Customer app screen itself) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 554.5999999999998 Tm (uses member credentials/password despite OTP endpoints existing in backend.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 532.9999999999998 Tm (Partner and admin websites) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 514.9999999999998 Tm (Partner portal talks to backend for member signup/activation, packages, shop orders, delivery and partner) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 502.39999999999975 Tm (wallet. Admin backoffice handles package/order/account review functions. Legacy HTML website and older) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 489.7999999999997 Tm (portal APIs may use different signup/login methods.) Tj ET
+BT /F2 12 Tf 0.031 0.169 0.384 rg 1 0 0 1 36 468.1999999999997 Tm (Delivery app) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 450.1999999999997 Tm (Flutter rider app has HTTP repository routes to `/api/delivery/*`. Its README also documents mock/demo) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 437.5999999999997 Tm (flows. Backend route behavior is the authority for production scenarios; do not use hard-coded demo OTPs) Tj ET
+BT /F1 9.3 Tf 0.125 0.196 0.290 rg 1 0 0 1 36 424.99999999999966 Tm (from the README as real production OTPs.) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 107 525 98 re B
+0.831 0.290 0.290 rg 35 200 5 -88 re f
+BT /F2 11 Tf 0.831 0.290 0.290 rg 1 0 0 1 49 183 Tm (Operational checks that matter) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 163 Tm (1\) Confirm environment points both databases to the intended instance. 2\) Confirm member is active and) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 151 Tm (linked to customer profile. 3\) Confirm approved shop package/subscription. 4\) Confirm order pmid, payment) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 139 Tm (status and delivery method. 5\) Confirm a single rider assignment / AWB / delivered OTP event in the) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 127 Tm (database and app.) Tj ET
+endstream
+endobj
+27 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 26 0 R >>
+endobj
+28 0 obj
+<< /Length 5569 >>
+stream
+0.965 0.976 0.992 rg 0 0 595 842 re f
+0.031 0.169 0.384 rg 0 792 595 50 re f
+BT /F2 18 Tf 1.000 1.000 1.000 rg 1 0 0 1 28 811 Tm (12. Scenario checklist) Tj ET
+BT /F1 9 Tf 0.847 0.906 1.000 rg 1 0 0 1 28 777 Tm (A quick way to explain each outcome to a customer or operator) Tj ET
+0.835 0.878 0.937 RG 28 34 m 567 34 l S
+BT /F1 7 Tf 0.333 0.439 0.557 rg 1 0 0 1 28 19 Tm (COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER) Tj ET
+0.031 0.169 0.384 rg 34 728 527 24 re f
+BT /F2 8 Tf 1.000 1.000 1.000 rg 1 0 0 1 43 736 Tm (CASE) Tj ET
+BT /F2 8 Tf 1.000 1.000 1.000 rg 1 0 0 1 185 736 Tm (WHAT MUST BE TRUE) Tj ET
+BT /F2 8 Tf 1.000 1.000 1.000 rg 1 0 0 1 366 736 Tm (EXPECTED RESULT) Tj ET
+0.933 0.957 0.984 rg 34 680 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 704 Tm (Member signup) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 707 Tm (Valid inputs + sponsor rules) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 707 Tm (Member row + customer profile + session) Tj ET
+1.000 1.000 1.000 rg 34 640 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 664 Tm (Existing member) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 667 Tm (Password sign-in succeeds) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 667 Tm (Shopping profile linked/refreshed) Tj ET
+0.933 0.957 0.984 rg 34 600 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 624 Tm (Partner application) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 627 Tm (OTP + member + type) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 627 Tm (Partner shop login; package may still be pending) Tj ET
+1.000 1.000 1.000 rg 34 560 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 584 Tm (Package paid by wallet) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 587 Tm (Enough E-Wallet funds) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 587 Tm (Request waits for admin approval; approval) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 577.5 Tm (unlocks eligible feature) Tj ET
+0.933 0.957 0.984 rg 34 520 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 544 Tm (Deposit request) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 547 Tm (Proof/reference submitted) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 547 Tm (Pending; balance only after verification) Tj ET
+1.000 1.000 1.000 rg 34 480 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 504 Tm (Local order) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 507 Tm (Shop accepts local) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 507 Tm (Rider alert; one rider wins; OTP delivery) Tj ET
+0.933 0.957 0.984 rg 34 440 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 464 Tm (Shiprocket order) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 467 Tm (Configured credentials) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 467 Tm (Shipment/AWB; webhook starts return window) Tj ET
+1.000 1.000 1.000 rg 34 400 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 424 Tm (Customer pickup) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 427 Tm (Shop chooses pickup) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 427 Tm (No rider or courier; collect at shop) Tj ET
+0.933 0.957 0.984 rg 34 360 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 384 Tm (Share CP shortfall) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 387 Tm (Seller CP balance too low) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 387 Tm (Acceptance blocked; admin-approved top-up is) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 377.5 Tm (needed) Tj ET
+1.000 1.000 1.000 rg 34 320 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 344 Tm (CP paid) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 347 Tm (Delivered + paid; no return) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 347 Tm (50/20/20/10 distribution after Replacement Days) Tj ET
+0.933 0.957 0.984 rg 34 280 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 304 Tm (CP return request) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 307 Tm (Customer requests in window) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 307 Tm (Partner decision; approved return releases) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 297.5 Tm (reserved CP) Tj ET
+1.000 1.000 1.000 rg 34 240 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 264 Tm (COD / online payment) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 267 Tm (Payment not yet recorded) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 267 Tm (Partner confirms funds before payout) Tj ET
+0.933 0.957 0.984 rg 34 200 527 40 re f
+BT /F2 7.7 Tf 0.031 0.169 0.384 rg 1 0 0 1 43 224 Tm (Reject / cancel) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 185 227 Tm (Shop / customer return approved) Tj ET
+BT /F1 7.4 Tf 0.125 0.196 0.290 rg 1 0 0 1 366 227 Tm (Held CP released to Seller CP Wallet) Tj ET
+1.000 1.000 1.000 rg 0.835 0.878 0.937 RG 1 w 35 83 525 89 re B
+0.086 0.459 0.820 rg 35 167 5 -79 re f
+BT /F2 11 Tf 0.086 0.459 0.820 rg 1 0 0 1 49 150 Tm (Code landmarks) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 130 Tm (Backend: customer-auth.js, business-packages.js, partnerApi.js, storefrontApi.js, delivery-partner.js,) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 118 Tm (deliveryDispatch.js, deliveryPricing.js, shiprocket.js, topup-wallet.js. Client code: Customer-App/lib,) Tj ET
+BT /F1 9 Tf 0.125 0.196 0.290 rg 1 0 0 1 49 106 Tm (commerzaa-partners-website/src, commerza delivery app/lib.) Tj ET
+endstream
+endobj
+29 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 28 0 R >>
+endobj
+30 0 obj
+<< /Type /Catalog /Pages 3 0 R >>
+endobj
+xref
+0 31
+0000000000 65535 f 
+0000000020 00000 n 
+0000000090 00000 n 
+0000000165 00000 n 
+0000000305 00000 n 
+0000005925 00000 n 
+0000006061 00000 n 
+0000010460 00000 n 
+0000010596 00000 n 
+0000014266 00000 n 
+0000014402 00000 n 
+0000018537 00000 n 
+0000018675 00000 n 
+0000023870 00000 n 
+0000024008 00000 n 
+0000028468 00000 n 
+0000028606 00000 n 
+0000033780 00000 n 
+0000033918 00000 n 
+0000039112 00000 n 
+0000039250 00000 n 
+0000044274 00000 n 
+0000044412 00000 n 
+0000048833 00000 n 
+0000048971 00000 n 
+0000057654 00000 n 
+0000057792 00000 n 
+0000062151 00000 n 
+0000062289 00000 n 
+0000067910 00000 n 
+0000068048 00000 n 
+trailer
+<< /Size 31 /Root 30 0 R >>
+startxref
+68098
+%%EOF

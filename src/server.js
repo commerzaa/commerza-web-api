@@ -5,12 +5,16 @@ const app = require('./app');
 const db = require('./db');
 const routes = require('./routes');
 const storage = require('./lib/storage');
+let stopOrderCpSharePointWorker = null;
 
 const server = app.listen(config.port, () => {
   console.log(`commerza-web-api listening on :${config.port} (${config.env}) - loading modules...`);
   const t = Date.now();
   routes.load().then(
-    (loaded) => console.log(`${loaded.length} modules ready in ${((Date.now() - t) / 1000).toFixed(1)}s`),
+    (loaded) => {
+      stopOrderCpSharePointWorker = require('./lib/sharePoints').startOrderSharePointWorker();
+      console.log(`${loaded.length} modules ready in ${((Date.now() - t) / 1000).toFixed(1)}s`);
+    },
     (e) => { console.error('Failed to load route modules:', e); process.exit(1); }
   );
 });
@@ -24,7 +28,7 @@ require('./lib/productOffers').startOfferResetJob();
 // Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
 storage.startSync();
 
-const shutdown = async () => { storage.stopSync(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
+const shutdown = async () => { storage.stopSync(); stopOrderCpSharePointWorker?.(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));
