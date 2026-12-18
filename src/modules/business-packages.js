@@ -1397,7 +1397,7 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
   }
   const histWhereSql = histWhere.join(' AND ');
 
-  const [summaryRow, nodeCount, nodes, histCount, history] = await Promise.all([
+  const [summaryRow, adminRedirIncome, nodeCount, nodes, histCount, history, pendingNodes] = await Promise.all([
     db.queryOne(
       DB,
       `SELECT COUNT(*)::int AS total_nodes,
@@ -1407,6 +1407,10 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
               COALESCE(SUM(left_carry), 0)::int AS total_left_carry,
               COALESCE(SUM(right_carry), 0)::int AS total_right_carry
        FROM dbo.commerza_binary_tree_nodes`
+    ),
+    db.scalar(
+      DB,
+      "SELECT COALESCE(SUM(pair_income), 0) FROM dbo.commerza_binary_pair_history WHERE status = 'admin_redirected'"
     ),
     db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_binary_tree_nodes n WHERE ${nodeWhereSql}`, nodeParams),
     db.query(
@@ -1429,7 +1433,41 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
        LIMIT @limit OFFSET @offset`,
       histParams
     ),
+    db.query(
+      DB,
+      `SELECT regno, loginid, member_name, package_name, left_carry, right_carry, pending_left, pending_right, pending_members_json
+       FROM dbo.commerza_binary_tree_nodes
+       WHERE pending_left > 0 OR pending_right > 0
+       ORDER BY regno ASC
+       LIMIT 200`
+    ),
   ]);
+
+  const pendingSettlements = await Promise.all(
+    pendingNodes.map(async (n) => {
+      const openingLeft = Number(n.left_carry || 0);
+      const openingRight = Number(n.right_carry || 0);
+      const addedLeft = Number(n.pending_left || 0);
+      const addedRight = Number(n.pending_right || 0);
+      const rawPairs = Math.min(openingLeft + addedLeft, openingRight + addedRight);
+      const estimatedPairs = Math.min(rawPairs, 25);
+      const estimatedIncome = Math.round(estimatedPairs * 200 * 100) / 100;
+      const pkgCheck = estimatedPairs > 0 ? await hasActivePaidPackage(Number(n.regno)) : { eligible: true };
+      return {
+        regno: Number(n.regno),
+        loginid: n.loginid || '',
+        memberName: n.member_name || '',
+        packageName: n.package_name || '',
+        openingLeft,
+        openingRight,
+        addedLeft,
+        addedRight,
+        estimatedPairs,
+        estimatedIncome,
+        hasActivePackage: pkgCheck.eligible,
+      };
+    })
+  );
 
   res.json({
     status: 'true',
@@ -1438,11 +1476,14 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
       eligibleNodes: Number(summaryRow?.eligible_nodes || 0),
       totalPairsMatched: Number(summaryRow?.total_pairs_matched || 0),
       totalPairIncome: Number(summaryRow?.total_pair_income || 0),
+      adminRedirectedIncome: Number(adminRedirIncome || 0),
       totalLeftCarry: Number(summaryRow?.total_left_carry || 0),
       totalRightCarry: Number(summaryRow?.total_right_carry || 0),
       pendingLeft: nodes.reduce((s, n) => s + Number(n.pending_left || 0), 0),
       pendingRight: nodes.reduce((s, n) => s + Number(n.pending_right || 0), 0),
+      pendingPairsReady: pendingSettlements.reduce((s, p) => s + p.estimatedPairs, 0),
     },
+    pendingSettlements,
     nodes: nodes.map((n) => ({
       regno: Number(n.regno),
       loginid: n.loginid || '',
