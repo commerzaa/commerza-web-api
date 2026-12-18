@@ -25,6 +25,7 @@ function ensureColumns() {
     columnsReady = db.query(DB, `ALTER TABLE dbo.commerza_orders
         ADD COLUMN IF NOT EXISTS delivery_otp VARCHAR(8),
         ADD COLUMN IF NOT EXISTS delivery_otp_sent_at TIMESTAMP,
+        ADD COLUMN IF NOT EXISTS delivery_otp_verified_at TIMESTAMP,
         ADD COLUMN IF NOT EXISTS delivered_sms_at TIMESTAMP;`)
       .catch((e) => { columnsReady = null; throw e; });
   }
@@ -91,7 +92,9 @@ async function sendOnce(orderId, column, status, prepare, send) {
   }
 }
 
-function sendDeliveryOtp(orderId) {
+async function sendDeliveryOtp(orderId) {
+  // Always ensure a random 4-digit delivery_otp is persisted on the order even if SMS is not configured
+  await ensureDeliveryOtp(orderId).catch(() => {});
   return sendOnce(orderId, 'delivery_otp_sent_at', 'out_for_delivery',
     (id) => db.exec(DB, `UPDATE dbo.commerza_orders SET delivery_otp = @otp
         WHERE id = @id AND delivery_otp IS NULL AND fulfillment_status = 'out_for_delivery'`,

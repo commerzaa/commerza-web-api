@@ -1057,4 +1057,16 @@ router.post('/api/CustomerSetDefaultAddress', customerAuth, asyncHandler(async (
   return res.json({ status: 'true', message: 'Default address updated.', data: result.list });
 }));
 
+// Register / refresh customer device FCM token for free push notifications
+router.post('/api/customer/fcm-token', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  const fcmToken = String(req.body?.fcmToken || req.body?.token || '').trim();
+  if (!clid) return fail(res, 'Customer session required.');
+  if (!fcmToken) return fail(res, 'fcmToken is required.');
+  const fcmPush = require('../lib/fcmPush');
+  await fcmPush.ensureFcmColumns();
+  await db.exec('shopping', 'UPDATE dbo.tbl_customerlogin SET fcm_token = @tok WHERE clid = @clid', { tok: fcmToken, clid });
+  return res.json({ status: 'true', message: 'FCM token saved.' });
+}));
+
 module.exports = router;

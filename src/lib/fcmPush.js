@@ -1,0 +1,119 @@
+'use strict';
+const axios = require('axios');
+const db = require('../db');
+const config = require('../config');
+const PushNotificationRepo = require('./PushNotificationRepo');
+
+const DB = 'shopping';
+const projectId = () => config.app.FcmProjectId || 'clusteroffer-74cf9';
+const FCM_URL = () => `https://fcm.googleapis.com/v1/projects/${projectId()}/messages:send`;
+
+let fcmColumnsReady = null;
+function ensureFcmColumns() {
+  if (!fcmColumnsReady) {
+    fcmColumnsReady = db.query(
+      DB,
+      `ALTER TABLE dbo.tbl_customerlogin ADD COLUMN IF NOT EXISTS fcm_token TEXT;
+       ALTER TABLE dbo.commerza_partner_staff ADD COLUMN IF NOT EXISTS fcm_token TEXT;`
+    ).catch((e) => {
+      fcmColumnsReady = null;
+      throw e;
+    });
+  }
+  return fcmColumnsReady;
+}
+
+function isConfigured() {
+  return Boolean(config.app.FcmServiceAccountFile);
+}
+
+async function sendToTokens(tokens, title, body, data = {}) {
+  const cleanTokens = [...new Set((tokens || []).map((t) => String(t || '').trim()).filter(Boolean))];
+  if (cleanTokens.length === 0 || !isConfigured()) return 0;
+
+  let accessToken;
+  try {
+    accessToken = await PushNotificationRepo.GetAccessTokenAsync();
+  } catch (e) {
+    console.error('[fcm] access token failed:', e.message);
+    return 0;
+  }
+
+  const stringData = {};
+  for (const [k, v] of Object.entries(data || {})) {
+    if (v != null) stringData[k] = String(v);
+  }
+
+  let sent = 0;
+  for (const token of cleanTokens) {
+    try {
+      const payload = {
+        message: {
+          token,
+          notification: { title: String(title || 'Commerzaa'), body: String(body || '') },
+          data: stringData,
+          android: { priority: 'high' },
+        },
+      };
+      const res = await axios.post(FCM_URL(), payload, {
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        validateStatus: () => true,
+      });
+      if (res.status >= 200 && res.status < 300) sent += 1;
+    } catch (e) {
+      console.error('[fcm] send failed:', e.message);
+    }
+  }
+  return sent;
+}
+
+async function notifyCustomerOrderStatus(orderId, title, body, data = {}) {
+  try {
+    await ensureFcmColumns();
+    const row = await db.queryOne(
+      DB,
+      `SELECT o.order_number, o.fulfillment_status, c.fcm_token
+       FROM dbo.commerza_orders o
+       JOIN dbo.tbl_customerlogin c ON c.clid = o.customer_clid
+       WHERE o.id = @id AND COALESCE(c.fcm_token, '') <> ''
+       LIMIT 1`,
+      { id: Number(orderId) }
+    );
+    if (!row?.fcm_token) return 0;
+    return sendToTokens([row.fcm_token], title, body, {
+      orderId: String(orderId),
+      orderNumber: row.order_number || '',
+      status: row.fulfillment_status || '',
+      ...data,
+    });
+  } catch (e) {
+    console.error('[fcm] notifyCustomerOrderStatus:', e.message);
+    return 0;
+  }
+}
+
+async function notifyRiderIds(riderIds, title, body, data = {}) {
+  const ids = [...new Set((riderIds || []).map((id) => Number(id)).filter(Number.isInteger))];
+  if (ids.length === 0) return 0;
+  try {
+    await ensureFcmColumns();
+    const rows = await db.query(
+      DB,
+      `SELECT fcm_token FROM dbo.commerza_partner_staff
+       WHERE id = ANY(@ids::int[]) AND COALESCE(fcm_token, '') <> ''`,
+      { ids }
+    );
+    return sendToTokens(rows.map((r) => r.fcm_token), title, body, data);
+  } catch (e) {
+    console.error('[fcm] notifyRiderIds:', e.message);
+    return 0;
+  }
+}
+
+module.exports = {
+  ensureFcmColumns,
+  isConfigured,
+  sendToTokens,
+  notifyCustomerOrderStatus,
+  notifyRiderIds,
+};
