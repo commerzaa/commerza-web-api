@@ -139,6 +139,9 @@ async function findUplineSponsor(tAff, member) {
 
 async function creditCustomerWallet(tShop, { clid, loginid, amount, remark, trace }) {
   if (!clid || amount <= 0) return { oldBalance: 0, newBalance: 0 };
+  if (trace && await tShop.scalar('SELECT 1 FROM dbo.tbl_customerwallet_statements WHERE traceno = @trace LIMIT 1', { trace })) {
+    return { oldBalance: 0, newBalance: 0, alreadyCredited: true };
+  }
   await tShop.exec('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `customer-wallet:${clid}` });
   const wallet = await tShop.queryOne(
     'SELECT tcwid, COALESCE(availablebalance, 0) AS availablebalance, COALESCE(totalbalance, 0) AS totalbalance FROM dbo.tbl_customerwallet WHERE clid = @clid ORDER BY tcwid LIMIT 1 FOR UPDATE',
@@ -198,6 +201,11 @@ async function applyAffiliateCashbackSplit(opts) {
 
     let processId = 0;
     if (opts.creditSelfToMember && selfMember && split.selfNet > 0) {
+      const trace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-SELF` : '';
+      const already = trace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace });
+      if (already) {
+        processId = Number(await tAff.scalar('SELECT processid FROM dbo.money_statements WHERE traceno = @trace ORDER BY processid DESC LIMIT 1', { trace }) || 0);
+      } else {
       const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
         regno: selfMember.regno,
         loginid: selfMember.loginid,
@@ -214,8 +222,9 @@ async function applyAffiliateCashbackSplit(opts) {
         oldBal,
         balance: newBal,
         remarks: `Merchant Cashback (${opts.shopName || 'Shop'}) · Order ${orderNo} · 50% Self (${split.selfGross} minus 5% Admin & 5% TDS)`,
-        refNo: orderNo,
+        refNo: trace || orderNo,
       });
+      }
     }
 
     // Resolve Direct Referrer:
@@ -235,6 +244,13 @@ async function applyAffiliateCashbackSplit(opts) {
     // 20% Direct Referral Payout (minus 5% Admin Charge & 5% TDS)
     if (directReferrer && directReferrer.status !== false && split.directNet > 0) {
       const dRegno = Number(directReferrer.regno);
+      const directTrace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-DR` : '';
+      const directAlready = directTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: directTrace });
+      if (directAlready) {
+        unallocatedDirectToAdmin = 0;
+        directCredited = { regno: dRegno, loginid: directReferrer.loginid, gross: split.directGross,
+          adminCharge: split.directAdminCharge, tds: split.directTdsAmount, net: split.directNet };
+      } else {
       const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
         regno: dRegno,
         loginid: directReferrer.loginid,
@@ -258,7 +274,7 @@ async function applyAffiliateCashbackSplit(opts) {
         oldBal,
         balance: newBal,
         remarks: dirRemark,
-        refNo: `${orderNo}-DR`,
+        refNo: directTrace || `${orderNo}-DR`,
       });
 
       await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('directincomes.diid'))");
@@ -293,6 +309,7 @@ async function applyAffiliateCashbackSplit(opts) {
         tds: split.directTdsAmount,
         net: split.directNet,
       };
+      }
     }
 
     // 20% Generation Distribution across up to 10 upline levels ABOVE the Direct Referrer (2% of totalCp per level)
@@ -309,6 +326,15 @@ async function applyAffiliateCashbackSplit(opts) {
 
         const lvl = deductAdminAndTds(split.totalCp * 0.02); // 2% per level (10 levels = 20%)
         if (lvl.net > 0 && current.status !== false) {
+          const levelTrace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-L${level}` : '';
+          const levelAlready = levelTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: levelTrace });
+          if (levelAlready) {
+            allocatedGenGross = round2(allocatedGenGross + lvl.gross);
+            levelsCredited.push({ level, regno: uRegno, loginid: current.loginid, gross: lvl.gross,
+              adminCharge: lvl.adminCharge, tds: lvl.tdsAmount, net: lvl.net });
+            current = await findUplineSponsor(tAff, current);
+            continue;
+          }
           const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
             regno: uRegno,
             loginid: current.loginid,
@@ -328,7 +354,7 @@ async function applyAffiliateCashbackSplit(opts) {
             oldBal,
             balance: newBal,
             remarks: genRemark,
-            refNo: `${orderNo}-L${level}`,
+            refNo: levelTrace || `${orderNo}-L${level}`,
           });
 
           await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('level_income.liid'))");
@@ -371,7 +397,10 @@ async function applyAffiliateCashbackSplit(opts) {
     const effectiveAdminPool = round2(split.baseAdminPool + unallocatedDirectToAdmin + unallocatedGenToAdmin);
 
     const trackerMember = selfMember || directReferrer;
-    if (trackerMember) {
+    // Order CP has its own order-keyed distribution ledger. The legacy tracker table has no order key,
+    // so don't write to it for retryable order splits.
+    const trackerAlready = Boolean(opts.idempotencyPrefix);
+    if (trackerMember && !trackerAlready) {
       const trackerRegno = Number(trackerMember.regno);
       const existingCp = await tAff.queryOne('SELECT regno FROM dbo.cppoint WHERE regno = @r LIMIT 1', { r: trackerRegno });
       if (existingCp) {
