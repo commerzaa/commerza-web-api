@@ -155,8 +155,9 @@ async function getPartnerSubscriptionState(pmid) {
   }
 
   // An approved Prime Seller package also opens the shop (products, orders, delivery, coupons, staff).
+  // Checked even when an old member kit exists, so the active plan's "Maximum products" is used, not the kit's.
   let primePlan = null;
-  if (!active && !memberPackage) {
+  if (!active) {
     const primeApp = await getPartnerPrimeApplication(pmid).catch(() => null);
     if (primeApp?.status === 'approved' && (!primeApp.expiresAt || new Date(primeApp.expiresAt) > new Date())) {
       // Prime packages live in commerza_prime_packages (their own "Maximum products" from Package Plans).
@@ -180,7 +181,7 @@ async function getPartnerSubscriptionState(pmid) {
 
   // An approved, active Town Franchise opens the shop too, with its package's "Maximum products".
   let franchisePlan = null;
-  if (!active && !memberPackage && !primePlan) {
+  if (!active && !primePlan) {
     const regno = await memberRegnoForPartner(pmid).catch(() => 0);
     const fr = regno ? await db.queryOne(
       DB,
@@ -278,7 +279,7 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
-  const effectivePlan = active || memberPackage || primePlan || franchisePlan;
+  const effectivePlan = active || primePlan || franchisePlan || memberPackage;
   const maxProducts = effectivePlan ? Number(effectivePlan.max_products || 25) : 0;
   return {
     kycApproved,

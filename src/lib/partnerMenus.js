@@ -105,10 +105,14 @@ function featureOfType(type) {
   return 'shop';
 }
 
-/** Defaults = what the panel showed before menus were configurable: shared groups + the type's own feature groups. */
+/**
+ * Defaults = shared groups + the type's own feature groups. Every type except Professional / Service has a
+ * "Maximum products" limit on its packages, so it also gets the shop menus (Product Management, Orders); they show
+ * Locked until a package of that type is approved and active.
+ */
 function defaultMenuKeys(type) {
   const feature = featureOfType(type);
-  const own = feature === 'bulk' ? ['bulk', 'shop'] : [feature];
+  const own = feature === 'service' ? ['service'] : feature === 'shop' ? ['shop'] : [feature, 'shop'];
   const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
   if (isSeller || feature === 'service') own.push('seller');
   return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
