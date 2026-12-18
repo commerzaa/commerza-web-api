@@ -8,6 +8,7 @@ const express = require('express');
 const path = require('path');
 const multer = require('multer');
 const { query, queryOne, scalar, procOne, proc } = require('../db');
+const { executeTopupWalletTransfer } = require('../lib/memberAccount');
 const config = require('../config');
 const storage = require('../lib/storage');
 const { auth } = require('../middleware/auth');
@@ -396,11 +397,6 @@ router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
   // Password, OTPCODE, hfauthenticated are accepted but unused (security check call is commented out in legacy)
   const PaymentMode = 14;
   const responseData = [];
-  // Transaction password of the sender (not checked by legacy), for member tokens, before anything is read or written.
-  if (req.user && req.user.userType === 'member') {
-    const tp = await checkTransactionPassword(Plid, req.p.TransactionPassword);
-    if (!tp.ok) return res.json([{ status: 'true', data: 'Error^' + tp.message }]);
-  }
   const IsSecuritySuccess = 'success';
   if (IsSecuritySuccess !== 'success') {
     return res.json(IsSecuritySuccess);
@@ -438,52 +434,56 @@ router.post('/api/TransferTopupWallet', auth, h(async (req, res) => {
       responseData.push({ status: 'true', data: JsonReply });
       return res.json(responseData);
     }
-    const reply = await procOne('affiliate', 'usp_transferfundtouser', {
-      mode, tmfthid: '0', plid: Plid, toplid: ToUserDetails.regno, amount: Amount, remark: Remark,
-      fromdate: '', todate: '', startrowindex: '1', maxrows: '100',
+    const trf = await executeTopupWalletTransfer({
+      fromRegno: Plid,
+      toRegno: ToUserDetails.regno,
+      amount: Amount,
+      remark: Remark,
     });
-    const StrResult = String(reply.strresult);
-    JsonReply = StrResult;
-    if (StrResult.toLowerCase() !== 'success') {
-      JsonReply = 'Error^' + StrResult;
+    if (!trf.ok) {
+      JsonReply = 'Error^' + trf.message;
       responseData.push({ status: 'true', data: JsonReply });
       return res.json(responseData);
     }
+    JsonReply = 'success';
+    try {
+      const MemberDetails = await queryOne('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Plid });
+      const Frommsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 45 limit 1');
+      const Tomsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 46 limit 1');
+      const emailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 42 limit 1');
+      const Creditemailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 43 limit 1');
 
-    const MemberDetails = await queryOne('affiliate', 'select * from member_master where regno = @plid limit 1', { plid: Plid });
-    const Frommsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 45 limit 1');
-    const Tomsg = await queryOne('affiliate', 'select * from tbl_smsaction where id = 46 limit 1');
-    const emailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 42 limit 1');
-    const Creditemailmsg = await queryOne('affiliate', 'select * from tbl_emailaction where eid = 43 limit 1');
-
-    if (MemberDetails && Frommsg?.sms_content) {
-      const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Frommsg.sms_content, '', '', 32, '',
-        ToUserDetails.username, 0, Amount, Plid);
-      if (Frommsg.smscategory === 'Transfer' && Frommsg.sms_send_status === 1) {
-        bg(() => UtilityClass.SendSMSWithAPI(MemberDetails.mobile, Frommessg, '1'));
+      if (MemberDetails && Frommsg?.sms_content) {
+        const Frommessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Frommsg.sms_content, '', '', 32, '',
+          ToUserDetails.username, 0, Amount, Plid);
+        if (Frommsg.smscategory === 'Transfer' && Frommsg.sms_send_status === 1) {
+          bg(() => UtilityClass.SendSMSWithAPI(MemberDetails.mobile, Frommessg, '1'));
+        }
       }
-    }
-    if (MemberDetails && Tomsg?.sms_content) {
-      const Tomessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Tomsg.sms_content, '', '', 33, '',
-        ToUserDetails.username, Amount, 0, 0, ToUserDetails.regno);
-      if (Tomsg.smscategory === 'Transfer' && Tomsg.sms_send_status === 1) {
-        bg(() => UtilityClass.SendSMSWithAPI(ToUserDetails.mobile, Tomessg, '1'));
+      if (MemberDetails && Tomsg?.sms_content) {
+        const Tomessg = await UtilityClass.FindingSmsContentWithUserIdPassword(MemberDetails.username, Tomsg.sms_content, '', '', 33, '',
+          ToUserDetails.username, Amount, 0, 0, ToUserDetails.regno);
+        if (Tomsg.smscategory === 'Transfer' && Tomsg.sms_send_status === 1) {
+          bg(() => UtilityClass.SendSMSWithAPI(ToUserDetails.mobile, Tomessg, '1'));
+        }
       }
-    }
-    if (MemberDetails && emailmsg?.email_content && emailmsg.email_send_status === 1 && MemberDetails.emailid) {
-      const DynamicMsgForDebit = await UtilityClass.FindingEmailContentWithUserIdPassword('', emailmsg.email_content, MemberDetails.emailid,
-        '', 35, '', '', Plid, 0, '', '', 0, Amount, 0);
-      bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', MemberDetails.emailid.toLowerCase(),
-        emailmsg.email_subject, DynamicMsgForDebit, null));
-    }
-    if (MemberDetails && Creditemailmsg?.email_content && Creditemailmsg.email_send_status === 1 && ToUserDetails.emailid) {
-      const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', Creditemailmsg.email_content,
-        MemberDetails.emailid, '', 36, '', '', 0, 0, '', '', ToUserDetails.regno, 0, Amount);
-      bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', ToUserDetails.emailid.toLowerCase(),
-        Creditemailmsg.email_subject, DynamicMsgForCredit, null));
+      if (MemberDetails && emailmsg?.email_content && emailmsg.email_send_status === 1 && MemberDetails.emailid) {
+        const DynamicMsgForDebit = await UtilityClass.FindingEmailContentWithUserIdPassword('', emailmsg.email_content, MemberDetails.emailid,
+          '', 35, '', '', Plid, 0, '', '', 0, Amount, 0);
+        bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', MemberDetails.emailid.toLowerCase(),
+          emailmsg.email_subject, DynamicMsgForDebit, null));
+      }
+      if (MemberDetails && Creditemailmsg?.email_content && Creditemailmsg.email_send_status === 1 && ToUserDetails.emailid) {
+        const DynamicMsgForCredit = await UtilityClass.FindingEmailContentWithUserIdPassword('', Creditemailmsg.email_content,
+          MemberDetails.emailid, '', 36, '', '', 0, 0, '', '', ToUserDetails.regno, 0, Amount);
+        bg(() => UtilityClass.SendEmailByApiSetting(MemberDetails.username, '', '', '', '', '', ToUserDetails.emailid.toLowerCase(),
+          Creditemailmsg.email_subject, DynamicMsgForCredit, null));
+      }
+    } catch (notifyErr) {
+      console.error('[topup-wallet] notification warning:', notifyErr?.message);
     }
 
-    JsonReply = StrResult + '^Fund transferred successfully.';
+    JsonReply = 'success^Fund transferred successfully.';
     responseData.push({ status: 'true', data: JsonReply });
     return res.json(responseData);
   } catch (ExpObj) {

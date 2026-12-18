@@ -1448,6 +1448,8 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
   const search = String(req.query.search || '').trim();
   const status = String(req.query.status || '').trim().toLowerCase();
   const regnoFilter = posId(req.query.regno);
+  const fromDate = DATE_RE.test(String(req.query.fromDate || '').trim()) ? String(req.query.fromDate).trim() : null;
+  const toDate = DATE_RE.test(String(req.query.toDate || '').trim()) ? String(req.query.toDate).trim() : null;
   const { page, limit, offset } = parsePagination(req.query, 25, 100);
 
   const nodeWhere = ['1=1'];
@@ -1478,7 +1480,7 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
   }
   const histWhereSql = histWhere.join(' AND ');
 
-  const [summaryRow, adminRedirIncome, nodeCount, nodes, histCount, history, pendingNodes, settCount, settlements] = await Promise.all([
+  const [summaryRow, adminRedirIncome, nodeCount, nodes, histCount, history, pendingNodes, settAgg, settlements] = await Promise.all([
     db.queryOne(
       DB,
       `SELECT COUNT(*)::int AS total_nodes,
@@ -1525,29 +1527,38 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
        ORDER BY n.regno ASC
        LIMIT 200`
     ),
-    db.scalar(
+    db.queryOne(
       DB,
-      `SELECT COUNT(*)::int FROM dbo.commerza_binary_pair_settlements s
+      `SELECT COUNT(*)::int AS total_records,
+              COALESCE(SUM(s.pairs_matched), 0)::int AS total_pairs_settled,
+              COALESCE(SUM(CASE WHEN s.payout_target = 'member_wallet' THEN s.pair_amount ELSE 0 END), 0) AS member_paid_amount,
+              COALESCE(SUM(CASE WHEN s.payout_target = 'admin_cg100001' THEN s.pair_amount ELSE 0 END), 0) AS admin_redirected_amount,
+              COALESCE(SUM(s.flushed_pairs), 0)::int AS total_flushed_pairs
+       FROM dbo.commerza_binary_pair_settlements s
        WHERE (@regno::bigint IS NULL OR s.member_regno = @regno::bigint)
          AND (@like::text = '' OR s.member_loginid ILIKE @like OR s.member_name ILIKE @like OR s.parent_loginid ILIKE @like OR s.remark ILIKE @like)
+         AND (@fromDate::date IS NULL OR s.settlement_date >= @fromDate::date)
+         AND (@toDate::date IS NULL OR s.settlement_date <= @toDate::date)
          AND (@st::text = ''
               OR (@st = 'credited' AND s.payout_target = 'member_wallet')
               OR (@st = 'admin_redirected' AND s.payout_target = 'admin_cg100001')
               OR (@st = 'cap_flushed' AND s.payout_target = 'cap_flushed'))`,
-      { regno: regnoFilter || null, like: search ? `%${search}%` : '', st: status || '' }
+      { regno: regnoFilter || null, like: search ? `%${search}%` : '', fromDate, toDate, st: status || '' }
     ),
     db.query(
       DB,
       `SELECT s.* FROM dbo.commerza_binary_pair_settlements s
        WHERE (@regno::bigint IS NULL OR s.member_regno = @regno::bigint)
          AND (@like::text = '' OR s.member_loginid ILIKE @like OR s.member_name ILIKE @like OR s.parent_loginid ILIKE @like OR s.remark ILIKE @like)
+         AND (@fromDate::date IS NULL OR s.settlement_date >= @fromDate::date)
+         AND (@toDate::date IS NULL OR s.settlement_date <= @toDate::date)
          AND (@st::text = ''
               OR (@st = 'credited' AND s.payout_target = 'member_wallet')
               OR (@st = 'admin_redirected' AND s.payout_target = 'admin_cg100001')
               OR (@st = 'cap_flushed' AND s.payout_target = 'cap_flushed'))
        ORDER BY s.settlement_date DESC, s.id DESC
        LIMIT @limit OFFSET @offset`,
-      { regno: regnoFilter || null, like: search ? `%${search}%` : '', st: status || '', limit, offset }
+      { regno: regnoFilter || null, like: search ? `%${search}%` : '', fromDate, toDate, st: status || '', limit, offset }
     ),
   ]);
 
@@ -1654,6 +1665,13 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
       createdAt: h.created_at,
     })),
     historyPagination: buildPagination(page, limit, Number(histCount || 0)),
+    settlementSummary: {
+      totalRecords: Number(settAgg?.total_records || 0),
+      totalPairsSettled: Number(settAgg?.total_pairs_settled || 0),
+      memberPaidAmount: Number(settAgg?.member_paid_amount || 0),
+      adminRedirectedAmount: Number(settAgg?.admin_redirected_amount || 0),
+      totalFlushedPairs: Number(settAgg?.total_flushed_pairs || 0),
+    },
     settlements: settlements.map((s) => ({
       id: Number(s.id),
       settlementDate: s.settlement_date,
@@ -1676,7 +1694,7 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
       settledBy: s.settled_by || '',
       createdAt: s.created_at,
     })),
-    settlementsPagination: buildPagination(page, limit, Number(settCount || 0)),
+    settlementsPagination: buildPagination(page, limit, Number(settAgg?.total_records || 0)),
   });
 }));
 

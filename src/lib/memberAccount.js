@@ -424,6 +424,174 @@ async function hasActivePaidPackage(regno) {
   return { eligible: Boolean(frActive), isCompany: false };
 }
 
+function transferConfig(wallet) {
+  if (wallet === 'income') {
+    return {
+      label: 'Cashback / Income Wallet',
+      balanceColumn: 'availablecommissionwallet',
+      transactionType: 3,
+      referencePrefix: 'IWT',
+    };
+  }
+  return {
+    label: 'Top-Up Wallet',
+    balanceColumn: 'available_fund',
+    transactionType: 2,
+    referencePrefix: 'TWT',
+  };
+}
+
+/**
+ * Moves an existing wallet balance between two members. This is a transfer, not newly earned income:
+ * the recipient's totalincome/currentincome must not be increased. A client transferRef makes retries idempotent.
+ */
+async function executeMemberWalletTransfer({ wallet, fromRegno, toRegno, amount, remark = '', transferRef = '' }) {
+  const cfg = transferConfig(wallet);
+  const amt = Math.round(Number(amount || 0) * 100) / 100;
+  const sender = Number(fromRegno || 0);
+  const recipient = Number(toRegno || 0);
+  if (!Number.isFinite(amt) || amt <= 0) return { ok: false, message: 'Enter a valid amount.' };
+  if (!sender || !recipient) return { ok: false, message: 'Invalid sender or recipient account.' };
+  if (sender === recipient) return { ok: false, message: 'Cannot transfer to your own account.' };
+  const suppliedRef = String(transferRef || '').trim();
+  const ref = `${cfg.referencePrefix}-${suppliedRef || crypto.randomUUID()}`.slice(0, 100);
+
+  return db.tx('affiliate', async (t) => {
+    // The same request may be retried after a network timeout. Serialize it and return its original result.
+    await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `member-wallet-transfer:${ref}` });
+    const previous = await t.queryOne(
+      `SELECT COALESCE(dr_amount, 0) AS amount, COALESCE(balance, 0) AS balance, COALESCE(typeid, 0) AS recipient
+       FROM dbo.money_statements
+       WHERE regno = @sender AND lower(COALESCE(crdrtype, '')) = 'dr' AND referencenumber = @ref
+       ORDER BY processid DESC LIMIT 1`,
+      { sender, ref }
+    );
+    const [fromMem, toMem] = await Promise.all([
+      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: sender }),
+      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid, COALESCE(mobile, '') AS mobile FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: recipient }),
+    ]);
+    if (!fromMem || !toMem) return { ok: false, message: 'Sender or recipient member account was not found.' };
+    const fromLogin = String(fromMem?.loginid || `CG${sender}`);
+    const toLogin = String(toMem?.loginid || `CG${recipient}`);
+    if (previous) {
+      if (Number(previous.amount) !== amt || Number(previous.recipient) !== recipient) {
+        return { ok: false, message: 'This transfer request was already used with different details. Please start a new transfer.' };
+      }
+      return {
+        ok: true,
+        repeated: true,
+        transferRef: ref,
+        fromBalance: Number(previous.balance || 0),
+        toLogin,
+      };
+    }
+
+    // Lock both balances in a stable order so simultaneous A→B and B→A transfers cannot deadlock.
+    const balances = await t.query(
+      `SELECT regno, COALESCE(${cfg.balanceColumn}, 0) AS balance
+       FROM dbo.member_performance WHERE regno = ANY(@ids::bigint[]) ORDER BY regno FOR UPDATE`,
+      { ids: [sender, recipient] }
+    );
+    const byMember = new Map(balances.map((r) => [Number(r.regno), Number(r.balance || 0)]));
+    const fromBal = Number(byMember.get(sender) || 0);
+    const toOldBal = Number(byMember.get(recipient) || 0);
+    if (fromBal < amt) return { ok: false, message: `Insufficient ${cfg.label} balance.` };
+
+    await t.exec(
+      `UPDATE dbo.member_performance
+       SET ${cfg.balanceColumn} = COALESCE(${cfg.balanceColumn}, 0) - @amt WHERE regno = @r`,
+      { r: sender, amt }
+    );
+    if (byMember.has(recipient)) {
+      if (wallet === 'income') {
+        await t.exec(
+          `UPDATE dbo.member_performance
+           SET availablecommissionwallet = COALESCE(availablecommissionwallet, 0) + @amt WHERE regno = @r`,
+          { r: recipient, amt }
+        );
+      } else {
+        await t.exec(
+          `UPDATE dbo.member_performance
+           SET available_fund = COALESCE(available_fund, 0) + @amt,
+               credited_fund = COALESCE(credited_fund, 0) + @amt
+           WHERE regno = @r`,
+          { r: recipient, amt }
+        );
+      }
+    } else if (wallet === 'income') {
+      await t.exec(
+        'INSERT INTO dbo.member_performance (regno, availablecommissionwallet) VALUES (@r, @amt)',
+        { r: recipient, amt }
+      );
+    } else {
+      await t.exec(
+        'INSERT INTO dbo.member_performance (regno, available_fund, credited_fund) VALUES (@r, @amt, @amt)',
+        { r: recipient, amt }
+      );
+    }
+    const toNewBal = Math.round((toOldBal + amt) * 100) / 100;
+    const fromNewBal = Math.round((fromBal - amt) * 100) / 100;
+
+    const cleanRemark = String(remark || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    if (wallet === 'topup') {
+      await t.exec(
+        `INSERT INTO dbo.tbl_fund_transfer_log (from_regno, to_regno, to_username, to_mobile, amount, remark, created_on)
+         VALUES (@from, @to, @toUser, @toMobile, @amt, @remark, NOW())`,
+        {
+          from: sender,
+          to: recipient,
+          toUser: toLogin,
+          toMobile: String(toMem.mobile || ''),
+          amt,
+          remark: cleanRemark || `Top-Up Wallet transfer ${ref}`,
+        }
+      );
+    }
+
+    await t.exec("SELECT pg_advisory_xact_lock(hashtext('money_statements_pid'))");
+    const pid = Number(await t.scalar('SELECT COALESCE(MAX(processid), 0) + 1 FROM dbo.money_statements')) || 1;
+    const drRemark = `${cfg.label} transfer to ${toLogin}${cleanRemark ? ` - ${cleanRemark}` : ''}`.slice(0, 500);
+    const crRemark = `${cfg.label} received from ${fromLogin}${cleanRemark ? ` - ${cleanRemark}` : ''}`.slice(0, 500);
+    await t.exec(
+      `INSERT INTO dbo.money_statements
+         (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, typeid,
+          status, traceno, old_bal, balance, transactiontype, referencenumber)
+       VALUES
+         (@pid1, @from, NOW(), 'Dr', 0, @amt, @drRemark, 'Wallet Transfer', @to,
+          true, @ref, @fromOld, @fromNew, @transactionType, @ref),
+         (@pid2, @to, NOW(), 'Cr', @amt, 0, @crRemark, 'Wallet Transfer', @from,
+          true, @ref, @toOld, @toNew, @transactionType, @ref)`,
+      {
+        pid1: pid,
+        pid2: pid + 1,
+        from: sender,
+        to: recipient,
+        amt,
+        drRemark,
+        crRemark,
+        fromOld: fromBal,
+        fromNew: fromNewBal,
+        toOld: toOldBal,
+        toNew: toNewBal,
+        transactionType: cfg.transactionType,
+        ref,
+      }
+    );
+
+    return { ok: true, transferRef: ref, fromBalance: fromNewBal, toBalance: toNewBal, toLogin };
+  });
+}
+
+/** Atomically transfers Top-Up Wallet balance and records both member statement entries. */
+async function executeTopupWalletTransfer(args) {
+  return executeMemberWalletTransfer({ ...args, wallet: 'topup' });
+}
+
+/** Atomically transfers Cashback / Income Wallet balance without counting it as newly earned income. */
+async function executeIncomeWalletTransfer(args) {
+  return executeMemberWalletTransfer({ ...args, wallet: 'income' });
+}
+
 module.exports = {
   findAffiliateMember,
   findMemberByRegno,
@@ -437,4 +605,6 @@ module.exports = {
   ensureShopSchema,
   memberRegnoForPartner,
   memberAccountLoginState,
+  executeTopupWalletTransfer,
+  executeIncomeWalletTransfer,
 };
