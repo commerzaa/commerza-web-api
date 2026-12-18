@@ -143,7 +143,8 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
   const reqRows = await require('../db').query(
     'shopping',
     `SELECT r.id, r.member_regno, r.business_type, r.area, r.package_name, r.amount, r.payment_mode, r.status,
-            r.invoice_number, r.member_login, r.member_name, r.purchased_by_regno, r.created_at, r.expires_at,
+            r.invoice_number, r.member_login, r.member_name, r.purchased_by_regno, r.purchased_by_login,
+            r.direct_member_regno, r.direct_member_loginid, r.created_at, r.expires_at,
             c.referrer_kind, c.referrer_regno, c.commission_amount, c.status AS comm_status, c.note AS comm_note
      FROM dbo.commerza_member_package_requests r
      LEFT JOIN LATERAL (
@@ -163,7 +164,13 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
     { plid: Plid, from: String(fromdate).trim(), to: String(todate).trim() }
   ).catch(() => []);
 
-  const refRegnos = [...new Set(reqRows.map((r) => Number(r.referrer_regno || 0)).filter((n) => n > 0))];
+  const refRegnos = [...new Set(
+    reqRows.flatMap((r) => [
+      Number(r.referrer_regno || 0),
+      Number(r.purchased_by_regno || 0),
+      Number(r.direct_member_regno || 0),
+    ]).filter((n) => n > 0)
+  )];
   const refMap = new Map();
   if (refRegnos.length > 0) {
     const refs = await require('../db').query(
@@ -177,11 +184,23 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
   const fmtD = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—');
   const bizHistory = reqRows.map((r) => {
     const refMem = r.referrer_regno ? refMap.get(Number(r.referrer_regno)) : null;
+    const directMem = r.direct_member_regno ? refMap.get(Number(r.direct_member_regno)) : null;
+    const payerMem = r.purchased_by_regno ? refMap.get(Number(r.purchased_by_regno)) : null;
     const directTo = r.referrer_kind === 'admin_pool'
       ? 'Company (CG100001)'
       : refMem
         ? `${refMem.name || refMem.loginid} (${refMem.loginid})`
-        : (r.referrer_regno ? `CG${r.referrer_regno}` : '—');
+        : r.referrer_regno
+          ? `CG${r.referrer_regno}`
+          : r.status === 'pending' && r.direct_member_loginid
+            ? `${directMem?.name || r.direct_member_loginid} (${r.direct_member_loginid}) [On Approval]`
+            : '—';
+    const purchasedBy = r.purchased_by_regno && Number(r.purchased_by_regno) !== Number(r.member_regno)
+      ? `${payerMem?.name || r.purchased_by_login || `CG${r.purchased_by_regno}`} (${r.purchased_by_login || payerMem?.loginid || `CG${r.purchased_by_regno}`})`
+      : 'Self';
+    const purchasedFor = Number(r.member_regno) !== Plid && r.member_login
+      ? `${r.member_name || r.member_login} (${r.member_login})`
+      : 'Self';
     return {
       RequestId: `#${r.id}`,
       BusinessType: r.business_type,
@@ -195,7 +214,8 @@ router.post('/api/Purchasehistory', auth, asyncHandler(async (req, res) => {
       InvoiceNo: r.invoice_number || '—',
       PurchasedDate: fmtD(r.created_at),
       ValidUntil: r.status === 'approved' ? fmtD(r.expires_at) : '—',
-      PurchasedFor: Number(r.purchased_by_regno || 0) === Plid && r.member_login ? `${r.member_name || ''} (${r.member_login})`.trim() : 'Self',
+      PurchasedFor: purchasedFor,
+      PurchasedBy: purchasedBy,
     };
   });
 

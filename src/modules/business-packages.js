@@ -799,7 +799,8 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
   if (search) {
     where.push(`(r.member_login ILIKE @like OR r.member_name ILIKE @like OR r.member_mobile ILIKE @like
                  OR r.member_email ILIKE @like OR r.package_name ILIKE @like OR COALESCE(r.prime_pincode, '') ILIKE @like
-                 OR COALESCE(r.franchise_pincode, '') ILIKE @like)`);
+                 OR COALESCE(r.franchise_pincode, '') ILIKE @like OR COALESCE(r.purchased_by_login, '') ILIKE @like
+                 OR COALESCE(r.direct_member_loginid, '') ILIKE @like)`);
     params.like = `%${search}%`;
   }
   const whereSql = where.join(' AND ');
@@ -814,10 +815,24 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND upgrade_from_id IS NOT NULL"),
     sellableTypes(),
   ]);
+  const extraRegnos = [...new Set(
+    rows.flatMap((r) => [Number(r.purchased_by_regno || 0), Number(r.direct_member_regno || 0)]).filter((n) => n > 0)
+  )];
+  const extraNameMap = new Map();
+  if (extraRegnos.length > 0) {
+    const ms = await db.query(
+      'affiliate',
+      "SELECT regno, TRIM(CONCAT_WS(' ', fname, lname)) AS name FROM dbo.member_master WHERE regno = ANY(@ids::bigint[])",
+      { ids: extraRegnos }
+    ).catch(() => []);
+    for (const m of ms) extraNameMap.set(Number(m.regno), m.name || '');
+  }
   res.json({
     status: 'true',
     requests: rows.map((r) => ({
       ...requestOut(r),
+      purchasedByName: r.purchased_by_regno ? (extraNameMap.get(Number(r.purchased_by_regno)) || '') : '',
+      directMemberName: r.direct_member_regno ? (extraNameMap.get(Number(r.direct_member_regno)) || '') : '',
       upgradeFromName: r.upgrade_from_name || '',
       upgradeFromExpiresAt: r.upgrade_from_expires_at || null,
     })),
