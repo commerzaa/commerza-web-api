@@ -1060,17 +1060,26 @@ router.get('/api/partner/my-shops', ...guard, asyncHandler(async (req, res) => {
     return res.json({ status: 'true', affiliateId: '', currentPmid: Number(req.user.pmid), shops: [] });
   }
   const shops = (await memberShops(member)).filter((s) => s.activated && s.active !== false);
+  const enriched = await Promise.all(
+    shops.map(async (s) => {
+      const sub = await getPartnerSubscriptionState(Number(s.pmid)).catch(() => null);
+      return {
+        plid: s.plid,
+        pmid: s.pmid,
+        loginId: s.loginId,
+        companyName: s.companyName,
+        businessType: s.businessType || 'Partner Shop',
+        hasActivePackage: Boolean(sub?.activeSubscription),
+        packageName: sub?.activeSubscription?.package_name || '',
+      };
+    })
+  );
+  const packaged = enriched.filter((s) => s.hasActivePackage);
   res.json({
     status: 'true',
     affiliateId: memberLoginId(member),
     currentPmid: Number(req.user.pmid),
-    shops: shops.map((s) => ({
-      plid: s.plid,
-      pmid: s.pmid,
-      loginId: s.loginId,
-      companyName: s.companyName,
-      businessType: s.businessType || 'Partner Shop',
-    })),
+    shops: packaged.length > 0 ? packaged : enriched,
   });
 }));
 

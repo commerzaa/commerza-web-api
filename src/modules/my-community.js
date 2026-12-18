@@ -52,28 +52,98 @@ const sideCode = (v) => {
 // member is resolved from the (token-pinned) plid instead.
 async function directTreeList(loginId, p, b) {
   let username = loginId === null || loginId === undefined ? '' : String(loginId);
-  const known = username !== '' && await scalar('affiliate', 'select 1 from member_master where username = @u limit 1', { u: username });
-  if (!known) {
+  let me = username !== ''
+    ? await query('affiliate', 'SELECT regno, loginid, username FROM dbo.member_master WHERE lower(username) = lower(@u) OR lower(loginid) = lower(@u) LIMIT 1', { u: username })
+    : [];
+  if (!me.length) {
     const plid = Number(p.plid);
-    username = Number.isFinite(plid) ? (await scalar('affiliate', 'select username from member_master where regno = @r limit 1', { r: plid })) || '' : '';
+    if (Number.isFinite(plid)) {
+      me = await query('affiliate', 'SELECT regno, loginid, username FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: plid });
+    }
   }
-  b.LeftRight = sideCode(b.LeftRight);
-  return mapD(await proc('affiliate', 'usp_direct_tree_list', {
-    loginid: username,
-    startrowindex: b.page,
-    maxrows: b.maxRows,
-    searchfield: b.SearchField.trim(),
-    searchvalue: b.SearchValue.trim(),
-    fromdate: b.fromdate.trim(),
-    todate: b.todate.trim(),
-    levenumber: b.levelnumber,
-    username: b.name.trim(),
-    emailid: b.Emailid.trim(),
-    sponserid: b.SponserID.trim(),
-    referraltype: b.ReferralType,
-    status: b.Status,
-    side: b.LeftRight,
-  }), MyDownlineProps, ['DOC']);
+  if (!me.length) return [];
+  const sponsorRegno = Number(me[0].regno);
+  const side = sideCode(b.LeftRight);
+  const page = Math.max(1, Number(b.page) || 1);
+  const maxRows = Math.max(1, Number(b.maxRows) || 100);
+  const offset = (page - 1) * maxRows;
+
+  const where = ['(m.introregno = @sponsorRegno OR lower(COALESCE(m.sponserid, \'\')) = lower(@sponsorLogin))'];
+  const params = {
+    sponsorRegno,
+    sponsorLogin: String(me[0].loginid || me[0].username || ''),
+    limit: maxRows,
+    offset,
+  };
+
+  if (side === 1 || side === 2) {
+    where.push('COALESCE(m.side, 1) = @side');
+    params.side = side;
+  }
+  if (b.name && b.name.trim()) {
+    where.push('(m.username ILIKE @qName OR m.loginid ILIKE @qName OR TRIM(CONCAT(COALESCE(m.fname,\'\'), \' \', COALESCE(m.lname,\'\'))) ILIKE @qName)');
+    params.qName = `%${b.name.trim()}%`;
+  }
+  if (b.SearchValue && b.SearchValue.trim()) {
+    const sv = `%${b.SearchValue.trim()}%`;
+    params.sv = sv;
+    if (b.SearchField === 'UserName') where.push('(m.username ILIKE @sv OR m.loginid ILIKE @sv)');
+    else if (b.SearchField === 'Name') where.push('TRIM(CONCAT(COALESCE(m.fname,\'\'), \' \', COALESCE(m.lname,\'\'))) ILIKE @sv');
+    else if (b.SearchField === 'Mobile') where.push('m.mobile ILIKE @sv');
+    else where.push('(m.username ILIKE @sv OR m.loginid ILIKE @sv OR m.mobile ILIKE @sv OR TRIM(CONCAT(COALESCE(m.fname,\'\'), \' \', COALESCE(m.lname,\'\'))) ILIKE @sv)');
+  }
+  if (b.fromdate && /^\d{4}-\d{2}-\d{2}/.test(b.fromdate.trim())) {
+    where.push('m.regdate::date >= @fromdate::date');
+    params.fromdate = b.fromdate.trim().slice(0, 10);
+  }
+  if (b.todate && /^\d{4}-\d{2}-\d{2}/.test(b.todate.trim())) {
+    where.push('m.regdate::date <= @todate::date');
+    params.todate = b.todate.trim().slice(0, 10);
+  }
+  if (b.Status === 1) where.push('NOT COALESCE(m.active, false)');
+  else if (b.Status === 2) where.push('COALESCE(m.active, false)');
+
+  const rows = await query(
+    'affiliate',
+    `SELECT
+       ROW_NUMBER() OVER (ORDER BY m.regno DESC)::bigint AS rownumber,
+       1::int AS emplevel,
+       m.loginid::text AS loginid,
+       TRIM(CONCAT(COALESCE(m.fname,''), ' ', COALESCE(m.lname,'')))::text AS name,
+       COALESCE(m.emailid,'')::text AS emailid,
+       COALESCE(m.mobile,'')::text AS mobile,
+       COALESCE(m.regdate, NOW()) AS regdate,
+       COALESCE(m.doc, NOW()) AS doc,
+       COALESCE(m.active, true) AS active,
+       COALESCE(m.status, true) AS status,
+       CASE WHEN EXISTS (SELECT 1 FROM dbo.tbl_allsubscriptionmaster s WHERE s.regno = m.regno AND COALESCE(s.isactive::int,1)=1) THEN 'Paid' ELSE 'Free' END::text AS paystatus,
+       COALESCE(m.username, m.loginid)::text AS username,
+       COALESCE(m.imagename,'')::text AS imagename,
+       COALESCE(sp.loginid,'')::text AS sploginid,
+       COALESCE(sp.emailid,'')::text AS spemailid,
+       COALESCE(sp.mobile,'')::text AS spmobile,
+       COALESCE(sp.regdate, NOW()) AS spregdate,
+       COALESCE(sp.username,'')::text AS spusername,
+       0::numeric AS help_amount,
+       0::numeric AS confirm_amount,
+       '+91'::text AS isdcode,
+       'India'::text AS countryname,
+       COALESCE(km.title, COALESCE(m.title,''))::text AS title,
+       COALESCE(m.kitprice, 0)::numeric AS kitprice,
+       'Direct'::text AS joiningtype,
+       CASE WHEN COALESCE(m.side,1) = 2 THEN 'Right' ELSE 'Left' END::text AS side,
+       COALESCE(m.statename,'')::text AS statename,
+       COALESCE(m.cityname,'')::text AS cityname
+     FROM dbo.member_master m
+     LEFT JOIN dbo.member_master sp ON sp.regno = m.introregno
+     LEFT JOIN dbo.kit_master km ON km.kid = m.kid
+     WHERE ${where.join(' AND ')}
+     ORDER BY m.regno DESC
+     LIMIT @limit OFFSET @offset`,
+    params
+  );
+
+  return mapD(rows, MyDownlineProps, ['DOC']);
 }
 
 // auth

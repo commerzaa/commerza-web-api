@@ -269,9 +269,15 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
     const phone = String(m.mobile || '').trim();
     const address = String(m.address || [m.cityname, m.statename].filter(Boolean).join(', ')).trim();
     const pincode = String(m.pincode || '').trim();
+    const existingShops = await memberShops(m, tx).catch(() => []);
+    const verifiedShop = existingShops.find((s) => s.activated && s.active !== false);
+    const reusedPwRow = verifiedShop
+      ? await tx.queryOne('SELECT password FROM portal_login WHERE plid = @plid LIMIT 1', { plid: verifiedShop.plid }).catch(() => null)
+      : null;
+    const isAutoVerified = Boolean(reusedPwRow?.password);
     // Random and never told to anyone (portal_login.password is varchar(100), so keep it short before encryption).
     const secret = crypto.randomBytes(9).toString('hex');
-    const unusablePassword = Encryptword(secret) || secret;
+    const initialPassword = reusedPwRow?.password || Encryptword(secret) || secret;
 
     const pmid = Number(await tx.scalar('SELECT COALESCE(MAX(pmid), 0) + 1 FROM portal_master'));
     const plid = Number(await tx.scalar('SELECT COALESCE(MAX(plid), 0) + 1 FROM portal_login'));
@@ -279,8 +285,8 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
       `INSERT INTO portal_master
         (pmid, companyname, mobileno, address, pincode, active, areaname, companydesc, comemailid, isverified, doc)
        VALUES
-        (@pmid, @name, @phone, @address, @pincode, true, @area, '', @email, 0, NOW())`,
-      { pmid, name, phone, address, pincode, area: String(m.cityname || ''), email }
+        (@pmid, @name, @phone, @address, @pincode, true, @area, '', @email, @verified, NOW())`,
+      { pmid, name, phone, address, pincode, area: String(m.cityname || ''), email, verified: isAutoVerified ? 1 : 0 }
     );
     await tx.query(
       `INSERT INTO portal_login
@@ -290,7 +296,7 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
         (@plid, @pmid, @login, @pw, true, true, @login, @fname, @lname, @phone, @email,
          @refCode, 0, NOW())`,
       {
-        plid, pmid, login: loginId, pw: unusablePassword,
+        plid, pmid, login: loginId, pw: initialPassword,
         fname: String(m.fname || loginId), lname: String(m.lname || ''),
         phone, email, refCode: `CMZ-P${pmid}`,
       }
@@ -302,7 +308,7 @@ async function ensurePartnerAccount(m, t = null, businessType = null) {
       { pmid, pincode }
     );
     if (businessType) await linkShop(tx, pmid, m, businessType);
-    return { plid, pmid, loginId, activated: false, companyName: name, businessType, created: true };
+    return { plid, pmid, loginId, activated: isAutoVerified, companyName: name, businessType, created: true };
   };
   return t ? run(t) : db.tx(DB, run);
 }
@@ -357,11 +363,73 @@ async function memberAccountLoginState(m) {
   };
 }
 
+/**
+ * Checks whether a member currently has at least one active, approved business package
+ * (or is the Company account CG100001). Free members without an active package are not
+ * eligible for Direct Income, Pair Matching, or Cashback.
+ */
+async function hasActivePaidPackage(regno) {
+  const r = Number(regno || 0);
+  if (!Number.isFinite(r) || r <= 0) return { eligible: false, isCompany: false };
+
+  const comp = await db.queryOne(
+    'affiliate',
+    "SELECT regno FROM member_master WHERE lower(loginid) = 'cg100001' OR lower(username) = 'cg100001' LIMIT 1"
+  ).catch(() => null);
+  const companyRegno = Number(comp?.regno || 100001);
+  if (r === companyRegno) return { eligible: true, isCompany: true };
+
+  const reqActive = await db.scalar(
+    'shopping',
+    `SELECT 1 FROM dbo.commerza_member_package_requests
+     WHERE member_regno = @r AND status = 'approved' AND (expires_at IS NULL OR expires_at > NOW())
+     LIMIT 1`,
+    { r }
+  ).catch(() => 0);
+  if (reqActive) return { eligible: true, isCompany: false };
+
+  const subActive = await db.scalar(
+    'shopping',
+    `SELECT 1
+     FROM dbo.portal_login pl
+     JOIN dbo.commerza_partner_subscriptions s ON s.pmid = pl.pmid
+     WHERE pl.regno = @r AND COALESCE(pl.active, true) = true
+       AND s.status = 'approved' AND (s.expires_at IS NULL OR s.expires_at > NOW())
+     LIMIT 1`,
+    { r }
+  ).catch(() => 0);
+  if (subActive) return { eligible: true, isCompany: false };
+
+  const primeActive = await db.scalar(
+    'shopping',
+    `SELECT 1
+     FROM dbo.portal_login pl
+     JOIN dbo.commerza_partner_prime pp ON pp.pmid = pl.pmid
+     WHERE pl.regno = @r AND COALESCE(pl.active, true) = true
+       AND pp.status = 'approved' AND COALESCE(pp.is_active, true) = true
+       AND (pp.expires_at IS NULL OR pp.expires_at > NOW())
+     LIMIT 1`,
+    { r }
+  ).catch(() => 0);
+  if (primeActive) return { eligible: true, isCompany: false };
+
+  const frActive = await db.scalar(
+    'shopping',
+    `SELECT 1 FROM dbo.commerza_franchises
+     WHERE member_regno = @r AND approval_status = 'approved' AND upper(COALESCE(status, '')) = 'ACTIVE'
+       AND (expires_at IS NULL OR expires_at > NOW())
+     LIMIT 1`,
+    { r }
+  ).catch(() => 0);
+  return { eligible: Boolean(frActive), isCompany: false };
+}
+
 module.exports = {
   findAffiliateMember,
   findMemberByRegno,
   evaluateMemberEligibility,
   eligibilityMessage,
+  hasActivePaidPackage,
   memberLoginId,
   findPartnerAccount,
   ensurePartnerAccount,

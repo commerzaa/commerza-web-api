@@ -2,6 +2,7 @@
 const db = require('../db');
 const { ensureShoppingCustomerForMember } = require('./member/shoppingAccount');
 const { processBinaryPairMatching } = require('./binaryPairMatching');
+const { hasActivePaidPackage } = require('./memberAccount');
 
 /**
  * Referral commission on package purchases (Partner / Seller, Town Franchise and Prime Seller packages).
@@ -410,17 +411,33 @@ async function payReferralCommission(p, t = null) {
       if (!(amount > 0)) {
         directId = await claim(runner, { ...entry, status: 'zero', note: type ? '' : 'Package has no referral commission' });
       } else {
-        // If no referral (or self-referral), 100% of direct commission goes to the company account (CG100001).
+        // If no referral, self-referral, or referrer is a Free Member (no active package),
+        // 100% of direct commission goes to the company account (CG100001).
+        const comp = await db.queryOne(
+          'affiliate',
+          "SELECT regno FROM member_master WHERE lower(loginid) = 'cg100001' OR lower(username) = 'cg100001' LIMIT 1"
+        ).catch(() => null);
+        const companyRegno = Number(comp?.regno || 100001);
         let isCompanyFallback = false;
-        let companyRegno = 100001;
+        let fallbackNote = '';
+
         if (!directRegno || directRegno === buyerRegno) {
           isCompanyFallback = true;
-          const comp = await db.queryOne(
-            'affiliate',
-            "SELECT regno FROM member_master WHERE lower(loginid) = 'cg100001' OR lower(username) = 'cg100001' LIMIT 1"
-          ).catch(() => null);
-          companyRegno = Number(comp?.regno || 100001);
+          fallbackNote = 'No referral — direct commission to Company (CG100001)';
           directRegno = companyRegno;
+        } else {
+          const pkgCheck = await hasActivePaidPackage(directRegno);
+          if (!pkgCheck.eligible) {
+            const refRow = await db.queryOne(
+              'affiliate',
+              "SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM member_master WHERE regno = @r LIMIT 1",
+              { r: directRegno }
+            ).catch(() => null);
+            const refLogin = String(refRow?.loginid || `CG${directRegno}`);
+            isCompanyFallback = true;
+            fallbackNote = `Free member ${refLogin} (no active package) — direct commission redirected to Company (CG100001)`;
+            directRegno = companyRegno;
+          }
         }
 
         if (isCompanyFallback && buyerRegno === companyRegno) {
@@ -429,7 +446,7 @@ async function payReferralCommission(p, t = null) {
             kind: 'admin_pool',
             refRegno: companyRegno,
             status: 'credited',
-            note: 'No referral — direct commission to Company (CG100001)',
+            note: fallbackNote,
           });
           if (directId) {
             await runner.exec('UPDATE dbo.commerza_referral_commissions SET credited_at = NOW() WHERE id = @id', { id: directId });
@@ -437,8 +454,9 @@ async function payReferralCommission(p, t = null) {
         } else {
           const directEntry = {
             ...entry,
+            kind: isCompanyFallback ? 'admin_pool' : 'member',
             refRegno: directRegno,
-            note: isCompanyFallback ? 'No referral — direct commission to Company (CG100001)' : '',
+            note: fallbackNote,
           };
           directId = await claim(runner, { ...directEntry, status: 'pending' });
           if (!directId) {
