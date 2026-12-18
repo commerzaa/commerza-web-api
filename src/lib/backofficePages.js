@@ -137,8 +137,21 @@ franchise('unverifiedseller', 'Unverified Franchise List', 'COALESCE(f.isverifie
 franchise('blockedseller', 'Blocked Franchise List', 'NOT COALESCE(f.active,true)', { unblock: act('Unblock', 'UPDATE distributor_master SET active = true WHERE pmid = @id') });
 
 // ---- Products. isverified: 0 in progress, 1 approved, 2 failed, 3 deleted by the seller
-// Selling price: the offer price (dap) when set, else actualprice; MRP is sellmrp (see partnerApi insertVariantTx).
-const SELLING = 'COALESCE(NULLIF(s.dap, 0), NULLIF(s.actualprice, 0), s.sellmrp, 0)';
+// Selling price: the NORMAL selling price (actualprice); MRP is sellmrp (see partnerApi insertVariantTx).
+// dap is the offer price while an offer runs (lib/productOffers), shown in its own Offer column, not here.
+const SELLING = 'COALESCE(NULLIF(s.actualprice, 0), NULLIF(s.dap, 0), s.sellmrp, 0)';
+/** Offer columns (live products only; draft _temp rows have no offer). */
+const offerCols = (temp) => (temp
+  ? [['oft', 'Offer Type', 'NULL::text']]
+  : [
+    ['oft', 'Offer Type', 's.offer_type'],
+    ['ofv', 'Offer Value', 's.offer_value'],
+    ['ofp', 'Offer Price', 'CASE WHEN s.offer_type IS NOT NULL THEN s.dap END', 'money'],
+    ['ofs', 'Offer Starts', 's.offer_start_at'],
+    ['ofe', 'Offer Ends', 's.offer_end_at'],
+    ['ods', 'Offer Daily Start', "to_char(s.offer_daily_start, 'HH24:MI')"],
+    ['ode', 'Offer Daily End', "to_char(s.offer_daily_end, 'HH24:MI')"],
+  ]);
 
 /** Dropdown filters of the product lists. QC / Active only where the page does not already fix them. */
 function productFilters(where, temp) {
@@ -164,6 +177,10 @@ function productFilters(where, temp) {
   f.push({ key: 'disc', label: 'Discount', sql: `CASE WHEN COALESCE(s.sellmrp, 0) > ${SELLING} THEN 'yes' ELSE 'no' END`,
     options: [['yes', 'With discount'], ['no', 'No discount']] });
   if (!temp) {
+    f.push({ key: 'offer', label: 'Offer',
+      sql: `CASE WHEN s.offer_type IS NULL OR (s.offer_end_at IS NOT NULL AND s.offer_end_at < NOW()) THEN 'no'
+                 WHEN s.offer_start_at IS NOT NULL AND s.offer_start_at > NOW() THEN 'scheduled' ELSE 'yes' END`,
+      options: [['yes', 'On offer now'], ['scheduled', 'Offer scheduled'], ['no', 'No offer']] });
     f.push({ key: 'cp', label: 'CP Points', sql: "CASE WHEN COALESCE(gm.cashback_points, 0) > 0 THEN 'yes' ELSE 'no' END",
       options: [['yes', 'With CP points'], ['no', 'No CP points']] });
   }
@@ -186,7 +203,7 @@ const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []
   ['cp', 'CP Points', temp ? 'NULL::numeric' : 'COALESCE(gm.cashback_points, 0)'],
   ['q', 'Stock', 's.stocknet'],
   ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' WHEN 3 THEN 'Deleted' ELSE 'In Progress' END", 'status'],
-  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...extraCols],
+  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...offerCols(temp), ...extraCols],
   filters: productFilters(where, temp),
   sorts: {
     oldest: { label: 'Oldest first', sql: 's.sprid ASC' },
@@ -212,6 +229,8 @@ prod(RAW, 'single-listing', 'Single List', `COALESCE(s.isverified,0) <> 3 AND ${
 prod(RAW, 'uploaded-products', 'Excel Uploaded Products', 'COALESCE(s.isverified,0) <> 3 AND gm.upload_id IS NOT NULL',
   [pActivate, pDeactivate, pReject], '',
   [['file', 'Upload File', "COALESCE((SELECT u.file_name FROM commerza_product_file_uploads u WHERE u.id = gm.upload_id), '')"]]);
+// Products a seller has put on offer (Add / Edit Product → Offer, or Offer Products); ended offers are reset within minutes.
+prod(RAW, 'offer-listing', 'Offer Products', 'COALESCE(s.isverified,0) <> 3 AND s.offer_type IS NOT NULL');
 page('bulk-listing', {
   title: 'Bulk List', group: RAW, from: 'excel_product e LEFT JOIN portal_master m ON m.pmid = e.branchid', id: 'e.id', date: 'e.createddate',
   cols: [['id', 'ID', 'e.id'], ['code', 'Code', 'e.code'], ['t', 'Product', 'e.producttitle'], ['m', 'Merchant', 'm.companyname'], ['p', 'Price', 'e.sellmrp', 'money'],

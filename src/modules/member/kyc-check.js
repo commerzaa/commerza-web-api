@@ -303,7 +303,10 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   // Admin approval sets member_master.kycstatus (and writes 2), so status 2 alone means "sent to Admin, not yet approved":
   // the member may still edit it; usp_member_kyc_details then marks it saved and re-sends the KYC once all three are complete.
   const approvedMember = await queryOne(DB, 'SELECT 1 AS v FROM member_master WHERE regno=@plid AND kycstatus IS TRUE LIMIT 1', { plid: Plid });
-  if (Number(cur[statusCol]) === 1 || approvedMember) return fail('This document is already approved. Contact support to change it.');
+  // The FSSAI licence is optional (PAN + bank are enough for approval), so it can still be added after the KYC was
+  // approved without it; it then goes to Admin on its own.
+  const addingMissingFssai = MODE === '2' && Fssai_No !== null && !str(cur.idfruntimgno).trim();
+  if ((Number(cur[statusCol]) === 1 || approvedMember) && !addingMissingFssai) return fail('This document is already approved. Contact support to change it.');
   // the photo is optional for FSSAI, PAN and bank; only the profile photo section (MODE 1) is an image by itself
   if (MODE === '1' && FileUploader === null && !str(cur[imageCol]).trim()) return fail('Choose the photo to upload.');
   if (MODE === '2' && Fssai_No !== null) {
@@ -344,6 +347,11 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   };
   const files = FileUploader !== null ? store(FileUploader) : '';
   const filesbackid = backCol !== null && FileUploaderBack !== null ? store(FileUploaderBack) : '';
+
+  // A newly added FSSAI licence is reviewed by Admin even when the KYC was approved without one.
+  if (addingMissingFssai && Number(cur.idfruntimgstatus) === 1) {
+    await queryOne(DB, 'UPDATE tbl_member_kyc_details SET idfruntimgstatus=0 WHERE regno=@plid RETURNING regno', { plid: Plid });
+  }
 
   const TempData = {};
   // legacy "files != null" is always true, so the "Image Not Selected" branch can never run

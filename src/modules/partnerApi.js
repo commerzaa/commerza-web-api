@@ -203,52 +203,26 @@ async function getPartnerSubscriptionState(pmid) {
     }
   }
 
-  let kycStatus = 'NOT_SUBMITTED';
-  let kycApproved = false;
-  let kycRemark = '';
-  const plForKyc = await db.queryOne(
-    DB,
-    'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1',
-    { pmid }
-  );
-  if (plForKyc) {
-    const mmKyc = await db.queryOne(
+  // Same KYC rule as the Shop Profile & KYC page (GET /api/partner/kyc), via kycStatusOf.
+  const [mmKyc, sdRow] = await Promise.all([
+    findLinkedMemberForPartner(pmid),
+    db.queryOne(
+      DB,
+      'SELECT is_profile_completed, kyc_all_status, kyc_remark, pan_number FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1',
+      { pmid }
+    ).catch(() => null),
+  ]);
+  const kycRowForState = mmKyc
+    ? await db.queryOne(
       'affiliate',
-      `SELECT mm.regno, mm.kycstatus, mm.panno, mm.kycidnumber
-       FROM dbo.member_master mm
-       WHERE lower(COALESCE(mm.loginid, '')) = lower(@login)
-          OR (@email <> '' AND lower(COALESCE(mm.emailid, '')) = lower(@email))
-          OR (@phone <> '' AND COALESCE(mm.mobile, '') = @phone)
-       LIMIT 1`,
-      {
-        login: String(plForKyc.loginid || '').trim(),
-        email: String(plForKyc.emailid || '').trim(),
-        phone: String(plForKyc.phone || '').trim(),
-      }
-    ).catch(() => null);
-    if (mmKyc) {
-      const kycRow = await db.queryOne(
-        'affiliate',
-        'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
-        { r: Number(mmKyc.regno) }
-      ).catch(() => null);
-      const allSt = Number(kycRow?.allstatus || 0);
-      kycRemark = kycRow?.idfruntimgremark || kycRow?.panremark || kycRow?.bankremark || kycRow?.photoremark || '';
-      if (mmKyc.kycstatus === true) {
-        kycApproved = true;
-        kycStatus = 'APPROVED';
-      } else if (allSt === 2 || allSt === 3) {
-        kycStatus = 'REJECTED';
-      } else if (kycRow || (String(mmKyc.panno || '').trim() && String(mmKyc.kycidnumber || '').trim())) {
-        kycStatus = 'PENDING';
-      }
-    }
-  }
-  const sdRow = await db.queryOne(
-    DB,
-    'SELECT is_profile_completed, kyc_all_status, kyc_remark FROM commerza_shop_details WHERE pmid = @pmid LIMIT 1',
-    { pmid }
-  ).catch(() => null);
+      'SELECT allstatus, idfruntimgremark, panremark, bankremark, photoremark FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1',
+      { r: Number(mmKyc.regno) }
+    ).catch(() => null)
+    : null;
+  const kycStatus = kycStatusOf(mmKyc, kycRowForState, sdRow);
+  const kycApproved = kycStatus === 'APPROVED';
+  const kycRemark = kycRowForState?.idfruntimgremark || kycRowForState?.panremark || kycRowForState?.bankremark
+    || kycRowForState?.photoremark || sdRow?.kyc_remark || '';
   // Registered = the Shop Profile was saved once, or Register Shop already gave the shop its essentials
   // (name, mobile, address, pincode). Only an incomplete shop is asked to finish its registration.
   const shopBasics = sdRow?.is_profile_completed ? null : await db.queryOne(
@@ -261,16 +235,6 @@ async function getPartnerSubscriptionState(pmid) {
     { pmid }
   ).catch(() => null);
   const shopCompleted = Boolean(sdRow?.is_profile_completed || shopBasics);
-
-  if (!kycApproved) {
-    if (sdRow?.kyc_all_status === 'APPROVED') {
-      kycApproved = true;
-      kycStatus = 'APPROVED';
-    } else if (kycStatus === 'NOT_SUBMITTED' && sdRow?.kyc_all_status) {
-      kycStatus = String(sdRow.kyc_all_status).toUpperCase();
-      if (!kycRemark) kycRemark = sdRow.kyc_remark || '';
-    }
-  }
 
   const shopTypeRow = await db.queryOne(
     DB,
@@ -294,7 +258,9 @@ async function getPartnerSubscriptionState(pmid) {
     : false;
   const rawMax = effectivePlan ? Number(effectivePlan.max_products || 0) : 0;
   const maxProducts = effectivePlan && typeAllows && planAllows ? (rawMax > 0 ? rawMax : 25) : 0;
-  const canAddProducts = Boolean(effectivePlan && shopCompleted && typeAllows && planAllows && maxProducts > 0);
+  // Managing existing products (edit, stock, offers) needs the shop + package; adding new ones also needs KYC approval.
+  const canManageProducts = Boolean(effectivePlan && shopCompleted && typeAllows && planAllows && maxProducts > 0);
+  const canAddProducts = canManageProducts && kycApproved;
   const productPermissionReason = !effectivePlan
     ? (latest?.status === 'pending'
         ? 'Your package payment is pending admin verification. You can add products once approved.'
@@ -312,8 +278,18 @@ async function getPartnerSubscriptionState(pmid) {
     typeAllowsProducts: typeAllows,
     planAllowsProducts: planAllows,
     productPermissionReason,
-    // KYC approval is not needed to add products or run the shop (cashback features still check it).
+    // Adding products needs Shop Registration AND KYC approval; orders, edits and stock need only the shop + package.
     canAddProducts,
+    canManageProducts,
+    addProductsBlockedReason: !shopCompleted
+      ? 'Complete your Shop Registration in Shop Profile & KYC before adding products.'
+      : !kycApproved
+        ? (kycStatus === 'PENDING'
+            ? 'Your KYC is waiting for admin approval. You can add products once it is approved.'
+            : kycStatus === 'REJECTED'
+              ? `Your KYC was rejected${kycRemark ? ` (${kycRemark})` : ''}. Update it in Shop Profile & KYC to add products.`
+              : 'Submit your KYC in Shop Profile & KYC. You can add products once admin approves it.')
+        : productPermissionReason,
     activeSubscription: effectivePlan || null,
     latestSubscription: latest || memberPackage || null,
     usedProducts: Number(usedProducts || 0),
@@ -333,7 +309,7 @@ const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
       message: 'Please complete your Shop Registration in Shop Profile before adding products.',
     });
   }
-  if (!state.canAddProducts) {
+  if (!state.canManageProducts) {
     const permDenied = Boolean(state.activeSubscription) && (!state.typeAllowsProducts || !state.planAllowsProducts || state.maxProducts <= 0);
     return res.status(403).json({
       status: 'false',
@@ -346,6 +322,19 @@ const requireApprovedSubscription = asyncHandler(async (req, res, next) => {
   req.subscriptionState = state;
   next();
 });
+
+/** Adding new products (single, file upload, new variant): also needs KYC approval. Run after requireApprovedSubscription. */
+const requireKycForNewProducts = (req, res, next) => {
+  const state = req.subscriptionState;
+  if (state && !state.kycApproved) {
+    return res.status(403).json({
+      status: 'false',
+      code: 'KYC_REQUIRED',
+      message: state.addProductsBlockedReason || 'Complete KYC approval before adding products.',
+    });
+  }
+  next();
+};
 
 function makeSafeFileName(prefix, ext = 'png') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
@@ -1929,6 +1918,20 @@ router.patch('/api/partner/service-bookings/:id/status', ...guard, asyncHandler(
 }));
 
 // ---- Partner <-> Member Shared KYC View & Update ---------------------------------------------
+/**
+ * KYC status of a partner: 'APPROVED' | 'REJECTED' | 'PENDING' | 'NOT_SUBMITTED'.
+ * mm = linked member_master row, kycRow = tbl_member_kyc_details row, sd = commerza_shop_details row.
+ * commerza_shop_details.kyc_all_status defaults to 'PENDING' for every shop, so it counts as submitted only
+ * when the shop's KYC was really saved (PAN entered).
+ */
+function kycStatusOf(mm, kycRow, sd) {
+  const allSt = Number(kycRow?.allstatus || 0);
+  if (mm?.kycstatus === true || allSt === 1 || sd?.kyc_all_status === 'APPROVED') return 'APPROVED';
+  if (allSt === 2 || allSt === 3 || sd?.kyc_all_status === 'REJECTED') return 'REJECTED';
+  if (kycRow || (String(mm?.panno || '').trim() && String(mm?.kycidnumber || '').trim())) return 'PENDING';
+  if (sd?.kyc_all_status === 'PENDING' && String(sd?.pan_number || '').trim()) return 'PENDING';
+  return 'NOT_SUBMITTED';
+}
 async function findLinkedMemberForPartner(pmid) {
   const pl = await db.queryOne(DB, 'SELECT loginid, emailid, phone FROM portal_login WHERE pmid = @pmid ORDER BY plid ASC LIMIT 1', { pmid });
   if (!pl) return null;
@@ -1958,14 +1961,8 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
     ? await db.queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: Number(mm.regno) }).catch(() => null)
     : null;
 
-  const allSt = Number(kycRow?.allstatus || 0);
-  const kycStatus = (mm?.kycstatus === true || allSt === 1 || sd?.kyc_all_status === 'APPROVED')
-    ? 'APPROVED'
-    : (allSt === 2 || allSt === 3 || sd?.kyc_all_status === 'REJECTED')
-      ? 'REJECTED'
-      : (kycRow || (String(mm?.panno || '').trim() && String(mm?.kycidnumber || '').trim()))
-        ? 'PENDING'
-        : 'NOT_SUBMITTED';
+  const kycStatus = kycStatusOf(mm, kycRow, sd);
+
 
   res.json({
     status: 'true',
@@ -2576,6 +2573,9 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             sp.discountpercentage, sp.isallowcoupon, sp.cashondelivery, sp.shippingcharges, sp.replacementday,
             sp.procurementsla, sp.specification, sp.manufacturerdetails,
             sp.isactive, sp.isverified,
+            -- Offer (lib/productOffers): Edit Product shows and changes it.
+            sp.offer_type, sp.offer_value::float AS offer_value, sp.offer_start_at, sp.offer_end_at,
+            to_char(sp.offer_daily_start, 'HH24:MI') AS offer_daily_start, to_char(sp.offer_daily_end, 'HH24:MI') AS offer_daily_end,
             -- Names the panel's list pages read (Upload History, Stock Management, Affiliate Products).
             COALESCE(NULLIF(sp.dap, 0), NULLIF(sp.actualprice, 0), sp.sellmrp, 0) AS sellingprice,
             COALESCE(NULLIF(sp.prskucode, ''), sp.subprcode) AS skucode,
@@ -2832,7 +2832,7 @@ async function insertMasterProductTx(t, { pmid, plid, b }) {
   return { mprid: Number(mprid), productCode, catid, subcatid };
 }
 
-router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+router.post('/api/partner/products', ...guard, requireApprovedSubscription, requireKycForNewProducts, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const plid = Number(req.user.plid);
@@ -3020,7 +3020,7 @@ async function activeCategories() {
   return { categories, subcategories };
 }
 
-router.post('/api/partner/products/file-upload/preview', ...guard, requireApprovedSubscription, receiveProductFile, asyncHandler(async (req, res) => {
+router.post('/api/partner/products/file-upload/preview', ...guard, requireApprovedSubscription, requireKycForNewProducts, receiveProductFile, asyncHandler(async (req, res) => {
   if (!req.file || !req.file.buffer?.length) {
     return res.status(400).json({ status: 'false', message: 'Choose an Excel file (.xlsx or .xls)' });
   }
@@ -3070,7 +3070,7 @@ router.post('/api/partner/products/file-upload/preview', ...guard, requireApprov
   });
 }));
 
-router.post('/api/partner/products/file-upload/import', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+router.post('/api/partner/products/file-upload/import', ...guard, requireApprovedSubscription, requireKycForNewProducts, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const plid = Number(req.user.plid);
@@ -3333,7 +3333,7 @@ router.delete('/api/partner/products/file-upload/:id', ...guard, asyncHandler(as
   res.json({ status: 'true', message: `File deleted with its ${n} product${n === 1 ? '' : 's'}`, deleted: n });
 }));
 
-router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSubscription, requireKycForNewProducts, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const mprid = parseInt(req.params.mprid, 10);

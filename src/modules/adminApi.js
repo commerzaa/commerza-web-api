@@ -1330,7 +1330,11 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
             COALESCE(NULLIF(sp.hsn, ''), meta.hsn_code) AS hsn_code,
             meta.gst_rate::float AS gst_rate,
             COALESCE(meta.cashback_points, 0)::float AS cashback_points,
-            COALESCE(NULLIF(sp.dap, 0), NULLIF(sp.actualprice, 0), sp.sellmrp, 0) AS selling_price,
+            -- normal selling price; the offer (dap while an offer runs) is returned separately
+            COALESCE(NULLIF(sp.actualprice, 0), NULLIF(sp.dap, 0), sp.sellmrp, 0) AS selling_price,
+            sp.offer_type, sp.offer_value::float AS offer_value, CASE WHEN sp.offer_type IS NOT NULL THEN sp.dap::float END AS offer_price,
+            sp.offer_start_at, sp.offer_end_at,
+            to_char(sp.offer_daily_start, 'HH24:MI') AS offer_daily_start, to_char(sp.offer_daily_end, 'HH24:MI') AS offer_daily_end,
             COALESCE(NULLIF(sp.rejectremark, ''), meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -1355,7 +1359,8 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
     db.query(
       DB,
       `SELECT v.sprid, v.subprcode, v.prskucode, v.color, v.color_hex, v.size, v.qty, v.stocknet, v.actualprice, v.sellmrp,
-              COALESCE(NULLIF(v.dap, 0), NULLIF(v.actualprice, 0), v.sellmrp, 0) AS selling_price,
+              COALESCE(NULLIF(v.actualprice, 0), NULLIF(v.dap, 0), v.sellmrp, 0) AS selling_price,
+              v.offer_type, CASE WHEN v.offer_type IS NOT NULL THEN v.dap::float END AS offer_price, v.offer_end_at,
               COALESCE(NULLIF(v.hsn, ''), vm.hsn_code, '') AS hsn_code, vm.gst_rate::float AS gst_rate,
               COALESCE(vm.cashback_points, 0)::float AS cashback_points,
               v.isverified, v.isactive, v.productimages

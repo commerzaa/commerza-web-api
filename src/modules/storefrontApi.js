@@ -45,7 +45,7 @@ function safeImageUrl(raw, fallback = FALLBACK_IMAGE) {
 
 function parseGalleryUrls(raw) {
   const parts = String(raw || '')
-    .split(/[;,|]/)
+    .split(/[;,|^]/) // partner products join photos with "^"
     .map((p) => p.trim())
     .filter((p) => p && !/^data:/i.test(p) && (/^https?:\/\//i.test(p) || p.startsWith('/')));
   return parts.length > 0 ? parts : [FALLBACK_IMAGE];
