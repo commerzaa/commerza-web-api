@@ -45,7 +45,11 @@ function ensureTable() {
         created_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS ix_commerza_mobile_otps_mobile ON dbo.commerza_mobile_otps (mobile, purpose, created_at);`)
-      .catch((e) => { tableReady = null; throw e; });
+      .catch((e) => {
+        if (e && (e.code === '42501' || /must be owner/i.test(e.message))) return;
+        tableReady = null;
+        throw e;
+      });
   }
   return tableReady;
 }
