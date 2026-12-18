@@ -9,6 +9,7 @@ const db = require('../db');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
+const { memberRegnoForPartner } = require('../lib/memberAccount');
 const { portalMethodLimiter } = require('../lib/rateLimiters');
 const partnerApi = require('./partnerApi');
 const {
@@ -243,8 +244,21 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
 
 // 2. Balance & Banks
 router.get('/api/partner/cashback/balance', ...guard, asyncHandler(async (req, res) => {
-  const wallet = await getCpWallet(Number(req.user.pmid));
-  res.json({ status: 'true', ...wallet });
+  const pmid = Number(req.user.pmid);
+  const [wallet, memberRegno] = await Promise.all([
+    getCpWallet(pmid),
+    memberRegnoForPartner(pmid).catch(() => 0),
+  ]);
+  let topupBalance = 0;
+  if (memberRegno > 0) {
+    const perf = await db.queryOne(
+      'affiliate',
+      'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @r LIMIT 1',
+      { r: memberRegno }
+    ).catch(() => null);
+    topupBalance = Number(perf?.available_fund || 0);
+  }
+  res.json({ status: 'true', ...wallet, topupBalance, memberRegno });
 }));
 
 router.get('/api/partner/cashback/banks', ...guard, asyncHandler(async (_req, res) => {
@@ -434,6 +448,75 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
     split: affRes.split,
     directCredited: affRes.directCredited,
     levelsCredited: affRes.levelsCredited,
+  });
+}));
+
+// Instant Top-up Wallet transfer from Partner's linked Member Top-up Wallet to another member
+router.post('/api/partner/cashback/topup-transfer', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const customerId = String(req.body?.customerId || '').trim();
+  const amount = Number(req.body?.amount || 0);
+  const remark = String(req.body?.remark || '').trim() || 'Instant Top-up Wallet Transfer (Partner Panel)';
+
+  if (!customerId) return res.status(400).json({ status: 'false', message: 'Member ID / Mobile is required.' });
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ status: 'false', message: 'Enter a valid transfer amount.' });
+
+  const senderRegno = await memberRegnoForPartner(pmid).catch(() => 0);
+  if (!senderRegno) {
+    return res.status(400).json({ status: 'false', message: 'No linked member account found for this shop.' });
+  }
+
+  const recipient = await db.queryOne(
+    'affiliate',
+    `SELECT regno, COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid,
+            fname, lname, mobile, emailid
+     FROM dbo.member_master
+     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
+     LIMIT 1`,
+    { q: customerId }
+  );
+  if (!recipient) {
+    return res.status(404).json({ status: 'false', message: `Member "${customerId}" not found.` });
+  }
+  const recipientRegno = Number(recipient.regno);
+  if (recipientRegno === senderRegno) {
+    return res.status(400).json({ status: 'false', message: 'You cannot transfer Top-up Wallet funds to your own account.' });
+  }
+
+  const reply = await db.procOne('affiliate', 'usp_transferfundtouser', {
+    mode: 1,
+    tmfthid: '0',
+    plid: senderRegno,
+    toplid: recipientRegno,
+    amount,
+    remark,
+    fromdate: '',
+    todate: '',
+    startrowindex: '1',
+    maxrows: '100',
+  });
+  const strResult = String(reply?.strresult || '');
+  if (strResult.toLowerCase() !== 'success') {
+    return res.status(400).json({ status: 'false', message: strResult || 'Top-up Wallet transfer failed.' });
+  }
+
+  const updatedPerf = await db.queryOne(
+    'affiliate',
+    'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @r LIMIT 1',
+    { r: senderRegno }
+  ).catch(() => null);
+  const recipientName = [recipient.fname, recipient.lname].filter(Boolean).join(' ').trim() || recipient.loginid;
+
+  res.json({
+    status: 'true',
+    message: `₹${amount.toFixed(2)} sent instantly from Top-up Wallet to ${recipientName} (${recipient.loginid}).`,
+    topupBalance: Number(updatedPerf?.available_fund || 0),
+    recipient: {
+      regno: recipientRegno,
+      loginId: recipient.loginid,
+      name: recipientName,
+      mobile: recipient.mobile || '',
+    },
   });
 }));
 
