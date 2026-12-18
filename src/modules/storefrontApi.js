@@ -9,6 +9,7 @@ const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalS
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { sellingPrice } = require('../lib/productPrice');
+const { storefrontOffer } = require('../lib/productOffers');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const orderEmails = require('../lib/orderEmails');
@@ -143,6 +144,8 @@ function mapProductRow(r, attrs = []) {
     isAffiliate: Boolean(r.is_affiliate),
     offerStartAt: r.offer_start_at || null,
     offerEndAt: r.offer_end_at || null,
+    // Running seller offer (live now, or later today / soon): price, normal price, label and timing for the card.
+    offer: storefrontOffer(r),
     tags: [r.productcode, r.groupname, r.catname, r.scatname, brandName, r.color, r.size]
       .filter((t) => typeof t === 'string' && t.trim().length > 0),
   };
@@ -419,7 +422,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
               mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-              sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+              sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
               sp.specification, sp.replacementday, sp.cashondelivery,
               pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
               pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
@@ -504,7 +507,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+            sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
             pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
@@ -549,7 +552,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.offer_start_at, sp.offer_end_at, sp.shippingcharges, sp.manufacturerdetails,
+            sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
             pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,

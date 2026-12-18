@@ -18,6 +18,9 @@ const server = app.listen(config.port, () => {
 // Franchise money jobs (legacy Global.asax timers). Opt-in, run on ONE instance only.
 if (process.env.FRANCHISE_JOBS === 'true') require('./jobs/franchiseJobs').start();
 
+// Product offers: ended offers go back to the normal selling price (every 5 minutes).
+require('./lib/productOffers').startOfferResetJob();
+
 // Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
 storage.startSync();
 

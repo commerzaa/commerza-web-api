@@ -267,6 +267,11 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS offer_start_at TIMESTAMPTZ;
     ALTER TABLE dbo.ims_subproduct
       ADD COLUMN IF NOT EXISTS offer_end_at TIMESTAMPTZ;
+    -- Product offer (src/lib/productOffers.js): % or ₹ off, and an optional daily time window (NULL = all day).
+    ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_type VARCHAR(10);
+    ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_value NUMERIC(12,2);
+    ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_daily_start TIME;
+    ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_daily_end TIME;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS show_in_nav BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE dbo.tbl_categorygroupmaster

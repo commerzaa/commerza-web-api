@@ -46,6 +46,7 @@ const { readProductFile, suggestCategory } = require('../lib/productFileImport')
 const sharePoints = require('../lib/sharePoints');
 const gstRates = require('../lib/gstRates');
 const { suggestHsn } = require('../lib/hsnSuggest');
+const productOffers = require('../lib/productOffers');
 const orderInvoice = require('../lib/orderInvoice');
 const router = express.Router();
 const DB = 'shopping';
@@ -2811,6 +2812,16 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
     return res.status(400).json({ status: 'false', message: e.message });
   }
 
+  // Section 4 "Offer" (optional): % or ₹ off for a number of days, optionally a daily time window. Checked here,
+  // applied to every variant once they are saved.
+  let offer = null;
+  if (b.offer) {
+    const read = productOffers.readOffer(b.offer);
+    if (read.error) return res.status(400).json({ status: 'false', message: `Offer: ${read.error}` });
+    if (read.values.type === 'fixed') return res.status(400).json({ status: 'false', message: 'Offer: choose percentage or amount' });
+    offer = read.values;
+  }
+
   // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
   // Bulk Seller Request for admin.
   let bulkRegno = 0;
@@ -2858,14 +2869,20 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, asyn
       bulkListingId = Number((await insertListing(values, { pmid, regno: bulkRegno }, t)).id);
     }
 
+    if (offer) await productOffers.applyOffer(t, sprids, offer);
+
     return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId };
   });
 
+  const offerNote = offer
+    ? ` Offer: ${offer.type === 'percent' ? `${offer.value}%` : `₹${offer.value}`} off for ${offer.days} day${offer.days === 1 ? '' : 's'} from ${offer.startDate}${
+      offer.dailyStart ? `, ${productOffers.timeLabel(offer.dailyStart)} to ${productOffers.timeLabel(offer.dailyEnd)} each day` : ''}.`
+    : '';
   res.status(201).json({
     status: 'true',
-    message: created.bulkListingId
-      ? `Product with ${created.sprids.length} variant(s) and its bulk details submitted for admin approval`
-      : `Product with ${created.sprids.length} variant(s) submitted for admin approval`,
+    message: (created.bulkListingId
+      ? `Product with ${created.sprids.length} variant(s) and its bulk details submitted for admin approval.`
+      : `Product with ${created.sprids.length} variant(s) submitted for admin approval.`) + offerNote,
     ...created,
   });
 }));
@@ -3385,7 +3402,16 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     await t.query(
       `UPDATE ims_subproduct
        SET sellmrp = COALESCE(@sellMrp, sellmrp),
-           dap = COALESCE(@sellingPrice, dap),
+           -- A running % / ₹ offer is re-priced from the new selling price instead of being wiped.
+           dap = CASE
+                   WHEN @sellingPrice::numeric IS NULL THEN dap
+                   WHEN offer_type = 'percent' AND offer_value > 0
+                     THEN GREATEST(1, ROUND(@sellingPrice::numeric * (1 - offer_value / 100), 2))
+                   WHEN offer_type = 'amount' AND offer_value > 0
+                     THEN GREATEST(1, ROUND(@sellingPrice::numeric - offer_value, 2))
+                   WHEN offer_type = 'fixed' THEN dap
+                   ELSE @sellingPrice::numeric
+                 END,
            actualprice = COALESCE(@sellingPrice, actualprice),
            unit = COALESCE(@unit, unit),
            color = COALESCE(@color, color),
@@ -3831,11 +3857,14 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
     `SELECT sp.sprid, sp.mprid, sp.subprcode, sp.prskucode, mp.producttitle, mp.productcode,
             pc.catname, sp.color, sp.color_hex, sp.size, sp.unit, sp.stocknet, sp.qty,
             sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage, sp.productimages,
-            sp.offer_start_at, sp.offer_end_at, sp.isactive, sp.isverified
+            sp.offer_start_at, sp.offer_end_at, sp.offer_type, sp.offer_value,
+            to_char(sp.offer_daily_start, 'HH24:MI') AS offer_daily_start,
+            to_char(sp.offer_daily_end, 'HH24:MI') AS offer_daily_end,
+            sp.isactive, sp.isverified
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
-     WHERE mp.companyid = @pmid
+     WHERE mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}
      ORDER BY mp.mprid DESC, sp.sprid ASC`,
     { pmid }
   );
@@ -3843,22 +3872,15 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
   const nowMs = Date.now();
   const variants = rows.map((r) => {
     const imgs = String(r.productimages || '').split(/[\^,|]+/).map((s) => s.trim()).filter(Boolean);
+    // mrp here = the normal selling price the offer is taken from (actualprice).
     const mrp = Number(r.actualprice || r.sellmrp || 0);
     const sellMrp = Number(r.sellmrp || r.actualprice || 0);
     const dap = Number(r.dap || 0);
-    const offerPrice = dap > 0 && dap < mrp ? dap : sellMrp;
-    const discountPercent = mrp > offerPrice
-      ? Math.round(((mrp - offerPrice) / mrp) * 100)
-      : Number(r.discountpercentage || 0);
-    const hasOffer = (dap > 0 && dap < sellMrp) || Number(r.discountpercentage || 0) > 0;
-    const startMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
-    const endMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
-    let offerStatus = 'none';
-    if (hasOffer) {
-      if (startMs && !Number.isNaN(startMs) && nowMs < startMs) offerStatus = 'scheduled';
-      else if (endMs && !Number.isNaN(endMs) && nowMs > endMs) offerStatus = 'expired';
-      else offerStatus = 'active';
-    }
+    // live: offer price now; paused: outside today's time window; scheduled / expired: outside the dates.
+    const state = productOffers.offerState(r, nowMs);
+    const hasOffer = state !== 'none';
+    const offerPrice = hasOffer && dap > 0 ? dap : mrp;
+    const discountPercent = hasOffer && mrp > offerPrice ? Math.round(((mrp - offerPrice) / mrp) * 100) : 0;
     return {
       ...r,
       thumbnail: imgs[0] || '',
@@ -3867,9 +3889,13 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
       offerPrice,
       discountPercent,
       hasOffer,
+      offerType: r.offer_type || null,
+      offerValue: r.offer_value == null ? null : Number(r.offer_value),
       offerStartAt: r.offer_start_at || null,
       offerEndAt: r.offer_end_at || null,
-      offerStatus,
+      dailyStart: r.offer_daily_start || null,
+      dailyEnd: r.offer_daily_end || null,
+      offerStatus: state === 'live' ? 'active' : state,
     };
   });
 
@@ -3899,33 +3925,18 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
 router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
-  const { scope = 'variant', mprid, sprid, discountType = 'percent', value, offerStartAt, offerEndAt } = req.body || {};
-  const numVal = Number(value);
-  if (!Number.isFinite(numVal) || numVal <= 0) {
-    return res.status(400).json({ status: 'false', message: 'Offer value must be greater than 0' });
-  }
-  if (discountType === 'percent' && (numVal < 1 || numVal > 90)) {
-    return res.status(400).json({ status: 'false', message: 'Percentage discount must be between 1% and 90%' });
-  }
-
-  let parsedStart = null;
-  let parsedEnd = null;
-  if (offerStartAt) {
-    const d = new Date(offerStartAt);
-    if (Number.isNaN(d.getTime())) {
-      return res.status(400).json({ status: 'false', message: 'Invalid offer start date & time' });
-    }
-    parsedStart = d.toISOString();
-  }
-  if (offerEndAt) {
-    const d = new Date(offerEndAt);
-    if (Number.isNaN(d.getTime())) {
-      return res.status(400).json({ status: 'false', message: 'Invalid offer end date & time' });
-    }
-    parsedEnd = d.toISOString();
-  }
-  if (parsedStart && parsedEnd && new Date(parsedEnd).getTime() <= new Date(parsedStart).getTime()) {
-    return res.status(400).json({ status: 'false', message: 'Offer end date & time must be after start date & time' });
+  // { scope, mprid | sprid, offerType: percent|amount|fixed, offerValue, startDate, days, dailyStart?, dailyEnd? }
+  const b = req.body || {};
+  const scope = b.scope === 'product' ? 'product' : 'variant';
+  const { mprid, sprid } = b;
+  const read = productOffers.readOffer({
+    ...b,
+    offerType: b.offerType || b.discountType,
+    offerValue: b.offerValue ?? b.value,
+  });
+  if (read.error) return res.status(400).json({ status: 'false', message: read.error });
+  if (read.values.type === 'fixed' && scope === 'product') {
+    return res.status(400).json({ status: 'false', message: 'An exact offer price can be set on one variant only' });
   }
 
   const targetRows = scope === 'product'
@@ -3950,29 +3961,13 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
     return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
   }
 
-  for (const r of targetRows) {
-    const base = Number(r.actualprice || r.sellmrp || 0);
-    if (base <= 0) continue;
-    let newDap = base;
-    if (discountType === 'percent') {
-      newDap = Math.max(1, Math.round(base * (1 - numVal / 100) * 100) / 100);
-    } else if (discountType === 'flat') {
-      newDap = Math.max(1, Math.round((base - numVal) * 100) / 100);
-    } else {
-      newDap = Math.min(base, Math.max(1, Math.round(numVal * 100) / 100));
-    }
-    const newPct = base > newDap ? Math.round(((base - newDap) / base) * 100) : 0;
-    await db.exec(
-      DB,
-      'UPDATE ims_subproduct SET dap = @dap, discountpercentage = @pct, offer_start_at = @offerStartAt, offer_end_at = @offerEndAt WHERE sprid = @sprid',
-      { dap: newDap, pct: newPct, offerStartAt: parsedStart, offerEndAt: parsedEnd, sprid: r.sprid }
-    );
-  }
-
+  const o = read.values;
+  const n = await productOffers.applyOffer(null, targetRows.map((r) => Number(r.sprid)), o);
+  const window = o.dailyStart ? `, ${productOffers.timeLabel(o.dailyStart)} to ${productOffers.timeLabel(o.dailyEnd)} each day` : ', all day';
   res.json({
     status: 'true',
-    updatedCount: targetRows.length,
-    message: `Special offer applied to ${targetRows.length} variant(s)`,
+    updatedCount: n,
+    message: `Offer applied to ${n} variant(s) for ${o.days} day${o.days === 1 ? '' : 's'} from ${o.startDate}${window}. The normal price comes back automatically when it ends.`,
   });
 }));
 
@@ -3984,9 +3979,9 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
   const updated = scope === 'product'
     ? await db.exec(
       DB,
+      // Back to the normal selling price (not the MRP).
       `UPDATE ims_subproduct sp
-         SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
-             offer_start_at = NULL, offer_end_at = NULL
+         SET ${productOffers.RESET_SET}
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND mp.mprid = @mprid AND mp.companyid = @pmid`,
       { mprid: parseInt(mprid, 10) || 0, pmid }
@@ -3994,8 +3989,7 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
     : await db.exec(
       DB,
       `UPDATE ims_subproduct sp
-         SET dap = COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0), discountpercentage = 0,
-             offer_start_at = NULL, offer_end_at = NULL
+         SET ${productOffers.RESET_SET}
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
       { sprid: parseInt(sprid, 10) || 0, pmid }

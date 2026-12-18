@@ -10,6 +10,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const fv = require('../lib/validators');
 const fval = require('../lib/franchiseValidation');
+const productOffers = require('../lib/productOffers');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
@@ -4586,7 +4587,8 @@ router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) 
   const offerStatus = String(req.query.offerStatus || 'all').trim().toLowerCase();
 
   const conds = [
-    '((sp.dap > 0 AND sp.dap < COALESCE(NULLIF(sp.sellmrp, 0), sp.actualprice, 0)) OR COALESCE(sp.discountpercentage, 0) > 0)',
+    // An offer: set from Offer Products / Add Product (offer_type), or an older offer price below the selling price.
+    '(sp.offer_type IS NOT NULL OR (sp.dap > 0 AND sp.dap < COALESCE(NULLIF(sp.actualprice, 0), sp.sellmrp, 0)))',
     'COALESCE(sp.isverified, 0) <> 3', // deleted by the seller
   ];
   const params = {};
@@ -4603,7 +4605,9 @@ router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) 
     DB,
     `SELECT sp.sprid, sp.mprid, mp.producttitle, pc.catname, pm.companyname AS shop_name,
             sp.color, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
-            sp.offer_start_at, sp.offer_end_at, sp.stocknet
+            sp.offer_start_at, sp.offer_end_at, sp.stocknet, sp.offer_type, sp.offer_value,
+            to_char(sp.offer_daily_start, 'HH24:MI') AS offer_daily_start,
+            to_char(sp.offer_daily_end, 'HH24:MI') AS offer_daily_end
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -4617,20 +4621,33 @@ router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) 
   const nowMs = Date.now();
   const mapped = rows
     .map((r) => {
+      // mrp = the normal selling price the offer is taken from.
       const mrp = Number(r.actualprice || r.sellmrp || 0);
-      const offerPrice = Number(r.dap || r.sellmrp || 0);
-      const discountPercent = mrp > offerPrice ? Math.round(((mrp - offerPrice) / mrp) * 100) : Number(r.discountpercentage || 0);
-      const sMs = r.offer_start_at ? new Date(r.offer_start_at).getTime() : null;
-      const eMs = r.offer_end_at ? new Date(r.offer_end_at).getTime() : null;
-      let computedStatus = 'active';
-      if (sMs && !Number.isNaN(sMs) && nowMs < sMs) computedStatus = 'scheduled';
-      else if (eMs && !Number.isNaN(eMs) && nowMs > eMs) computedStatus = 'expired';
-      return { ...r, mrp, offerPrice, discountPercent, offerStatus: computedStatus };
+      const offerPrice = Number(r.dap || r.actualprice || r.sellmrp || 0);
+      const discountPercent = mrp > offerPrice ? Math.round(((mrp - offerPrice) / mrp) * 100) : 0;
+      // active (offer price now) | paused (outside today's time window) | scheduled | expired
+      const state = productOffers.offerState(r, nowMs);
+      return {
+        ...r, mrp, offerPrice, discountPercent,
+        offerStatus: state === 'live' || state === 'none' ? 'active' : state,
+        dailyStart: r.offer_daily_start || null,
+        dailyEnd: r.offer_daily_end || null,
+        dailyWindow: r.offer_daily_start ? `${productOffers.timeLabel(r.offer_daily_start)} – ${productOffers.timeLabel(r.offer_daily_end)}` : '',
+      };
     })
     .filter((r) => offerStatus === 'all' || r.offerStatus === offerStatus);
 
   const categories = [...new Set(rows.map((r) => r.catname).filter(Boolean))].sort();
   res.json({ status: 'true', offers: mapped, categories });
+}));
+
+/** Admin ends an offer now: the variant goes back to its normal selling price. */
+router.delete('/api/admin/website/offers/:sprid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const sprid = parseInt(req.params.sprid, 10) || 0;
+  const n = await db.exec(DB, `UPDATE dbo.ims_subproduct sp SET ${productOffers.RESET_SET} WHERE sp.sprid = @sprid`, { sprid });
+  if (!n) return res.status(404).json({ status: 'false', message: 'Product variant not found' });
+  res.json({ status: 'true', message: 'Offer ended. The product is back to its normal selling price.' });
 }));
 
 router.get('/api/admin/website/stores', ...guard, asyncHandler(async (req, res) => {

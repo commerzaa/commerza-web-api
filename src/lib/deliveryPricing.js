@@ -334,7 +334,7 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(mp.companyid, 1) AS pmid,
               COALESCE(sp.shippingcharges, 0) AS shippingcharges,
               COALESCE(pm.companyname, 'Commerzaa Store') AS store_name,
-              sp.sellmrp, sp.actualprice, sp.dap, sp.offer_start_at, sp.offer_end_at,
+              sp.sellmrp, sp.actualprice, sp.dap, sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type,
               sp.isverified, sp.isactive, sp.isoutofstock, sp.stocknet, sp.unit,
               mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified,
               COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate
