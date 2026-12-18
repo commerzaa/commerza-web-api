@@ -46,6 +46,7 @@ const {
 const {
   ensureBusinessPackageSchema, requestOut, memberRequests,
 } = require('../lib/businessPackages');
+const coupons = require('../lib/packageCoupons');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -64,6 +65,16 @@ async function ensureSchemas() {
   await companyInvoice.ensureCompanyInvoiceSchema();
   await P.ensurePrimeMeetingSchema();
   await ensureBusinessPackageSchema();
+  await coupons.ensureCouponSchema();
+}
+
+/** Gives back the coupon use of a request that did not go ahead; never fails the caller. */
+async function releaseCoupon(requestId, why) {
+  try {
+    await coupons.releaseCouponForRequest(requestId, why);
+  } catch (e) {
+    console.error('[business-packages] coupon release failed', requestId, e.message);
+  }
 }
 
 /** Business types a member can buy here: active partner types, Prime Seller and Town Franchise. */
@@ -421,7 +432,8 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     if (!active.fromRequest) return bad(res, `Your current ${type.name} package was activated by Admin, so it cannot be upgraded here. Contact Admin.`);
     if (Number(active.package_id) === Number(pkg.id)) return bad(res, `${pkg.name} is your current package. Choose a higher package to upgrade.`);
     // What the current package was worth: paid now plus any credit it got as an upgrade itself.
-    upgradeCredit = Math.round((Number(active.amount || 0) + Number(active.upgrade_credit || 0)) * 100) / 100;
+    // A coupon on the current package lowered what was paid, not what the package was worth.
+    upgradeCredit = Math.round((Number(active.amount || 0) + Number(active.upgrade_credit || 0) + Number(active.coupon_discount || 0)) * 100) / 100;
     if (!(price > upgradeCredit)) {
       return bad(res, `${pkg.name} (${money(price)}) is not higher than your current ${active.package_name} (${money(upgradeCredit)}). Choose a higher package to upgrade.`);
     }
@@ -496,10 +508,22 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   }
 
   // 1. Reserve the request. E-Wallet requests start as 'paying' until the wallet (another database) is debited.
+  //    A coupon is checked and one of its uses taken in the same transaction, so it is used only if the request is saved.
+  const couponCode = coupons.normCode(b.couponCode);
+  const amountBeforeCoupon = amount;
+  let couponDiscount = 0;
   let reserved;
   try {
-    reserved = await db.queryOne(
-      DB,
+    reserved = await db.tx(DB, async (t) => {
+    let coupon = null;
+    if (couponCode) {
+      const claim = await coupons.claimCoupon(t, couponCode, amountBeforeCoupon, regno);
+      if (claim.error) throw Object.assign(new Error(claim.error), { couponError: true });
+      coupon = claim.coupon;
+      couponDiscount = claim.discount;
+      amount = Math.round((amountBeforeCoupon - couponDiscount) * 100) / 100;
+    }
+    const row = await t.queryOne(
       `INSERT INTO dbo.commerza_member_package_requests (
          member_regno, member_login, member_name, member_mobile, member_email,
          purchased_by_regno, purchased_by_login,
@@ -509,6 +533,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          franchise_pincode, franchise_branch, franchise_place, franchise_address,
          direct_member_regno, direct_member_loginid, hsn_code, gst_rate,
          upgrade_from_id, upgrade_credit,
+         coupon_id, coupon_code, coupon_discount,
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
@@ -519,6 +544,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          @frPin, @frBranch, @frPlace, @frAddress,
          @directRegno, @directLogin, @hsn, @gst,
          @upgradeFrom, @upgradeCredit,
+         @couponId, @couponCode, @couponDiscount,
          @status
        ) RETURNING *`,
       {
@@ -540,10 +566,17 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         gst: pkg.gst_rate == null ? DEFAULT_PACKAGE_GST_RATE : Number(pkg.gst_rate),
         upgradeFrom: upgradeFrom ? Number(upgradeFrom.id) : null,
         upgradeCredit,
+        couponId: coupon ? Number(coupon.id) : null,
+        couponCode: coupon ? coupon.code : '',
+        couponDiscount,
         status: paymentMode === 'ewallet' && amount > 0 ? 'paying' : 'pending',
       }
     );
+    if (coupon) await coupons.recordCouponUsage(t, coupon, row, amountBeforeCoupon, couponDiscount);
+    return row;
+    });
   } catch (e) {
+    if (e && e.couponError) return bad(res, `Coupon ${couponCode}: ${e.message}`, { code: 'COUPON_INVALID' });
     if (e && e.code === '23505') {
       const which = String(e.constraint || e.message);
       if (/prime_slot/.test(which)) {
@@ -579,10 +612,12 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         return Number(row.available_fund);
       });
     } catch (e) {
+      await releaseCoupon(reserved.id, 'E-Wallet payment failed');
       await db.exec(DB, 'DELETE FROM dbo.commerza_member_package_requests WHERE id = @id', { id: reserved.id }).catch(() => {});
       throw e;
     }
     if (balanceAfter === null) {
+      await releaseCoupon(reserved.id, 'Insufficient E-Wallet balance');
       await db.exec(DB, 'DELETE FROM dbo.commerza_member_package_requests WHERE id = @id', { id: reserved.id });
       return bad(res, `Insufficient E-Wallet balance. Required: ${money(amount)}. Add funds to your E-Wallet or choose Cash to admin.`, { code: 'INSUFFICIENT_WALLET' });
     }
@@ -593,14 +628,44 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     );
   }
 
+  // 3. E-Wallet: already paid, so the package is approved now (no admin step). If that cannot be done (e.g. the
+  //    Prime slot or franchise pincode was taken meanwhile), the request stays pending for admin as before.
+  let autoApproved = false;
+  let autoNote = '';
+  if (paymentMode === 'ewallet' && reserved.status === 'pending') {
+    try {
+      const out = await approvePendingRequest(Number(reserved.id), { by: 'Auto (E-Wallet payment)' });
+      if (out.done) {
+        reserved = out.done;
+        autoApproved = true;
+        autoNote = `${out.done.invoice_number ? ` Tax invoice ${out.done.invoice_number} issued.` : ''}${out.commissionNote}`;
+      } else {
+        console.warn('[business-packages] E-Wallet auto-approval left for admin', reserved.id, out.error);
+      }
+    } catch (e) {
+      console.error('[business-packages] E-Wallet auto-approval failed', reserved.id, e.message);
+    }
+  }
+
+  const couponPart = couponDiscount > 0 ? ` - coupon ${money(couponDiscount)}` : '';
   const upgradeNote = upgradeFrom
-    ? ` Upgrade from ${upgradeFrom.package_name}: ${money(price)} - ${money(upgradeCredit)} = ${money(amount)}. The new package runs from approval for ${Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0)} days.`
+    ? ` Upgrade from ${upgradeFrom.package_name}: ${money(price)} - ${money(upgradeCredit)}${couponPart} = ${money(amount)}. The new package runs ${autoApproved ? 'from today' : 'from approval'} for ${Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0)} days.`
     : '';
+  const couponNote = couponDiscount > 0 && !upgradeFrom
+    ? ` Coupon ${couponCode} saved you ${money(couponDiscount)}.`
+    : '';
+  let message;
+  if (paymentMode === 'cash') {
+    message = `${pkg.name} (${type.name}) request sent to admin. Pay ${money(amount)} to admin; the package opens in your partner panel once admin approves it.`;
+  } else if (autoApproved) {
+    message = `${pkg.name} (${type.name}) bought with your E-Wallet (${money(amount)}) and activated. It is now active in your partner panel.${autoNote}`;
+  } else {
+    message = `${pkg.name} (${type.name}) bought with your E-Wallet and sent to admin for approval. ${money(amount)} is held and refunded if admin rejects the request.`;
+  }
   res.status(201).json({
     status: 'true',
-    message: (paymentMode === 'cash'
-      ? `${pkg.name} (${type.name}) request sent to admin. Pay ${money(amount)} to admin; the package opens in your partner panel once admin approves it.`
-      : `${pkg.name} (${type.name}) bought with your E-Wallet and sent to admin for approval. ${money(amount)} is held and refunded if admin rejects the request.`) + upgradeNote,
+    autoApproved,
+    message: message + couponNote + upgradeNote,
     request: requestOut(reserved),
     walletBalance: await memberWalletBalance(payerRegno),
   });
@@ -619,6 +684,7 @@ router.post('/api/member/business-packages/:id/cancel', ...memberGuard, asyncHan
   );
   if (!row) return conflict(res, 'Only a request still waiting for admin approval can be cancelled.');
   const refundNote = await refundIfPaid(row, 'cancelled');
+  await releaseCoupon(row.id, 'Cancelled by member');
   res.json({ status: 'true', message: `Request cancelled.${refundNote}`, walletBalance: await memberWalletBalance(regno) });
 }));
 
@@ -970,32 +1036,34 @@ function readCashPayment(body, row) {
   return { values: { mode, amount, referenceNo, paidOn, notes: String(body.notes || '').trim().slice(0, 300) } };
 }
 
-const approveRequest = asyncHandler(async (req, res) => {
-  await ensureSchemas();
-  const id = posId(req.params.id);
+/**
+ * Approves a pending request: opens the package in the member's partner shop, issues the tax invoice and pays the
+ * referral commission. Used by admin (Member Package Requests) and automatically for E-Wallet purchases.
+ * Returns { done, commissionNote } or { error, httpStatus }.
+ */
+async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
+  const fail = (httpStatus, error) => ({ httpStatus, error });
   const row = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_member_package_requests WHERE id = @id', { id });
-  if (!row) return res.status(404).json({ status: 'false', message: 'Request not found' });
-  if (row.status !== 'pending') return conflict(res, `This request is already ${row.status}.`);
+  if (!row) return fail(404, 'Request not found');
+  if (row.status !== 'pending') return fail(409, `This request is already ${row.status}.`);
 
   let pay;
   if (row.payment_mode === 'cash') {
-    const parsed = readCashPayment(req.body || {}, row);
-    if (parsed.error) return bad(res, parsed.error);
+    const parsed = readCashPayment(body, row);
+    if (parsed.error) return fail(400, parsed.error);
     pay = parsed.values;
   } else {
     pay = { mode: 'member_ewallet', amount: Number(row.amount), referenceNo: `EWALLET-REQ-${row.id}`, paidOn: null, notes: '' };
   }
 
   const m = await findMemberByRegno(Number(row.member_regno));
-  if (!m) return bad(res, 'The member account of this request no longer exists.');
-  const by = String(req.user.userName || 'admin').slice(0, 120);
-  const remark = String(req.body?.remark || '').trim().slice(0, 300);
+  if (!m) return fail(400, 'The member account of this request no longer exists.');
   const effectiveDays = Number(row.duration_days || 365) + Number(row.bonus_days || 0);
 
   if (row.area === 'town_franchise') {
     const own = await memberFranchise(Number(row.member_regno));
     const clash = await fval.pincodeClash([row.franchise_pincode], own?.id || 0);
-    if (clash) return conflict(res, `${clash}. Reject this request with a reason.`);
+    if (clash) return fail(409, `${clash}. Reject this request with a reason.`);
   }
 
   let commission = null;
@@ -1138,11 +1206,11 @@ const approveRequest = asyncHandler(async (req, res) => {
     });
   } catch (e) {
     if (e && e.code === '23505' && /prime/.test(String(e.constraint || e.message))) {
-      return conflict(res, 'Another partner already holds this Prime category in this pincode. Reject this request with a reason.');
+      return fail(409, 'Another partner already holds this Prime category in this pincode. Reject this request with a reason.');
     }
     throw e;
   }
-  if (!done) return conflict(res, 'This request was already reviewed.');
+  if (!done) return fail(409, 'This request was already reviewed.');
 
   let commissionNote = '';
   if (commission) {
@@ -1155,6 +1223,18 @@ const approveRequest = asyncHandler(async (req, res) => {
     );
     if (failedRow) commissionNote = ' Some commission payouts need admin attention.';
   }
+  return { done, commissionNote };
+}
+
+const approveRequest = asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const out = await approvePendingRequest(posId(req.params.id), {
+    body: req.body || {},
+    by: String(req.user.userName || 'admin').slice(0, 120),
+    remark: String(req.body?.remark || '').trim().slice(0, 300),
+  });
+  if (out.error) return res.status(out.httpStatus).json({ status: 'false', message: out.error });
+  const { done, commissionNote } = out;
   res.json({
     status: 'true',
     message: `${done.package_name} (${done.business_type}) ${done.upgrade_from_id ? 'upgrade ' : ''}approved for ${done.member_login}.${
@@ -1179,6 +1259,7 @@ const rejectRequest = asyncHandler(async (req, res) => {
   );
   if (!row) return conflict(res, 'Only a pending request can be rejected.');
   const refundNote = await refundIfPaid(row, 'rejected');
+  await releaseCoupon(row.id, 'Rejected by admin');
   res.json({
     status: 'true',
     message: `${row.upgrade_from_id ? 'Upgrade request' : 'Request'} rejected.${refundNote}${row.upgrade_from_id ? ' The current package stays active.' : ''}`,

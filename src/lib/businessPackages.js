@@ -90,6 +90,10 @@ function ensureBusinessPackageSchema() {
       -- Upgrade: the active request it replaces, and the value of that package taken off the price (amount = price - credit).
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS upgrade_from_id INTEGER;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS upgrade_credit NUMERIC(12,2) NOT NULL DEFAULT 0;
+      -- Coupon (commerza_package_coupons) applied at purchase: amount is already after coupon_discount.
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_id INTEGER;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_code VARCHAR(30) NOT NULL DEFAULT '';
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_discount NUMERIC(12,2) NOT NULL DEFAULT 0;
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -153,6 +157,9 @@ function requestOut(row) {
     upgradeFromId: row.upgrade_from_id == null ? 0 : Number(row.upgrade_from_id),
     /** Value of the replaced package taken off the price; amount + upgradeCredit = the package's full value. */
     upgradeCredit: Number(row.upgrade_credit || 0),
+    /** Coupon taken off at purchase; amount is after it (amount + upgradeCredit + couponDiscount = full value). */
+    couponCode: row.coupon_code || '',
+    couponDiscount: Number(row.coupon_discount || 0),
     status: row.status,
     active: isActive(row),
     pmid: row.pmid == null ? 0 : Number(row.pmid),

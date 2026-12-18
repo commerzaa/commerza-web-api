@@ -64,6 +64,9 @@ const ROUTE_ROLES = {
   'GET /api/admin/prime-packages': ['finance'],
   'GET /api/admin/subscriptions': ['finance'],
   'GET /api/admin/offer-purchases': ['finance'],
+  // Package coupons: finance reads them; creating and editing stays with super_admin (src/modules/coupons.js)
+  'GET /api/admin/package-coupons': ['finance'],
+  'GET /api/admin/package-coupon-usages': ['finance'],
   'GET /api/admin/renewals': ['finance'],
   'PATCH /api/admin/subscriptions/:id/review': ['finance'],
   'GET /api/admin/member-package-requests': ['finance'],
