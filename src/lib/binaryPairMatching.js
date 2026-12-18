@@ -5,6 +5,7 @@ const { hasActivePaidPackage } = require('./memberAccount');
 const PAIR_MIN_PACKAGE_AMOUNT = 1000;
 const PAIR_MATCH_RATE = 200;
 const MAX_PAIRS_PER_DAY = 25;
+const MAX_TOTAL_PAIRS_PER_MEMBER = 25;
 
 function normalizeSide(raw) {
   const s = String(raw ?? '').trim().toUpperCase();
@@ -54,6 +55,7 @@ async function loadBinaryChain(buyerRegno) {
       ancestorParentRegno: Number(anc.parentregno || 0),
       ancestorSide: normalizeSide(anc.side) || null,
       childLeg,
+      level: depth + 1,
     });
     currentParent = Number(anc.parentregno || 0);
     childLeg = normalizeSide(anc.side);
@@ -234,7 +236,16 @@ async function processBinaryPairMatching({ source, purchaseId, buyerRegno, packa
             r: hop.ancestorRegno,
             addL: hop.childLeg === 'L' ? 1 : 0,
             addR: hop.childLeg === 'R' ? 1 : 0,
-            memberEntry: JSON.stringify([{ regno, loginid: buyerLogin, side: hop.childLeg, amount }]),
+            memberEntry: JSON.stringify([{
+              regno,
+              loginid: buyerLogin,
+              name: buyerName,
+              parentRegno: buyerParent,
+              side: hop.childLeg,
+              position: hop.childLeg === 'L' ? 'Left' : 'Right',
+              level: hop.level,
+              amount,
+            }]),
           }
         );
       }
@@ -248,28 +259,85 @@ async function processBinaryPairMatching({ source, purchaseId, buyerRegno, packa
 }
 
 /**
- * Runs daily pair matching settlement once per member per date.
- * Combines opening carry-forward + today's pending Left/Right additions, matches 1:1 pairs @ ₹200,
- * carries forward remaining balance to next day, and records one daily row in commerza_binary_pair_history.
+ * Enriches queued downline entries with name, level (depth under ancestorRegno), position (Left/Right), and parent.
  */
-async function runDailyPairSettlement(targetDate = null) {
+async function enrichQueuedMembers(ancestorRegno, rawList) {
+  const list = Array.isArray(rawList) ? rawList : [];
+  if (!list.length) return [];
+  const regnos = [...new Set(list.map((m) => Number(m?.regno || 0)).filter((n) => n > 0))];
+  const infoMap = new Map();
+  if (regnos.length > 0) {
+    const rows = await db.query(
+      'affiliate',
+      `SELECT m.regno, COALESCE(NULLIF(m.loginid, ''), NULLIF(m.username, ''), 'CG' || m.regno::text) AS loginid,
+              TRIM(CONCAT_WS(' ', m.fname, m.lname)) AS name, COALESCE(m.parentregno, 0) AS parentregno, m.side,
+              COALESCE(NULLIF(p.loginid, ''), NULLIF(p.username, ''), CASE WHEN m.parentregno > 0 THEN 'CG' || m.parentregno::text ELSE '' END) AS parent_loginid
+       FROM member_master m
+       LEFT JOIN member_master p ON p.regno = m.parentregno
+       WHERE m.regno = ANY(@ids::bigint[])`,
+      { ids: regnos }
+    ).catch(() => []);
+    for (const r of rows) infoMap.set(Number(r.regno), r);
+  }
+  const out = [];
+  for (const item of list) {
+    const rno = Number(item?.regno || 0);
+    const row = infoMap.get(rno);
+    let level = Number(item?.level || 0);
+    if (!level && rno > 0 && ancestorRegno > 0) {
+      let cur = Number(row?.parentregno || item?.parentRegno || 0);
+      level = 1;
+      for (let d = 0; d < 50 && cur > 0 && cur !== ancestorRegno; d += 1) {
+        const p = await db.queryOne('affiliate', 'SELECT COALESCE(parentregno, 0) AS parentregno FROM member_master WHERE regno = @r LIMIT 1', { r: cur }).catch(() => null);
+        if (!p) break;
+        cur = Number(p.parentregno || 0);
+        level += 1;
+      }
+    }
+    const side = normalizeSide(item?.side || row?.side) || '';
+    out.push({
+      regno: rno,
+      loginid: item?.loginid || row?.loginid || `CG${rno}`,
+      name: item?.name || row?.name || item?.loginid || `CG${rno}`,
+      side,
+      position: item?.position || (side === 'L' ? 'Left' : side === 'R' ? 'Right' : '-'),
+      level: level || 1,
+      parentRegno: Number(item?.parentRegno || row?.parentregno || 0),
+      parentLoginId: item?.parentLoginId || row?.parent_loginid || '',
+      amount: Number(item?.amount || 0),
+    });
+  }
+  return out;
+}
+
+/**
+ * Runs daily pair matching settlement once per member per date (all pending members, or a single targetRegno).
+ * Enforces a lifetime maximum of 25 paid pairs per member; settled pairs are consumed immediately and never carry to next day.
+ */
+async function runDailyPairSettlement(targetDate = null, targetRegno = null, settledBy = '') {
   const dateRow = await db.queryOne(
     'shopping',
     `SELECT COALESCE(@d::date, (NOW() AT TIME ZONE 'Asia/Kolkata')::date)::text AS pair_date`,
     { d: targetDate || null }
   );
   const pairDate = dateRow.pair_date;
+  const singleRegno = Number(targetRegno || 0) > 0 ? Number(targetRegno) : null;
 
   const settled = [];
   const skippedAlreadySettled = [];
 
   await db.tx('shopping', async (t) => {
     const nodes = await t.query(
-      `SELECT regno, loginid, left_carry, right_carry, pending_left, pending_right, pending_members_json
-       FROM dbo.commerza_binary_tree_nodes
-       WHERE pending_left > 0 OR pending_right > 0
-       ORDER BY regno ASC
-       FOR UPDATE`
+      `SELECT n.regno, n.loginid, n.member_name, n.parent_regno, n.left_carry, n.right_carry,
+              n.pending_left, n.pending_right, n.pending_members_json, n.total_pairs_matched,
+              p.loginid AS parent_loginid, p.member_name AS parent_name
+       FROM dbo.commerza_binary_tree_nodes n
+       LEFT JOIN dbo.commerza_binary_tree_nodes p ON p.regno = n.parent_regno
+       WHERE (n.pending_left > 0 OR n.pending_right > 0)
+         AND (@targetRegno::bigint IS NULL OR n.regno = @targetRegno::bigint)
+       ORDER BY n.regno ASC
+       FOR UPDATE OF n`,
+      { targetRegno: singleRegno }
     );
 
     for (const node of nodes) {
@@ -292,14 +360,17 @@ async function runDailyPairSettlement(targetDate = null) {
       const totalLeft = openingLeft + addedLeft;
       const totalRight = openingRight + addedRight;
       const rawPairs = Math.min(totalLeft, totalRight);
-      const pairsMatched = Math.min(rawPairs, MAX_PAIRS_PER_DAY);
+      const alreadyMatched = Number(node.total_pairs_matched || 0);
+      const remainingCap = Math.max(0, MAX_TOTAL_PAIRS_PER_MEMBER - alreadyMatched);
+      const pairsMatched = Math.min(rawPairs, remainingCap);
       const flushedPairs = Math.max(0, rawPairs - pairsMatched);
       const closingLeft = totalLeft - rawPairs;
       const closingRight = totalRight - rawPairs;
       const pairIncome = Math.round(pairsMatched * PAIR_MATCH_RATE * 100) / 100;
-      const pairedMembers = Array.isArray(node.pending_members_json) ? node.pending_members_json : [];
+      const pairedMembers = await enrichQueuedMembers(regno, node.pending_members_json);
       const pkgCheck = pairsMatched > 0 ? await hasActivePaidPackage(regno) : { eligible: true };
       const redirectedToAdmin = pairsMatched > 0 && pairIncome > 0 && !pkgCheck.eligible;
+      const capReachedFlush = rawPairs > 0 && pairsMatched === 0;
 
       await t.exec(
         `UPDATE dbo.commerza_binary_tree_nodes
@@ -329,10 +400,12 @@ async function runDailyPairSettlement(targetDate = null) {
 
       const status = redirectedToAdmin ? 'admin_redirected' : (pairsMatched > 0 ? 'credited' : 'no_pair');
       const note = redirectedToAdmin
-        ? `Free member ${node.loginid || `CG${regno}`} (no active package) — ${pairsMatched} pair(s) (₹${pairIncome}) redirected to Company (CG100001); Carry L:${closingLeft} R:${closingRight}`
-        : pairsMatched > 0
-          ? `Daily settlement (${pairDate}): ${pairsMatched} pair(s) @ ₹${PAIR_MATCH_RATE}${flushedPairs ? ` (${flushedPairs} flushed >25 cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
-          : `Daily settlement (${pairDate}): No pair match; Carry L:${closingLeft} R:${closingRight}`;
+        ? `Free member ${node.loginid || `CG${regno}`} (no active package) — ${pairsMatched} pair(s) (₹${pairIncome}) redirected to Company (CG100001)${flushedPairs ? ` (${flushedPairs} flushed >25 total cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
+        : capReachedFlush
+          ? `25 total pair cap reached (${alreadyMatched}/25 already paid) — ${flushedPairs} pair(s) flushed; Carry L:${closingLeft} R:${closingRight}`
+          : pairsMatched > 0
+            ? `Settled (${pairDate}): ${pairsMatched} pair(s) @ ₹${PAIR_MATCH_RATE} (Total ${alreadyMatched + pairsMatched}/25)${flushedPairs ? ` (${flushedPairs} flushed >25 total cap)` : ''}; Carry L:${closingLeft} R:${closingRight}`
+            : `Settled (${pairDate}): No pair match; Carry L:${closingLeft} R:${closingRight}`;
 
       const dateKey = Number(String(pairDate).replace(/-/g, '')) || 0;
       await t.exec(
@@ -366,6 +439,44 @@ async function runDailyPairSettlement(targetDate = null) {
           note,
         }
       );
+
+      if (rawPairs > 0) {
+        const payoutTarget = redirectedToAdmin ? 'admin_cg100001' : (pairsMatched > 0 ? 'member_wallet' : 'cap_flushed');
+        await t.exec(
+          `INSERT INTO dbo.commerza_binary_pair_settlements
+             (settlement_date, member_regno, member_loginid, member_name,
+              parent_regno, parent_loginid, parent_name, matched_members_json,
+              pairs_matched, flushed_pairs, total_pairs_after, pair_rate, pair_amount,
+              payout_target, recipient_regno, recipient_loginid, recipient_name, remark, settled_by)
+           VALUES
+             (@d::date, @r, @loginid, @memberName,
+              @parentRegno, @parentLoginId, @parentName, @matchedMembers::jsonb,
+              @pairs, @flushed, @totalAfter, @rate, @income,
+              @target, @recRegno, @recLogin, @recName, @note, @settledBy)
+           ON CONFLICT (member_regno, settlement_date) DO NOTHING`,
+          {
+            d: pairDate,
+            r: regno,
+            loginid: node.loginid || `CG${regno}`,
+            memberName: node.member_name || node.loginid || `CG${regno}`,
+            parentRegno: Number(node.parent_regno || 0),
+            parentLoginId: node.parent_loginid || (node.parent_regno ? `CG${node.parent_regno}` : ''),
+            parentName: node.parent_name || '',
+            matchedMembers: JSON.stringify(pairedMembers),
+            pairs: pairsMatched,
+            flushed: flushedPairs,
+            totalAfter: alreadyMatched + pairsMatched,
+            rate: PAIR_MATCH_RATE,
+            income: pairIncome,
+            target: payoutTarget,
+            recRegno: redirectedToAdmin ? 100001 : (pairsMatched > 0 ? regno : 0),
+            recLogin: redirectedToAdmin ? 'CG100001' : (pairsMatched > 0 ? (node.loginid || `CG${regno}`) : ''),
+            recName: redirectedToAdmin ? 'Root Founder (Company)' : (pairsMatched > 0 ? (node.member_name || node.loginid || '') : ''),
+            note,
+            settledBy: String(settledBy || '').slice(0, 120),
+          }
+        );
+      }
 
       settled.push({
         regno,
@@ -402,6 +513,8 @@ module.exports = {
   PAIR_MIN_PACKAGE_AMOUNT,
   PAIR_MATCH_RATE,
   MAX_PAIRS_PER_DAY,
+  MAX_TOTAL_PAIRS_PER_MEMBER,
+  enrichQueuedMembers,
   processBinaryPairMatching,
   runDailyPairSettlement,
 };

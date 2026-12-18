@@ -31,7 +31,7 @@ const { resolveMenuKeys } = require('../lib/partnerMenus');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission, getPackageCommissionBreakdown } = require('../lib/referralCommission');
-const { runDailyPairSettlement } = require('../lib/binaryPairMatching');
+const { runDailyPairSettlement, enrichQueuedMembers } = require('../lib/binaryPairMatching');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const P = require('../lib/primeMeetings');
 const companyInvoice = require('../lib/companyInvoice');
@@ -1397,7 +1397,7 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
   }
   const histWhereSql = histWhere.join(' AND ');
 
-  const [summaryRow, adminRedirIncome, nodeCount, nodes, histCount, history, pendingNodes] = await Promise.all([
+  const [summaryRow, adminRedirIncome, nodeCount, nodes, histCount, history, pendingNodes, settCount, settlements] = await Promise.all([
     db.queryOne(
       DB,
       `SELECT COUNT(*)::int AS total_nodes,
@@ -1435,11 +1435,38 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
     ),
     db.query(
       DB,
-      `SELECT regno, loginid, member_name, package_name, left_carry, right_carry, pending_left, pending_right, pending_members_json
-       FROM dbo.commerza_binary_tree_nodes
-       WHERE pending_left > 0 OR pending_right > 0
-       ORDER BY regno ASC
+      `SELECT n.regno, n.loginid, n.member_name, n.package_name, n.parent_regno,
+              n.left_carry, n.right_carry, n.pending_left, n.pending_right, n.pending_members_json,
+              n.total_pairs_matched, p.loginid AS parent_loginid, p.member_name AS parent_name
+       FROM dbo.commerza_binary_tree_nodes n
+       LEFT JOIN dbo.commerza_binary_tree_nodes p ON p.regno = n.parent_regno
+       WHERE n.pending_left > 0 OR n.pending_right > 0
+       ORDER BY n.regno ASC
        LIMIT 200`
+    ),
+    db.scalar(
+      DB,
+      `SELECT COUNT(*)::int FROM dbo.commerza_binary_pair_settlements s
+       WHERE (@regno::bigint IS NULL OR s.member_regno = @regno::bigint)
+         AND (@like::text = '' OR s.member_loginid ILIKE @like OR s.member_name ILIKE @like OR s.parent_loginid ILIKE @like OR s.remark ILIKE @like)
+         AND (@st::text = ''
+              OR (@st = 'credited' AND s.payout_target = 'member_wallet')
+              OR (@st = 'admin_redirected' AND s.payout_target = 'admin_cg100001')
+              OR (@st = 'cap_flushed' AND s.payout_target = 'cap_flushed'))`,
+      { regno: regnoFilter || null, like: search ? `%${search}%` : '', st: status || '' }
+    ),
+    db.query(
+      DB,
+      `SELECT s.* FROM dbo.commerza_binary_pair_settlements s
+       WHERE (@regno::bigint IS NULL OR s.member_regno = @regno::bigint)
+         AND (@like::text = '' OR s.member_loginid ILIKE @like OR s.member_name ILIKE @like OR s.parent_loginid ILIKE @like OR s.remark ILIKE @like)
+         AND (@st::text = ''
+              OR (@st = 'credited' AND s.payout_target = 'member_wallet')
+              OR (@st = 'admin_redirected' AND s.payout_target = 'admin_cg100001')
+              OR (@st = 'cap_flushed' AND s.payout_target = 'cap_flushed'))
+       ORDER BY s.settlement_date DESC, s.id DESC
+       LIMIT @limit OFFSET @offset`,
+      { regno: regnoFilter || null, like: search ? `%${search}%` : '', st: status || '', limit, offset }
     ),
   ]);
 
@@ -1450,21 +1477,34 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
       const addedLeft = Number(n.pending_left || 0);
       const addedRight = Number(n.pending_right || 0);
       const rawPairs = Math.min(openingLeft + addedLeft, openingRight + addedRight);
-      const estimatedPairs = Math.min(rawPairs, 25);
+      const totalPairsMatched = Number(n.total_pairs_matched || 0);
+      const remainingCap = Math.max(0, 25 - totalPairsMatched);
+      const estimatedPairs = Math.min(rawPairs, remainingCap);
+      const flushedPairs = Math.max(0, rawPairs - estimatedPairs);
       const estimatedIncome = Math.round(estimatedPairs * 200 * 100) / 100;
-      const pkgCheck = estimatedPairs > 0 ? await hasActivePaidPackage(Number(n.regno)) : { eligible: true };
+      const [pkgCheck, pairedMembers] = await Promise.all([
+        estimatedPairs > 0 ? hasActivePaidPackage(Number(n.regno)) : Promise.resolve({ eligible: true }),
+        rawPairs > 0 ? enrichQueuedMembers(Number(n.regno), n.pending_members_json) : Promise.resolve([]),
+      ]);
       return {
         regno: Number(n.regno),
         loginid: n.loginid || '',
         memberName: n.member_name || '',
+        parentRegno: Number(n.parent_regno || 0),
+        parentLoginId: n.parent_loginid || (n.parent_regno ? `CG${n.parent_regno}` : ''),
+        parentName: n.parent_name || '',
         packageName: n.package_name || '',
         openingLeft,
         openingRight,
         addedLeft,
         addedRight,
+        totalPairsMatched,
+        remainingCap,
         estimatedPairs,
+        flushedPairs,
         estimatedIncome,
         hasActivePackage: pkgCheck.eligible,
+        pairedMembers,
       };
     })
   );
@@ -1533,18 +1573,44 @@ router.get('/api/admin/binary-pair-report', ...adminGuard, asyncHandler(async (r
       createdAt: h.created_at,
     })),
     historyPagination: buildPagination(page, limit, Number(histCount || 0)),
+    settlements: settlements.map((s) => ({
+      id: Number(s.id),
+      settlementDate: s.settlement_date,
+      memberRegno: Number(s.member_regno),
+      memberLoginId: s.member_loginid || '',
+      memberName: s.member_name || '',
+      parentRegno: Number(s.parent_regno || 0),
+      parentLoginId: s.parent_loginid || '',
+      parentName: s.parent_name || '',
+      matchedMembers: Array.isArray(s.matched_members_json) ? s.matched_members_json : [],
+      pairsMatched: Number(s.pairs_matched || 0),
+      flushedPairs: Number(s.flushed_pairs || 0),
+      totalPairsAfter: Number(s.total_pairs_after || 0),
+      pairRate: Number(s.pair_rate || 200),
+      pairAmount: Number(s.pair_amount || 0),
+      payoutTarget: s.payout_target,
+      recipientLoginId: s.recipient_loginid || '',
+      recipientName: s.recipient_name || '',
+      remark: s.remark || '',
+      settledBy: s.settled_by || '',
+      createdAt: s.created_at,
+    })),
+    settlementsPagination: buildPagination(page, limit, Number(settCount || 0)),
   });
 }));
 
 router.post('/api/admin/binary-pair-settle', ...adminGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();
-  const targetDate = req.body?.pairDate ? String(req.body.pairDate).trim() : null;
-  const result = await runDailyPairSettlement(targetDate);
+  const rawDate = req.body?.date || req.body?.pairDate;
+  const targetDate = rawDate ? String(rawDate).trim() : null;
+  const targetRegno = posId(req.body?.regno) || null;
+  const settledBy = String(req.admin?.email || req.user?.email || 'admin').trim();
+  const result = await runDailyPairSettlement(targetDate, targetRegno, settledBy);
   res.json({
     status: 'true',
     message: result.settledCount
-      ? `Daily pair settlement (${result.pairDate}) completed: ${result.totalPairsMatched} pair(s) matched (₹${result.totalPairIncome}).`
-      : `No unsettled Left/Right pairs for ${result.pairDate}${result.skippedCount ? ` (${result.skippedCount} already settled today)` : ''}.`,
+      ? `Pair settlement (${result.pairDate}) completed for ${result.settledCount} member(s): ${result.totalPairsMatched} pair(s) matched (₹${result.totalPairIncome}).`
+      : `No unsettled Left/Right pairs for ${result.pairDate}${result.skippedCount ? ` (${result.skippedCount} already settled on this date)` : ''}.`,
     ...result,
   });
 }));

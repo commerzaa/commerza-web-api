@@ -622,6 +622,34 @@ async function _runEnsureCommerzaSchema() {
     CREATE INDEX IF NOT EXISTS idx_binary_pair_history_regno_date
       ON dbo.commerza_binary_pair_history (regno, pair_date DESC, id DESC);
 
+    CREATE TABLE IF NOT EXISTS dbo.commerza_binary_pair_settlements (
+      id BIGSERIAL PRIMARY KEY,
+      settlement_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      member_regno BIGINT NOT NULL,
+      member_loginid VARCHAR(60) NOT NULL DEFAULT '',
+      member_name VARCHAR(150) NOT NULL DEFAULT '',
+      parent_regno BIGINT NOT NULL DEFAULT 0,
+      parent_loginid VARCHAR(60) NOT NULL DEFAULT '',
+      parent_name VARCHAR(150) NOT NULL DEFAULT '',
+      matched_members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      pairs_matched INTEGER NOT NULL DEFAULT 0,
+      flushed_pairs INTEGER NOT NULL DEFAULT 0,
+      total_pairs_after INTEGER NOT NULL DEFAULT 0,
+      pair_rate NUMERIC(12,2) NOT NULL DEFAULT 200,
+      pair_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      payout_target VARCHAR(30) NOT NULL DEFAULT 'member_wallet',
+      recipient_regno BIGINT NOT NULL DEFAULT 0,
+      recipient_loginid VARCHAR(60) NOT NULL DEFAULT '',
+      recipient_name VARCHAR(150) NOT NULL DEFAULT '',
+      remark VARCHAR(350) NOT NULL DEFAULT '',
+      settled_by VARCHAR(120) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_binary_pair_settlements_member_date
+      ON dbo.commerza_binary_pair_settlements (member_regno, settlement_date);
+    CREATE INDEX IF NOT EXISTS idx_binary_pair_settlements_date_id
+      ON dbo.commerza_binary_pair_settlements (settlement_date DESC, id DESC);
+
     -- Package / business types: the Package Plans tabs (backoffice) and the signup pills (partners website).
     -- area says which package table holds a type's plans; types added by admins are always 'partner'
     -- (commerza_packages.package_type = name). System rows are referenced by name in code, so they cannot be renamed.
