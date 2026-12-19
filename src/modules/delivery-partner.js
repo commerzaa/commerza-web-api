@@ -1573,6 +1573,7 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
   const row = await db.queryOne(
     DB,
     `SELECT o.id, o.order_number, o.fulfillment_status, o.delivery_method, o.assigned_at, o.updated_at,
+    o.delivery_otp,
     o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
     pm.companyname AS shop_name, pm.address AS shop_address,
     sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
@@ -1605,6 +1606,9 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
       orderNumber: row.order_number,
       fulfillmentStatus: row.fulfillment_status,
       deliveryMethod: row.delivery_method,
+      deliveryOtp: (row.delivery_otp && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
+        ? String(row.delivery_otp)
+        : null,
       assignedAt: row.assigned_at,
       updatedAt: row.updated_at,
       shop: {
