@@ -1044,7 +1044,7 @@ router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => 
   if (candidates.length > 0 && activated.length === 0) {
     return res.status(401).json({
       status: 'false',
-      message: 'Invalid password. If you have not set a shop password yet, try your Member password or use Register Shop.',
+      message: 'Invalid password. If you have not set a shop password yet, try your Member password or use Activate Shop.',
     });
   }
   return res.status(401).json({ status: 'false', message: 'Invalid credentials' });
@@ -2015,7 +2015,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const b = req.body || {};
   const panno = String(b.panno || '').trim().toUpperCase();
-  const passportNo = String(b.kycidnumber || '').trim().toUpperCase();
   const dob = b.dob ? String(b.dob).slice(0, 10) : null;
   const accountholdername = String(b.accountholdername || '').trim();
   const accountno = String(b.accountno || '').trim();
@@ -2023,13 +2022,11 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
   const bankname = String(b.bankname || '').trim();
   const branchname = String(b.branchname || '').trim();
   const photoimage = String(b.photoimage || '').trim();
-  const fruntimg = String(b.fruntimg || '').trim();
-  const backimg = String(b.backimg || '').trim();
   const pancardimg = String(b.pancardimg || '').trim();
   const bankimg = String(b.bankimg || '').trim();
 
-  if (!panno || !passportNo) {
-    return res.status(400).json({ status: 'false', message: 'PAN Number and Passport Number are required.' });
+  if (!panno) {
+    return res.status(400).json({ status: 'false', message: 'PAN Number is required.' });
   }
 
   const mm = await findLinkedMemberForPartner(pmid);
@@ -2039,8 +2036,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       'affiliate',
       `UPDATE dbo.member_master
        SET panno = @panno,
-           kycidtype = 'Passport',
-           kycidnumber = @passportNo,
            dob = COALESCE(@dob::date, dob),
            address = COALESCE(NULLIF(@addr, ''), address),
            cityname = COALESCE(NULLIF(@city, ''), cityname),
@@ -2050,7 +2045,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
        WHERE regno = @regno`,
       {
         panno,
-        passportNo,
         dob,
         addr: String(b.address || '').trim(),
         city: String(b.cityname || '').trim(),
@@ -2065,9 +2059,7 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       await db.exec(
         'affiliate',
         `UPDATE dbo.tbl_member_kyc_details
-         SET idfruntimgtype = 2,
-             idfruntimgno = @passportNo,
-             pcidtype = 1,
+         SET pcidtype = 1,
              pcidno = @panno,
              dob = COALESCE(@dob::date, dob),
              accountholdername = @accountholdername,
@@ -2076,8 +2068,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
              bankname = @bankname,
              branchname = @branchname,
              photoimage = COALESCE(NULLIF(@photoimage, ''), photoimage),
-             fruntimg = COALESCE(NULLIF(@fruntimg, ''), fruntimg),
-             backimg = COALESCE(NULLIF(@backimg, ''), backimg),
              pancardimg = COALESCE(NULLIF(@pancardimg, ''), pancardimg),
              bankimg = COALESCE(NULLIF(@bankimg, ''), bankimg),
              photostatus = 0,
@@ -2090,7 +2080,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
          WHERE regno = @regno`,
         {
           regno,
-          passportNo,
           panno,
           dob,
           accountholdername,
@@ -2099,8 +2088,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
           bankname,
           branchname,
           photoimage,
-          fruntimg,
-          backimg,
           pancardimg,
           bankimg,
         }
@@ -2110,13 +2097,12 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       await db.exec(
         'affiliate',
         `INSERT INTO dbo.tbl_member_kyc_details
-           (mkdid, regno, idfruntimgtype, idfruntimgno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, fruntimg, backimg, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
+           (mkdid, regno, pcidtype, pcidno, dob, accountholdername, accountno, ifsccode, bankname, branchname, photoimage, pancardimg, bankimg, photostatus, idfruntimgstatus, panstatus, bankstatus, allstatus, idfruntimgremark, createdate, updateddate)
          VALUES
-           (@mkdid, @regno, 2, @passportNo, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @fruntimg, @backimg, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,
+           (@mkdid, @regno, 1, @panno, @dob::date, @accountholdername, @accountno, @ifsccode, @bankname, @branchname, @photoimage, @pancardimg, @bankimg, 0, 0, 0, 0, 0, 'Submitted via Partner Portal - awaiting Admin approval', NOW(), NOW())`,
         {
           mkdid: Number(nextMkd || 1),
           regno,
-          passportNo,
           panno,
           dob,
           accountholdername,
@@ -2125,8 +2111,6 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
           bankname,
           branchname,
           photoimage,
-          fruntimg,
-          backimg,
           pancardimg,
           bankimg,
         }
