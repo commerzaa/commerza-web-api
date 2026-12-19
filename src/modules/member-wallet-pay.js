@@ -38,7 +38,7 @@ function parseMemberQrKey(raw) {
   if (!trimmed) return null;
 
   const signedRegno = verifyReferralCode(trimmed);
-  if (signedRegno) return { regno: signedRegno };
+  if (signedRegno) return { regno: signedRegno, preferMember: true };
 
   if (trimmed.startsWith('{')) {
     try {
@@ -46,8 +46,9 @@ function parseMemberQrKey(raw) {
       if (decoded && typeof decoded === 'object') {
         const shopCode = clean(decoded.shopCode || decoded.loginId || decoded.memberId);
         const pmid = Number(decoded.pmid || 0);
-        if (shopCode) return { id: shopCode, pmid: pmid > 0 ? pmid : null };
-        if (pmid > 0) return { pmid };
+        const isShop = decoded.type === 'shop_cashback' || pmid > 0;
+        if (shopCode) return { id: shopCode, pmid: pmid > 0 ? pmid : null, preferPartner: isShop };
+        if (pmid > 0) return { pmid, preferPartner: true };
       }
     } catch {
       // fall through
@@ -55,16 +56,21 @@ function parseMemberQrKey(raw) {
   }
 
   const lower = trimmed.toLowerCase();
-  if (lower.startsWith('member:') || lower.startsWith('shop:')) {
+  if (lower.startsWith('member:')) {
     const val = trimmed.slice(trimmed.indexOf(':') + 1).trim();
     if (!val) return null;
-    return /^\d+$/.test(val) ? { regno: Number(val), pmid: Number(val) } : { id: val };
+    return /^\d+$/.test(val) ? { regno: Number(val), preferMember: true } : { id: val, preferMember: true };
+  }
+  if (lower.startsWith('shop:')) {
+    const val = trimmed.slice(trimmed.indexOf(':') + 1).trim();
+    if (!val) return null;
+    return /^\d+$/.test(val) ? { regno: Number(val), pmid: Number(val), preferPartner: true } : { id: val, preferPartner: true };
   }
 
   if (trimmed.includes('|')) {
     const first = clean(trimmed.split('|')[0]);
     if (first) {
-      return /^\d+$/.test(first) ? { regno: Number(first), pmid: Number(first) } : { id: first };
+      return /^\d+$/.test(first) ? { regno: Number(first), pmid: Number(first), preferPartner: true } : { id: first, preferPartner: true };
     }
   }
 
@@ -80,12 +86,12 @@ function parseMemberQrKey(raw) {
     const qrDetailsIdx = segs.findIndex((s) => s.toLowerCase() === 'details');
     if (qrDetailsIdx >= 0 && segs[qrDetailsIdx + 1]) {
       const val = decodeURIComponent(segs[qrDetailsIdx + 1]).trim();
-      return /^\d+$/.test(val) ? { regno: Number(val) } : { id: val };
+      return /^\d+$/.test(val) ? { regno: Number(val), preferMember: true } : { id: val, preferMember: true };
     }
     const signupIdx = segs.findIndex((s) => s.toLowerCase() === 'signup');
     if (signupIdx >= 0 && segs[signupIdx + 1]) {
       const val = decodeURIComponent(segs[signupIdx + 1]).trim();
-      return /^\d+$/.test(val) ? { regno: Number(val) } : { id: val };
+      return /^\d+$/.test(val) ? { regno: Number(val), preferMember: true } : { id: val, preferMember: true };
     }
   }
 
@@ -169,8 +175,22 @@ async function resolveActiveMemberOrPartner(rawCode) {
 
   if (!member && !partner) return null;
 
-  // A QR with a partner ID is a merchant payment even when that merchant also
-  // has a matching member account. Keep partner income separate from member wallets.
+  // Explicit Member QR (CMZ-M-..., member:..., /api/member-qr/details/...) always
+  // credits the Member's Income Wallet even if that person also owns a Partner shop.
+  if (key.preferMember && member) {
+    return {
+      targetType: 'member',
+      id: Number(member.regno),
+      pmid: null,
+      loginId: member.loginid || '',
+      username: member.username || '',
+      name: member.full_name || member.username || member.loginid || `Member #${member.regno}`,
+      mobile: member.mobile || '',
+      email: member.emailid || '',
+    };
+  }
+
+  // A QR with a partner ID (shop_cashback, shop:..., pmid) is a merchant payment.
   if (partner) {
     return {
       targetType: 'partner',
@@ -508,6 +528,46 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
     }
     throw creditErr;
   }
+}));
+
+router.get('/api/storefront/member-pay/history', ...customerGuard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const clid = customerClid(req);
+  if (!Number.isInteger(clid) || clid <= 0) {
+    return res.status(401).json({ status: 'false', message: 'Customer sign-in required.' });
+  }
+  const payerWallet = await getPayerWallet(req, clid);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+
+  if (payerWallet.type === 'member_income' && payerWallet.regno > 0) {
+    const rows = await db.query(
+      'affiliate',
+      `SELECT processid AS id, processdate AS date, crdrtype AS direction,
+              COALESCE(cr_amount, 0)::numeric(18,2) AS credit,
+              COALESCE(dr_amount, 0)::numeric(18,2) AS debit,
+              old_bal AS "oldBalance", balance, remarks, traceno AS "transactionId"
+       FROM dbo.money_statements
+       WHERE regno = @regno AND traceno LIKE 'MPAY-%'
+       ORDER BY processid DESC
+       LIMIT @limit`,
+      { regno: payerWallet.regno, limit }
+    );
+    return res.json({ status: 'true', walletType: payerWallet.type, balance: payerWallet.balance, history: rows });
+  }
+
+  const rows = await db.query(
+    'shopping',
+    `SELECT tcwsid AS id, processdate AS date, crdrtype AS direction,
+            COALESCE(cramt, 0)::numeric(18,2) AS credit,
+            COALESCE(dramt, 0)::numeric(18,2) AS debit,
+            old_balance AS "oldBalance", balance, remarks, traceno AS "transactionId"
+     FROM dbo.tbl_customerwallet_statements
+     WHERE clid = @clid AND traceno LIKE 'MPAY-%'
+     ORDER BY tcwsid DESC
+     LIMIT @limit`,
+    { clid, limit }
+  );
+  return res.json({ status: 'true', walletType: payerWallet.type, balance: payerWallet.balance, history: rows });
 }));
 
 module.exports = router;
