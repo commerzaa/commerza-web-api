@@ -588,7 +588,14 @@ async function loadCustomer(q, clid) {
 router.post('/api/CustomerProfile', customerAuth, asyncHandler(async (req, res) => {
   const customer = await loadCustomer(shop, clidOf(req));
   if (!customer || customer.active !== 1) return fail(res, 'Account not found or inactive. Please sign in again.', 401);
-  customer.wallet_balance = await customerWalletBalance(customer.clid);
+  const linkedMemberRegno = memberPlidOf(req) || Number(customer.member_regno || 0);
+  const custBal = await customerWalletBalance(customer.clid);
+  const incomeBal = linkedMemberRegno > 0
+    ? Number(await db.scalar('affiliate',
+      'SELECT COALESCE(availablecommissionwallet, 0) FROM dbo.member_performance WHERE regno = @regno LIMIT 1',
+      { regno: linkedMemberRegno }) || 0)
+    : 0;
+  customer.wallet_balance = linkedMemberRegno > 0 ? incomeBal : custBal;
   return res.json({ status: 'true', message: 'success', user: customerResponse(customer).user });
 }));
 
@@ -632,6 +639,7 @@ router.post('/api/CustomerCashback', customerAuth, asyncHandler(async (req, res)
       'SELECT COALESCE(availablecommissionwallet, 0) FROM dbo.member_performance WHERE regno = @regno LIMIT 1',
       { regno: linkedMemberRegno }) || 0)
     : 0;
+  const isMember = linkedMemberRegno > 0;
   res.json({
     status: 'true',
     cashback: {
@@ -639,6 +647,8 @@ router.post('/api/CustomerCashback', customerAuth, asyncHandler(async (req, res)
       credited: Number((Number(bills?.credited || 0) + Number(shopBills?.credited || 0)).toFixed(2)),
       walletBalance: Number(walletBalance || 0),
       incomeWalletBalance,
+      isMember,
+      activeWalletBalance: isMember ? incomeWalletBalance : Number(walletBalance || 0),
     },
   });
 }));
