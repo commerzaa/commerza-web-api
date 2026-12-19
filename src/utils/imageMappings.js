@@ -59,7 +59,7 @@ const PRODUCT_IMAGE_RULES = [
   { match: /skin|moisturizer|lotion|cream|kajal|face|mask|serum|soap|lip balm/i, image: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?auto=format&fit=crop&w=600&q=80' },
   { match: /top|dress|shirt|kurti|saree|western|t-shirt|pant|jeans/i, image: 'https://images.unsplash.com/photo-1434389677669-e08b4cac3105?auto=format&fit=crop&w=600&q=80' },
   { match: /bag|handbag|backpack|wallet/i, image: 'https://images.unsplash.com/photo-1584917865442-de89df76afd3?auto=format&fit=crop&w=600&q=80' },
-  { match: /shoe|footwear|sneaker|sandal/i, image: 'https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=600&q=80' },
+  { match: /shoe|foot\s*wear|sneaker|sandal/i, image: 'https://images.unsplash.com/photo-1542291026-7eec264c27ff?auto=format&fit=crop&w=600&q=80' },
   { match: /watch|smartwatch/i, image: 'https://images.unsplash.com/photo-1524805444758-089113d48a6d?auto=format&fit=crop&w=600&q=80' },
   { match: /jaggery|sugar|honey/i, image: 'https://images.unsplash.com/photo-1587049352846-4a222e784d38?auto=format&fit=crop&w=600&q=80' },
   { match: /oil|ghee|butter/i, image: 'https://images.unsplash.com/photo-1474979266404-7eaacbcd87c5?auto=format&fit=crop&w=600&q=80' },

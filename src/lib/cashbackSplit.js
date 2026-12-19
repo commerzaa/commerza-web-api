@@ -27,20 +27,29 @@ function deductAdminAndTds(grossAmount) {
   return { gross, adminCharge, tdsAmount, net };
 }
 
-function calculateClusterOfferSplit(totalCp) {
+function grossPayout(grossAmount) {
+  const gross = round2(Math.max(0, Number(grossAmount || 0)));
+  return { gross, adminCharge: 0, tdsAmount: 0, net: gross };
+}
+
+function calculateClusterOfferSplit(totalCp, { deductCharges = true } = {}) {
   const total = round2(Math.max(0, Number(totalCp || 0)));
-  const self = deductAdminAndTds(total * 0.50);
-  const direct = deductAdminAndTds(total * 0.20);
-  const generationPool = round2(total * 0.20);
-  const baseAdminPool = round2(total * 0.10);
+  const totalPaise = Math.round(total * 100);
+  const selfGross = Math.floor(totalPaise * 0.50) / 100;
+  const directGross = Math.floor(totalPaise * 0.20) / 100;
+  const generationPool = Math.floor(totalPaise * 0.20) / 100;
+  const baseAdminPool = (totalPaise - Math.round((selfGross + directGross + generationPool) * 100)) / 100;
+  const payout = deductCharges ? deductAdminAndTds : grossPayout;
+  const self = payout(selfGross);
+  const direct = payout(directGross);
 
   return {
     totalCp: total,
     selfPercent: 50,
     selfGross: self.gross,
-    adminChargePercent: 5,
+    adminChargePercent: deductCharges ? 5 : 0,
     adminCharge: self.adminCharge,
-    tdsPercent: 5,
+    tdsPercent: deductCharges ? 5 : 0,
     tdsAmount: self.tdsAmount,
     selfNet: self.net,
     directPercent: 20,
@@ -102,16 +111,22 @@ async function creditMemberIncomeWallet(tAff, { regno, loginid, gross, adminChar
   return { oldBal, newBal };
 }
 
-async function insertMoneyStatement(tAff, { regno, crAmount, adminCharge = 0, tds = 0, oldBal, balance, remarks, refNo }) {
+async function insertMoneyStatement(tAff, {
+  regno, crAmount, adminCharge = 0, tds = 0, oldBal, balance, remarks, refNo,
+  typeId = 0, transactionType = 2,
+}) {
   await tAff.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
   const nextRow = await tAff.queryOne('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
   const pid = Number(nextRow?.pid || 1);
   await tAff.exec(
     `INSERT INTO dbo.money_statements
-       (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, status, traceno, old_bal, balance, transactiontype, tds, admincharges, referencenumber)
+       (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, typeid, status, traceno, old_bal, balance, transactiontype, tds, admincharges, referencenumber)
      VALUES
-       (@pid, @regno, NOW(), 'Cr', @crAmount, 0, @remarks, 'Commission', true, @refNo, @oldBal, @balance, 2, @tds, @adminCharge, @refNo)`,
-    { pid, regno, crAmount, remarks, refNo: String(refNo || '').slice(0, 100), oldBal, balance, tds, adminCharge }
+       (@pid, @regno, NOW(), 'Cr', @crAmount, 0, @remarks, 'Commission', @typeId, true, @refNo, @oldBal, @balance, @transactionType, @tds, @adminCharge, @refNo)`,
+    {
+      pid, regno, crAmount, remarks, refNo: String(refNo || '').slice(0, 100), oldBal, balance,
+      tds, adminCharge, typeId: Number(typeId || 0), transactionType: Number(transactionType || 2),
+    }
   );
   return pid;
 }
@@ -184,7 +199,8 @@ async function creditCustomerWallet(tShop, { clid, loginid, amount, remark, trac
  *   - Any unallocated Direct Referral (20%) or unused Generation levels go to Admin Pool.
  */
 async function applyAffiliateCashbackSplit(opts) {
-  const split = calculateClusterOfferSplit(opts.totalCp);
+  const deductCharges = opts.deductCharges !== false;
+  const split = calculateClusterOfferSplit(opts.totalCp, { deductCharges });
   const selfRegno = Number(opts.selfMemberRegno || 0);
   const directRegno = Number(opts.directReferrerRegno ?? (opts.startAtSelf ? opts.generationStartRegno : 0));
   const orderNo = String(opts.orderNo || '');
@@ -195,7 +211,7 @@ async function applyAffiliateCashbackSplit(opts) {
   let unallocatedDirectToAdmin = split.directGross;
   let unallocatedGenToAdmin = split.generationPool;
 
-  await db.tx('affiliate', async (tAff) => {
+  const applyWithTransaction = async (tAff) => {
     const memberSql = 'SELECT regno, loginid, username, fname, lname, cityname, introregno, sponserid, status, active FROM dbo.member_master WHERE regno = @r LIMIT 1';
     const selfMember = selfRegno > 0 ? await tAff.queryOne(memberSql, { r: selfRegno }) : null;
 
@@ -221,8 +237,12 @@ async function applyAffiliateCashbackSplit(opts) {
         tds: split.tdsAmount,
         oldBal,
         balance: newBal,
-        remarks: `Merchant Cashback (${opts.shopName || 'Shop'}) · Order ${orderNo} · 50% Self (${split.selfGross} minus 5% Admin & 5% TDS)`,
+        remarks: deductCharges
+          ? `Merchant Cashback (${opts.shopName || 'Shop'}) · Order ${orderNo} · 50% Self (${split.selfGross} minus 5% Admin & 5% TDS)`
+          : `Cashback Recipient Share 50% (${opts.shopName || 'Shop'}) · From ${opts.fromLabel || 'member'} · ${orderNo}`,
         refNo: trace || orderNo,
+        typeId: opts.counterpartyRegno,
+        transactionType: opts.transactionType,
       });
       }
     }
@@ -275,6 +295,8 @@ async function applyAffiliateCashbackSplit(opts) {
         balance: newBal,
         remarks: dirRemark,
         refNo: directTrace || `${orderNo}-DR`,
+        typeId: opts.counterpartyRegno,
+        transactionType: opts.transactionType,
       });
 
       await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('directincomes.diid'))");
@@ -324,7 +346,9 @@ async function applyAffiliateCashbackSplit(opts) {
         if (visited.has(uRegno)) break;
         visited.add(uRegno);
 
-        const lvl = deductAdminAndTds(split.totalCp * 0.02); // 2% per level (10 levels = 20%)
+        const remainingGeneration = round2(Math.max(0, split.generationPool - allocatedGenGross));
+        const levelGross = Math.min(round2(split.totalCp * 0.02), remainingGeneration);
+        const lvl = deductCharges ? deductAdminAndTds(levelGross) : grossPayout(levelGross);
         if (lvl.net > 0 && current.status !== false) {
           const levelTrace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-L${level}` : '';
           const levelAlready = levelTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: levelTrace });
@@ -355,6 +379,8 @@ async function applyAffiliateCashbackSplit(opts) {
             balance: newBal,
             remarks: genRemark,
             refNo: levelTrace || `${orderNo}-L${level}`,
+            typeId: opts.counterpartyRegno,
+            transactionType: opts.transactionType,
           });
 
           await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('level_income.liid'))");
@@ -399,7 +425,7 @@ async function applyAffiliateCashbackSplit(opts) {
     const trackerMember = selfMember || directReferrer;
     // Order CP has its own order-keyed distribution ledger. The legacy tracker table has no order key,
     // so don't write to it for retryable order splits.
-    const trackerAlready = Boolean(opts.idempotencyPrefix);
+    const trackerAlready = Boolean(opts.idempotencyPrefix) && opts.recordLegacyTracking !== true;
     if (trackerMember && !trackerAlready) {
       const trackerRegno = Number(trackerMember.regno);
       const existingCp = await tAff.queryOne('SELECT regno FROM dbo.cppoint WHERE regno = @r LIMIT 1', { r: trackerRegno });
@@ -457,7 +483,10 @@ async function applyAffiliateCashbackSplit(opts) {
         }
       );
     }
-  });
+  };
+
+  if (opts.transaction) await applyWithTransaction(opts.transaction);
+  else await db.tx('affiliate', applyWithTransaction);
 
   const effectiveAdminPool = round2(split.baseAdminPool + unallocatedDirectToAdmin + unallocatedGenToAdmin);
   return {

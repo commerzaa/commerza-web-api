@@ -9,7 +9,12 @@ const db = require('../db');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
-const { memberRegnoForPartner } = require('../lib/memberAccount');
+const {
+  findAffiliateMember,
+  memberRegnoForPartner,
+  executeTopupWalletTransfer,
+  executeIncomeWalletTransfer,
+} = require('../lib/memberAccount');
 const { portalMethodLimiter } = require('../lib/rateLimiters');
 const partnerApi = require('./partnerApi');
 const {
@@ -52,10 +57,57 @@ const receiptUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
+const CASHBACK_SCHEMA_REQUIRED = Object.freeze({
+  merchant_configuration: [
+    'mcid', 'merchant_id', 'cash_back_bill_amout_flag', 'cash_back_reciept_upload_flag',
+    'cash_back_type', 'cash_back_value', 'min_purchase_amount',
+  ],
+  commerza_seller_cp_wallet: ['pmid', 'credit_cp', 'used_cp', 'available_cp', 'reserved_cp', 'updated_at'],
+  commerza_seller_cp_requests: [
+    'id', 'pmid', 'bank_name', 'amount', 'cp_points', 'paymode', 'reference_no',
+    'reference_date', 'tx_id', 'receipt_url', 'remark', 'admin_remark', 'status',
+    'created_at', 'processed_at',
+  ],
+  commerza_seller_cp_ledger: [
+    'id', 'pmid', 'customer_regno', 'customer_username', 'customer_name',
+    'customer_mobile', 'customer_email', 'order_id', 'direction', 'cp_points',
+    'remark', 'created_at',
+  ],
+  commerza_qr_cashback_requests: [
+    'id', 'pmid', 'shop_code', 'customer_regno', 'customer_username', 'customer_name',
+    'customer_mobile', 'customer_email', 'order_no', 'bill_amount', 'cp_points',
+    'receipt_url', 'note', 'status', 'admin_remark', 'created_at', 'processed_at',
+    'customer_clid', 'requester_type', 'referral_member_regno', 'self_gross',
+    'admin_charge', 'tds_amount', 'self_net', 'generation_pool', 'direct_pool',
+    'direct_net', 'direct_member_regno', 'direct_member_loginid',
+    'unallocated_admin_pool', 'purchase_pool', 'repurchase_pool', 'admin_pool',
+  ],
+});
+
+async function missingCashbackSchemaColumns() {
+  const tables = Object.keys(CASHBACK_SCHEMA_REQUIRED);
+  const rows = await db.query(
+    DB,
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'dbo' AND table_name = ANY(@tables::text[])`,
+    { tables }
+  );
+  const existing = new Set(rows.map((row) => `${row.table_name}.${row.column_name}`));
+  return tables.flatMap((table) => CASHBACK_SCHEMA_REQUIRED[table]
+    .filter((column) => !existing.has(`${table}.${column}`))
+    .map((column) => `${table}.${column}`));
+}
+
 let schemaReady = null;
 function ensureCashbackSchema() {
   if (!schemaReady) {
     schemaReady = (async () => {
+      // Production tables are owned by the migration role, not the application role. Avoid running
+      // ALTER TABLE on every request when the deployed schema is already complete.
+      const missingBefore = await missingCashbackSchemaColumns();
+      if (missingBefore.length === 0) return;
+
       await db.query(DB, `
         CREATE SCHEMA IF NOT EXISTS dbo;
         CREATE TABLE IF NOT EXISTS dbo.merchant_configuration (
@@ -147,7 +199,21 @@ function ensureCashbackSchema() {
           ADD COLUMN IF NOT EXISTS repurchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0;
       `);
-    })().catch((e) => { schemaReady = null; throw e; });
+
+      const missingAfter = await missingCashbackSchemaColumns();
+      if (missingAfter.length) {
+        throw new Error(`Cashback schema migration is incomplete: ${missingAfter.join(', ')}`);
+      }
+    })().catch((e) => {
+      schemaReady = null;
+      if (e?.code === '42501' || /must be owner/i.test(String(e?.message || ''))) {
+        const migrationError = new Error('Cashback schema needs an owner-run database migration before this feature can start.');
+        migrationError.code = 'CASHBACK_SCHEMA_MIGRATION_REQUIRED';
+        migrationError.cause = e;
+        throw migrationError;
+      }
+      throw e;
+    });
   }
   return schemaReady;
 }
@@ -247,22 +313,52 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
 }));
 
 // 2. Balance & Banks
+// Income Wallet transfer is backed by the affiliate member wallet. Keep it independent
+// from the seller CP wallet so a CP-only schema issue cannot block member transfers.
+router.get('/api/partner/cashback/income-balance', ...guard, asyncHandler(async (req, res) => {
+  const memberRegno = await memberRegnoForPartner(Number(req.user.pmid));
+  let incomeBalance = 0;
+  if (memberRegno > 0) {
+    const perf = await db.queryOne(
+      'affiliate',
+      'SELECT COALESCE(availablecommissionwallet, 0) AS available_commission FROM member_performance WHERE regno = @r LIMIT 1',
+      { r: memberRegno }
+    );
+    incomeBalance = Number(perf?.available_commission || 0);
+  }
+  res.json({
+    status: 'true',
+    incomeBalance,
+    memberRegno,
+    memberLinked: memberRegno > 0,
+  });
+}));
+
 router.get('/api/partner/cashback/balance', ...guard, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const [wallet, memberRegno] = await Promise.all([
     getCpWallet(pmid),
-    memberRegnoForPartner(pmid).catch(() => 0),
+    memberRegnoForPartner(pmid),
   ]);
   let topupBalance = 0;
+  let incomeBalance = 0;
   if (memberRegno > 0) {
     const perf = await db.queryOne(
       'affiliate',
-      'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @r LIMIT 1',
+      'SELECT COALESCE(available_fund, 0) AS available_fund, COALESCE(availablecommissionwallet, 0) AS available_commission FROM member_performance WHERE regno = @r LIMIT 1',
       { r: memberRegno }
-    ).catch(() => null);
+    );
     topupBalance = Number(perf?.available_fund || 0);
+    incomeBalance = Number(perf?.available_commission || 0);
   }
-  res.json({ status: 'true', ...wallet, topupBalance, memberRegno });
+  res.json({
+    status: 'true',
+    ...wallet,
+    topupBalance,
+    incomeBalance,
+    memberRegno,
+    memberLinked: memberRegno > 0,
+  });
 }));
 
 router.get('/api/partner/cashback/banks', ...guard, asyncHandler(async (_req, res) => {
@@ -329,6 +425,7 @@ router.get('/api/partner/cashback/cp-requests', ...guard, asyncHandler(async (re
 // 4. Transfer Cashback + Customer Lookup
 router.get('/api/partner/cashback/customer-lookup', ...guard, asyncHandler(async (req, res) => {
   const q = String(req.query.query || '').trim();
+  const membersOnly = String(req.query.membersOnly || '').toLowerCase() === 'true';
   if (!q) return res.json({ status: 'true', customer: null });
   const m = await db.queryOne(
     'affiliate',
@@ -338,16 +435,48 @@ router.get('/api/partner/cashback/customer-lookup', ...guard, asyncHandler(async
      LIMIT 1`,
     { q }
   );
-  if (!m) return res.json({ status: 'true', customer: null });
-  res.json({
+  if (m) {
+    return res.json({
+      status: 'true',
+      customer: {
+        kind: 'member',
+        regno: Number(m.regno),
+        clid: 0,
+        loginId: m.loginid,
+        username: m.username || m.loginid,
+        name: [m.fname, m.lname].filter(Boolean).join(' ').trim() || m.loginid,
+        mobile: m.mobile || '',
+        email: m.emailid || '',
+      },
+    });
+  }
+  if (membersOnly) return res.json({ status: 'true', customer: null });
+
+  // CP cashback may be sent to a shopping customer as well as an affiliate member.
+  const customer = await db.queryOne(
+    DB,
+    `SELECT clid, loginid, username, fname, lname, phone, emailid
+     FROM dbo.tbl_customerlogin
+     WHERE lower(COALESCE(loginid, '')) = lower(@q)
+        OR lower(COALESCE(username, '')) = lower(@q)
+        OR phone = @q
+        OR lower(COALESCE(emailid, '')) = lower(@q)
+     LIMIT 1`,
+    { q }
+  );
+  if (!customer) return res.json({ status: 'true', customer: null });
+  return res.json({
     status: 'true',
     customer: {
-      regno: Number(m.regno),
-      loginId: m.loginid,
-      username: m.username || m.loginid,
-      name: [m.fname, m.lname].filter(Boolean).join(' ').trim() || m.loginid,
-      mobile: m.mobile || '',
-      email: m.emailid || '',
+      kind: 'customer',
+      regno: 0,
+      clid: Number(customer.clid),
+      loginId: customer.loginid || customer.username || customer.phone,
+      username: customer.username || customer.loginid || customer.phone,
+      name: [customer.fname, customer.lname].filter(Boolean).join(' ').trim()
+        || customer.username || customer.loginid || customer.phone,
+      mobile: customer.phone || '',
+      email: customer.emailid || '',
     },
   });
 }));
@@ -455,72 +584,226 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
   });
 }));
 
-// Instant Top-up Wallet transfer from Partner's linked Member Top-up Wallet to another member
+function readWalletTransferInput(req) {
+  const customerId = String(req.body?.customerId || '').trim();
+  const amount = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+  const remark = String(req.body?.remark || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+  const requestId = String(req.body?.requestId || '').trim();
+  if (!customerId) return { error: 'Member ID / Mobile is required.' };
+  if (!Number.isFinite(amount) || amount <= 0) return { error: 'Enter a valid transfer amount.' };
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(requestId)) return { error: 'Invalid transfer request. Please refresh and try again.' };
+  return { customerId, amount, remark, requestId };
+}
+
+// No transaction PIN: the authenticated Partner session, linked member ownership, KYC and confirmation are required.
 router.post('/api/partner/cashback/topup-transfer', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
-  const customerId = String(req.body?.customerId || '').trim();
-  const amount = Number(req.body?.amount || 0);
-  const remark = String(req.body?.remark || '').trim() || 'Instant Top-up Wallet Transfer (Partner Panel)';
+  const input = readWalletTransferInput(req);
+  if (input.error) return res.status(400).json({ status: 'false', message: input.error });
 
-  if (!customerId) return res.status(400).json({ status: 'false', message: 'Member ID / Mobile is required.' });
-  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ status: 'false', message: 'Enter a valid transfer amount.' });
-
-  const senderRegno = await memberRegnoForPartner(pmid).catch(() => 0);
+  const senderRegno = await memberRegnoForPartner(pmid);
   if (!senderRegno) {
     return res.status(400).json({ status: 'false', message: 'No linked member account found for this shop.' });
   }
 
-  const recipient = await db.queryOne(
-    'affiliate',
-    `SELECT regno, COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid,
-            fname, lname, mobile, emailid
-     FROM dbo.member_master
-     WHERE lower(loginid) = lower(@q) OR lower(username) = lower(@q) OR mobile = @q
-     LIMIT 1`,
-    { q: customerId }
-  );
+  const recipient = await findAffiliateMember(input.customerId);
   if (!recipient) {
-    return res.status(404).json({ status: 'false', message: `Member "${customerId}" not found.` });
+    return res.status(404).json({ status: 'false', message: `Member "${input.customerId}" not found.` });
   }
   const recipientRegno = Number(recipient.regno);
   if (recipientRegno === senderRegno) {
     return res.status(400).json({ status: 'false', message: 'You cannot transfer Top-up Wallet funds to your own account.' });
   }
 
-  const reply = await db.procOne('affiliate', 'usp_transferfundtouser', {
-    mode: 1,
-    tmfthid: '0',
-    plid: senderRegno,
-    toplid: recipientRegno,
-    amount,
-    remark,
-    fromdate: '',
-    todate: '',
-    startrowindex: '1',
-    maxrows: '100',
+  const trf = await executeTopupWalletTransfer({
+    fromRegno: senderRegno,
+    toRegno: recipientRegno,
+    amount: input.amount,
+    remark: input.remark || 'Partner Panel transfer',
+    transferRef: input.requestId,
   });
-  const strResult = String(reply?.strresult || '');
-  if (strResult.toLowerCase() !== 'success') {
-    return res.status(400).json({ status: 'false', message: strResult || 'Top-up Wallet transfer failed.' });
+  if (!trf.ok) {
+    return res.status(400).json({ status: 'false', message: trf.message || 'Top-up Wallet transfer failed.' });
   }
-
-  const updatedPerf = await db.queryOne(
-    'affiliate',
-    'SELECT COALESCE(available_fund, 0) AS available_fund FROM member_performance WHERE regno = @r LIMIT 1',
-    { r: senderRegno }
-  ).catch(() => null);
   const recipientName = [recipient.fname, recipient.lname].filter(Boolean).join(' ').trim() || recipient.loginid;
 
   res.json({
     status: 'true',
-    message: `₹${amount.toFixed(2)} sent instantly from Top-up Wallet to ${recipientName} (${recipient.loginid}).`,
-    topupBalance: Number(updatedPerf?.available_fund || 0),
+    repeated: Boolean(trf.repeated),
+    transferRef: trf.transferRef,
+    message: trf.repeated
+      ? 'This transfer was already completed. Top-Up Wallet balance was not deducted again.'
+      : `₹${input.amount.toFixed(2)} sent from Top-Up Wallet to ${recipientName} (${recipient.loginid}).`,
+    topupBalance: trf.fromBalance,
     recipient: {
       regno: recipientRegno,
       loginId: recipient.loginid,
       name: recipientName,
       mobile: recipient.mobile || '',
     },
+  });
+}));
+
+// Instant Income Wallet to Income Wallet transfer from Partner's linked Member Income Wallet
+router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const input = readWalletTransferInput(req);
+  if (input.error) return res.status(400).json({ status: 'false', message: input.error });
+
+  const senderRegno = await memberRegnoForPartner(pmid);
+  if (!senderRegno) {
+    return res.status(400).json({ status: 'false', message: 'No linked member account found for this shop.' });
+  }
+
+  const recipient = await findAffiliateMember(input.customerId);
+  if (!recipient) {
+    return res.status(404).json({ status: 'false', message: `Member "${input.customerId}" not found.` });
+  }
+  const recipientRegno = Number(recipient.regno);
+  if (recipientRegno === senderRegno) {
+    return res.status(400).json({ status: 'false', message: 'You cannot transfer Income Wallet funds to your own account.' });
+  }
+
+  const shop = await db.queryOne(DB, 'SELECT companyname FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+
+  const trf = await executeIncomeWalletTransfer({
+    fromRegno: senderRegno,
+    toRegno: recipientRegno,
+    amount: input.amount,
+    remark: input.remark || 'Partner Panel transfer',
+    transferRef: input.requestId,
+    pmid,
+    shopName: shop?.companyname || `Shop #${pmid}`,
+  });
+  if (!trf.ok) {
+    return res.status(400).json({ status: 'false', message: trf.message || 'Income Wallet transfer failed.' });
+  }
+  const recipientName = [recipient.fname, recipient.lname].filter(Boolean).join(' ').trim() || recipient.loginid;
+
+  res.json({
+    status: 'true',
+    repeated: Boolean(trf.repeated),
+    transferRef: trf.transferRef,
+    message: trf.repeated
+      ? 'This cashback distribution was already completed. Your Income Wallet was not deducted again.'
+      : `₹${input.amount.toFixed(2)} distributed: ₹${Number(trf.recipientAmount || 0).toFixed(2)} to ${recipientName}, ₹${Number(trf.referralAmount || 0).toFixed(2)} referral, ₹${Number(trf.generationAmount || 0).toFixed(2)} generation and ₹${Number(trf.adminAmount || 0).toFixed(2)} admin.`,
+    incomeBalance: trf.fromBalance,
+    distribution: {
+      grossAmount: input.amount,
+      recipientAmount: Number(trf.recipientAmount || 0),
+      referralAmount: Number(trf.referralAmount || 0),
+      generationAmount: Number(trf.generationAmount || 0),
+      adminAmount: Number(trf.adminAmount || 0),
+      referralMember: trf.directCredited || null,
+      generationLevels: trf.levelsCredited || [],
+    },
+    recipient: {
+      regno: recipientRegno,
+      loginId: recipient.loginid,
+      name: recipientName,
+      mobile: recipient.mobile || '',
+    },
+  });
+}));
+
+// Linked member Income Wallet debit/credit history for the Partner transfer page.
+router.get('/api/partner/cashback/income-history', ...guard, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const memberRegno = await memberRegnoForPartner(pmid);
+  if (!memberRegno) {
+    return res.json({ status: 'true', rows: [], total: 0, page: 1, pageSize: 20, credits: 0, debits: 0 });
+  }
+
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(10, parseInt(req.query.pageSize, 10) || 20));
+  const offset = (page - 1) * pageSize;
+  const requestedDirection = String(req.query.direction || '').trim().toLowerCase();
+  const direction = requestedDirection === 'cr' || requestedDirection === 'dr' ? requestedDirection : '';
+  const rawFromDate = String(req.query.fromDate || '').trim();
+  const rawToDate = String(req.query.toDate || '').trim();
+  const fromDate = /^\d{4}-\d{2}-\d{2}$/.test(rawFromDate) ? rawFromDate : '';
+  const toDate = /^\d{4}-\d{2}-\d{2}$/.test(rawToDate) ? rawToDate : '';
+  const search = String(req.query.search || '').trim().slice(0, 100);
+
+  let where = `ms.regno = @regno
+    AND (COALESCE(ms.transactiontype, 0) = 3 OR upper(COALESCE(ms.referencenumber, '')) LIKE 'IWT-%')`;
+  if (direction) where += ` AND lower(COALESCE(ms.crdrtype, '')) = @direction`;
+  if (fromDate) where += ' AND ms.processdate::date >= @fromDate::date';
+  if (toDate) where += ' AND ms.processdate::date <= @toDate::date';
+  if (search) {
+    where += ` AND (
+      COALESCE(ms.remarks, '') ILIKE @search
+      OR COALESCE(ms.referencenumber, '') ILIKE @search
+      OR COALESCE(ms.traceno, '') ILIKE @search
+      OR COALESCE(counterparty.loginid, '') ILIKE @search
+      OR COALESCE(counterparty.username, '') ILIKE @search
+      OR COALESCE(counterparty.mobile, '') ILIKE @search
+    )`;
+  }
+
+  const params = {
+    regno: memberRegno,
+    direction,
+    fromDate,
+    toDate,
+    search: `%${search}%`,
+    limit: pageSize,
+    offset,
+  };
+  const baseSql = `
+    FROM dbo.money_statements ms
+    LEFT JOIN dbo.member_master counterparty ON counterparty.regno = ms.typeid
+    WHERE ${where}`;
+
+  const [summary, rows] = await Promise.all([
+    db.queryOne(
+      'affiliate',
+      `SELECT COUNT(*)::int AS total,
+              COALESCE(SUM(COALESCE(ms.cr_amount, 0)), 0) AS credits,
+              COALESCE(SUM(COALESCE(ms.dr_amount, 0)), 0) AS debits
+       ${baseSql}`,
+      params
+    ),
+    db.query(
+      'affiliate',
+      `SELECT ms.processid, ms.processdate, COALESCE(ms.crdrtype, '') AS direction,
+              COALESCE(ms.cr_amount, 0) AS credit, COALESCE(ms.dr_amount, 0) AS debit,
+              COALESCE(ms.remarks, '') AS description,
+              COALESCE(ms.old_bal, 0) AS old_balance, COALESCE(ms.balance, 0) AS balance,
+              COALESCE(ms.referencenumber, ms.traceno, '') AS reference,
+              COALESCE(ms.status, true) AS completed, COALESCE(ms.typeid, 0) AS counterparty_regno,
+              COALESCE(NULLIF(counterparty.loginid, ''), NULLIF(counterparty.username, ''), '') AS counterparty_login,
+              trim(concat_ws(' ', counterparty.fname, counterparty.lname)) AS counterparty_name
+       ${baseSql}
+       ORDER BY ms.processdate DESC NULLS LAST, ms.processid DESC
+       LIMIT @limit OFFSET @offset`,
+      params
+    ),
+  ]);
+
+  return res.json({
+    status: 'true',
+    memberRegno,
+    rows: rows.map((row) => ({
+      id: Number(row.processid),
+      date: row.processdate,
+      direction: String(row.direction || '').toLowerCase() === 'cr' ? 'Cr' : 'Dr',
+      credit: Number(row.credit || 0),
+      debit: Number(row.debit || 0),
+      description: row.description || '',
+      oldBalance: Number(row.old_balance || 0),
+      balance: Number(row.balance || 0),
+      reference: row.reference || '',
+      completed: row.completed !== false,
+      counterpartyRegno: Number(row.counterparty_regno || 0),
+      counterpartyLogin: row.counterparty_login || '',
+      counterpartyName: row.counterparty_name || '',
+    })),
+    total: Number(summary?.total || 0),
+    credits: Number(summary?.credits || 0),
+    debits: Number(summary?.debits || 0),
+    page,
+    pageSize,
   });
 }));
 

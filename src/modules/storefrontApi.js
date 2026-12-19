@@ -221,6 +221,15 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
     const itemCount = countByCat.get(cid) || 0;
     const catName = decodeText(c.catname);
     const parentName = parent ? decodeText(parent.groupname) : '';
+    const webIcon = safeImageUrl(c.web_icon, '');
+    const webImage = safeImageUrl(c.web_image, '');
+    const appIcon = safeImageUrl(c.app_icon, '');
+    const appImage = safeImageUrl(c.app_image, '');
+    const legacyImage = safeImageUrl(c.image_url, '');
+    // Website category cards must use the media configured in Admin.  Only
+    // fall back to a category-aware stock image when no category media exists.
+    const categoryImage = webImage || webIcon || legacyImage || getMatchingProductImage(catName, catName, parentName);
+    const cardStyle = String(c.card_style || 'normal').toLowerCase() === 'long' ? 'long' : 'normal';
     const item = {
       id: String(cid),
       catid: cid,
@@ -229,7 +238,13 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
       name: catName,
       slug: slugify(catName) || `cat-${cid}`,
       itemCount,
-      image: safeImageUrl(c.image_url, FALLBACK_IMAGE),
+      icon: webIcon,
+      image: categoryImage,
+      webIcon,
+      webImage,
+      appIcon,
+      appImage,
+      cardStyle,
     };
     if (!catsByGroup.has(gid)) catsByGroup.set(gid, []);
     catsByGroup.get(gid).push({
@@ -237,7 +252,13 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
       slug: item.slug,
       catid: cid,
       itemCount,
+      icon: item.icon,
       image: item.image,
+      webIcon: item.webIcon,
+      webImage: item.webImage,
+      appIcon: item.appIcon,
+      appImage: item.appImage,
+      cardStyle: item.cardStyle,
       subcategories: subsByCat.get(cid) || [],
     });
     return item;
@@ -248,9 +269,13 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
     const gName = decodeText(g.groupname);
     const gCats = (catsByGroup.get(gid) || []).sort((a, b) => b.itemCount - a.itemCount);
     const totalCount = gCats.reduce((sum, c) => sum + Number(c.itemCount || 0), 0);
+    const groupWebIcon = safeImageUrl(g.web_icon, '');
+    const groupWebImage = safeImageUrl(g.web_image, '');
+    const groupAppIcon = safeImageUrl(g.app_icon, '');
+    const groupAppImage = safeImageUrl(g.app_image, '');
     const fallbackImg = getCategoryGroupImage(gName);
     const validCustomImage = gCats.find((c) => c.image && c.image !== FALLBACK_IMAGE && !c.image.includes('photo-1523275335684-37898b6baf30'))?.image;
-    const groupImage = fallbackImg || validCustomImage || gCats[0]?.image || FALLBACK_IMAGE;
+    const groupImage = groupWebImage || groupWebIcon || fallbackImg || validCustomImage || gCats[0]?.image || FALLBACK_IMAGE;
     return {
       id: `parent-${gid}`,
       gmid: gid,
@@ -258,6 +283,11 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
       slug: slugify(gName) || `group-${gid}`,
       icon: groupIcon(gName),
       image: groupImage,
+      mediaIcon: groupWebIcon,
+      webImage: groupWebImage,
+      appIcon: groupAppIcon,
+      appImage: groupAppImage,
+      cardStyle: String(g.card_style || 'normal').toLowerCase() === 'long' ? 'long' : 'normal',
       showInNav: g.show_in_nav !== false,
       navOrder: Number(g.nav_order || 0),
       itemCount: totalCount,
