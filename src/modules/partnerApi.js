@@ -821,31 +821,38 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   });
 }));
 
-router.get('/api/member/partner-account-status', auth, requireType('member'), asyncHandler(async (req, res) => {
+const memberPartnerAccountStatus = asyncHandler(async (req, res) => {
   const regno = Number(req.user?.plid || 0);
-  const m = await db.queryOne('affiliate', 'SELECT regno, loginid, username, mobile, emailid FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno });
-  if (!m) return res.json({ status: 'true', activated: false });
-  const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  const pl = await db.queryOne(
-    DB,
-    `SELECT pl.plid, pl.pmid, pl.loginid, pm.companyname, pm.companydesc, pm.isverified
-     FROM portal_login pl
-     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
-     WHERE lower(pl.loginid) = lower(@login)
-        OR (@email <> '' AND lower(pl.emailid) = lower(@email))
-        OR (@phone <> '' AND pl.phone = @phone)
-     LIMIT 1`,
-    { login: loginId, email: String(m.emailid || '').trim(), phone: String(m.mobile || '').trim() }
+  const member = await db.queryOne(
+    'affiliate',
+    'SELECT regno, loginid, username FROM dbo.member_master WHERE regno = @r LIMIT 1',
+    { r: regno }
   );
+  if (!member) return res.json({ status: 'true', activated: false, shops: [] });
+  const loginId = memberLoginId(member);
+  const shops = (await memberShops(member))
+    .filter((shop) => shop.activated && shop.active !== false)
+    .map((shop) => ({
+      plid: shop.plid,
+      pmid: shop.pmid,
+      loginId: shop.loginId,
+      companyName: shop.companyName || '',
+      businessType: shop.businessType || 'Partner Shop',
+    }));
+  const firstShop = shops[0];
   res.json({
     status: 'true',
-    activated: Boolean(pl && Number(pl.isverified || 0) === 1),
+    activated: shops.length > 0,
     loginId,
-    pmid: pl ? Number(pl.pmid) : 0,
-    companyName: pl?.companyname || '',
-    businessType: pl?.companydesc || 'Seller',
+    pmid: Number(firstShop?.pmid || 0),
+    companyName: firstShop?.companyName || '',
+    businessType: firstShop?.businessType || 'Seller',
+    shops,
   });
-}));
+});
+
+router.get('/api/member/partner-account-status', auth, requireType('member'), memberPartnerAccountStatus);
+router.post('/api/member/partner-account-status', auth, requireType('member'), memberPartnerAccountStatus);
 
 router.post('/api/member/change-partner-password', auth, requireType('member'), asyncHandler(async (req, res) => {
   const regno = Number(req.user?.plid || 0);
@@ -939,6 +946,84 @@ async function issuePartnerSessionResponse(user, identifier, extra = {}) {
     ...extra,
   };
 }
+
+function issueMemberSessionResponse(member) {
+  const regno = Number(member.regno);
+  const loginId = memberLoginId(member);
+  const name = [member.fname, member.lname].filter(Boolean).join(' ').trim() || loginId;
+  return {
+    status: 'true',
+    token: signToken({
+      userType: 'member',
+      plid: regno,
+      pmid: 0,
+      smdid: 0,
+      loginid: loginId,
+      username: member.username || loginId,
+      name,
+      cid: 96,
+      mobile: member.mobile || '',
+      emailid: member.emailid || '',
+    }),
+    member: {
+      Plid: regno,
+      Pmid: 0,
+      LoginID: loginId,
+      UserName: member.username || loginId,
+      Name: name,
+      MOBILE: member.mobile || '',
+      EMAILID: member.emailid || '',
+    },
+    menu: [],
+  };
+}
+
+router.post('/api/member/open-partner', auth, requireType('member'), asyncHandler(async (req, res) => {
+  const regno = Number(req.user?.plid || 0);
+  const member = await findMemberByRegno(regno);
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member account not found.' });
+
+  const shops = (await memberShops(member)).filter((shop) => shop.activated && shop.active !== false);
+  if (!shops.length) {
+    return res.status(403).json({ status: 'false', message: 'No activated Partner account is linked to this member.' });
+  }
+
+  if (req.body?.pmid !== undefined && (!Number.isInteger(Number(req.body.pmid)) || Number(req.body.pmid) <= 0)) {
+    return res.status(400).json({ status: 'false', message: 'A valid Partner account is required.' });
+  }
+  const requestedPmid = Number(req.body?.pmid || 0);
+  if (!requestedPmid && shops.length > 1) {
+    return res.json({
+      status: 'true',
+      requiresShopSelection: true,
+      availableShops: shops.map((shop) => ({
+        plid: shop.plid,
+        pmid: shop.pmid,
+        loginId: shop.loginId,
+        companyName: shop.companyName || '',
+        businessType: shop.businessType || 'Partner Shop',
+      })),
+    });
+  }
+
+  const shop = requestedPmid ? shops.find((item) => Number(item.pmid) === requestedPmid) : shops[0];
+  if (!shop) return res.status(403).json({ status: 'false', message: 'That Partner account is not activated for this member.' });
+  const user = await db.queryOne(
+    DB,
+    `SELECT pl.plid, pl.pmid, pl.loginid, pl.emailid, pl.phone, pl.fname, pl.lname, pl.active,
+            pm.companyname, pm.isverified, pm.address, pm.pincode, pm.areaname,
+            'owner'::text AS role
+     FROM portal_login pl
+     JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE pl.plid = @plid AND pl.pmid = @pmid
+       AND COALESCE(pl.active, true) = true AND pm.isverified = 1
+     LIMIT 1`,
+    { plid: shop.plid, pmid: shop.pmid }
+  );
+  if (!user) return res.status(403).json({ status: 'false', message: 'This Partner account is no longer active.' });
+  user.memberRegno = regno;
+  res.json(await issuePartnerSessionResponse(user, user.loginid));
+}));
 
 router.post('/api/partner/login', authLimiter, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
@@ -1130,6 +1215,41 @@ router.post('/api/partner/switch-shop', ...guard, asyncHandler(async (req, res) 
   if (!user) return res.status(404).json({ status: 'false', message: 'Shop login not found' });
   user.memberRegno = regno;
   res.json(await issuePartnerSessionResponse(user, user.loginid));
+}));
+
+router.post('/api/partner/open-member', auth, requireType('merchant'), asyncHandler(async (req, res) => {
+  const plid = Number(req.user?.plid || 0);
+  const pmid = Number(req.user?.pmid || 0);
+  if (!plid || !pmid || req.user?.isStaff || (req.user?.role && req.user.role !== 'owner')) {
+    return res.status(403).json({ status: 'false', message: 'Only the activated Partner account owner can switch to Member.' });
+  }
+
+  const partnerAccount = await db.queryOne(
+    DB,
+    `SELECT pl.plid
+     FROM portal_login pl
+     JOIN portal_master pm ON pm.pmid = pl.pmid
+     WHERE pl.plid = @plid AND pl.pmid = @pmid
+       AND COALESCE(pl.active, true) = true AND pm.isverified = 1
+     LIMIT 1`,
+    { plid, pmid }
+  );
+  if (!partnerAccount) {
+    return res.status(403).json({ status: 'false', message: 'This Partner account is not active.' });
+  }
+
+  const regno = await memberRegnoForPartner(pmid, Number(req.user?.memberRegno || 0));
+  const member = regno ? await findMemberByRegno(regno) : null;
+  if (!member) return res.status(404).json({ status: 'false', message: 'The linked Member account was not found.' });
+
+  const hasActiveLink = (await memberShops(member)).some(
+    (shop) => Number(shop.pmid) === pmid && shop.activated && shop.active !== false
+  );
+  if (!hasActiveLink) {
+    return res.status(403).json({ status: 'false', message: 'No active Partner account is linked to this Member.' });
+  }
+
+  res.json(issueMemberSessionResponse(member));
 }));
 
 router.post('/api/partner/refresh', refreshLimiter, asyncHandler(async (req, res) => {
