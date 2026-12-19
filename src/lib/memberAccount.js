@@ -589,16 +589,22 @@ async function executeTopupWalletTransfer(args) {
 }
 
 /**
- * Debits a gross cashback amount from the sender and distributes it atomically:
+ * Debits a gross cashback amount from the selected sender wallet and distributes it atomically:
  * 50% recipient, 20% direct referrer, 20% generation (10 x 2%), 10% admin.
  * Missing direct/generation allocations are retained in the admin pool.
  */
 async function executeIncomeWalletTransfer({
-  fromRegno, toRegno, amount, remark = '', transferRef = '', pmid = 0, shopName = '',
+  fromRegno, toRegno, amount, remark = '', transferRef = '', sourceWallet = 'income', pmid = 0, shopName = '',
 }) {
   const amt = round2(Number(amount || 0));
   const sender = Number(fromRegno || 0);
   const recipient = Number(toRegno || 0);
+  const normalizedSourceWallet = String(sourceWallet || 'income').trim().toLowerCase();
+  if (normalizedSourceWallet !== 'income' && normalizedSourceWallet !== 'topup') {
+    return { ok: false, message: 'Select a valid source wallet.' };
+  }
+  const sourceBalanceColumn = normalizedSourceWallet === 'topup' ? 'available_fund' : 'availablecommissionwallet';
+  const sourceWalletLabel = normalizedSourceWallet === 'topup' ? 'Top-Up Wallet' : 'Income Wallet';
   if (!Number.isFinite(amt) || amt <= 0) return { ok: false, message: 'Enter a valid amount.' };
   if (!sender || !recipient) return { ok: false, message: 'Invalid sender or recipient account.' };
   if (sender === recipient) return { ok: false, message: 'Cannot transfer to your own account.' };
@@ -609,7 +615,8 @@ async function executeIncomeWalletTransfer({
   return db.tx('affiliate', async (t) => {
     await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `member-wallet-transfer:${ref}` });
     const previous = await t.queryOne(
-      `SELECT COALESCE(dr_amount, 0) AS amount, COALESCE(balance, 0) AS balance, COALESCE(typeid, 0) AS recipient
+      `SELECT COALESCE(dr_amount, 0) AS amount, COALESCE(balance, 0) AS balance,
+              COALESCE(typeid, 0) AS recipient, COALESCE(remarks, '') AS remarks
        FROM dbo.money_statements
        WHERE regno = @sender AND lower(COALESCE(crdrtype, '')) = 'dr' AND referencenumber = @ref
        ORDER BY processid DESC LIMIT 1`,
@@ -628,7 +635,8 @@ async function executeIncomeWalletTransfer({
     const toLogin = String(toMem.loginid || `CG${recipient}`);
 
     if (previous) {
-      if (Number(previous.amount) !== amt || Number(previous.recipient) !== recipient) {
+      const previousSource = /Source Wallet: Top-Up Wallet/i.test(String(previous.remarks || '')) ? 'topup' : 'income';
+      if (Number(previous.amount) !== amt || Number(previous.recipient) !== recipient || previousSource !== normalizedSourceWallet) {
         return { ok: false, message: 'This transfer request was already used with different details. Please start a new transfer.' };
       }
       const paid = await t.queryOne(
@@ -647,6 +655,7 @@ async function executeIncomeWalletTransfer({
         repeated: true,
         transferRef: ref,
         fromBalance: Number(previous.balance || 0),
+        sourceWallet: normalizedSourceWallet,
         toLogin,
         recipientAmount: expectedSplit.selfNet,
         referralAmount: directPaid,
@@ -657,16 +666,16 @@ async function executeIncomeWalletTransfer({
     }
 
     const senderWallet = await t.queryOne(
-      `SELECT COALESCE(availablecommissionwallet, 0) AS balance
+      `SELECT COALESCE(${sourceBalanceColumn}, 0) AS balance
        FROM dbo.member_performance WHERE regno = @r FOR UPDATE`,
       { r: sender }
     );
     const fromBalance = Number(senderWallet?.balance || 0);
-    if (fromBalance < amt) return { ok: false, message: 'Insufficient Cashback / Income Wallet balance.' };
+    if (fromBalance < amt) return { ok: false, message: `Insufficient ${sourceWalletLabel} balance.` };
     const fromNewBalance = round2(fromBalance - amt);
     await t.exec(
       `UPDATE dbo.member_performance
-       SET availablecommissionwallet = COALESCE(availablecommissionwallet, 0) - @amt
+       SET ${sourceBalanceColumn} = COALESCE(${sourceBalanceColumn}, 0) - @amt
        WHERE regno = @r`,
       { r: sender, amt }
     );
@@ -674,7 +683,7 @@ async function executeIncomeWalletTransfer({
     await t.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
     const processId = Number(await t.scalar('SELECT COALESCE(MAX(processid), 0) + 1 FROM dbo.money_statements')) || 1;
     const cleanRemark = String(remark || '').trim().replace(/\s+/g, ' ').slice(0, 200);
-    const debitRemark = `Cashback distribution to ${toLogin} · Gross ${amt} · Recipient 50%, Referral 20%, Generation 20%, Admin 10%${cleanRemark ? ` · ${cleanRemark}` : ''}`.slice(0, 500);
+    const debitRemark = `[Source Wallet: ${sourceWalletLabel}] Cashback distribution to ${toLogin} · Gross ${amt} · Recipient 50%, Referral 20%, Generation 20%, Admin 10%${cleanRemark ? ` · ${cleanRemark}` : ''}`.slice(0, 500);
     await t.exec(
       `INSERT INTO dbo.money_statements
          (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, typeid,
@@ -713,11 +722,20 @@ async function executeIncomeWalletTransfer({
       'SELECT COALESCE(availablecommissionwallet, 0) AS balance FROM dbo.member_performance WHERE regno = @r',
       { r: recipient }
     );
+    const senderBalances = await t.queryOne(
+      `SELECT COALESCE(available_fund, 0) AS topup_balance,
+              COALESCE(availablecommissionwallet, 0) AS income_balance
+       FROM dbo.member_performance WHERE regno = @r`,
+      { r: sender }
+    );
 
     return {
       ok: true,
       transferRef: ref,
       fromBalance: fromNewBalance,
+      topupBalance: Number(senderBalances?.topup_balance || 0),
+      incomeBalance: Number(senderBalances?.income_balance || 0),
+      sourceWallet: normalizedSourceWallet,
       toBalance: Number(recipientWallet?.balance || 0),
       toLogin,
       recipientAmount: distribution.split.selfNet,

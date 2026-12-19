@@ -317,17 +317,22 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
 // from the seller CP wallet so a CP-only schema issue cannot block member transfers.
 router.get('/api/partner/cashback/income-balance', ...guard, asyncHandler(async (req, res) => {
   const memberRegno = await memberRegnoForPartner(Number(req.user.pmid));
+  let topupBalance = 0;
   let incomeBalance = 0;
   if (memberRegno > 0) {
     const perf = await db.queryOne(
       'affiliate',
-      'SELECT COALESCE(availablecommissionwallet, 0) AS available_commission FROM member_performance WHERE regno = @r LIMIT 1',
+      `SELECT COALESCE(available_fund, 0) AS available_fund,
+              COALESCE(availablecommissionwallet, 0) AS available_commission
+       FROM member_performance WHERE regno = @r LIMIT 1`,
       { r: memberRegno }
     );
+    topupBalance = Number(perf?.available_fund || 0);
     incomeBalance = Number(perf?.available_commission || 0);
   }
   res.json({
     status: 'true',
+    topupBalance,
     incomeBalance,
     memberRegno,
     memberLinked: memberRegno > 0,
@@ -644,11 +649,15 @@ router.post('/api/partner/cashback/topup-transfer', ...guard, requireKycApproved
   });
 }));
 
-// Instant Income Wallet to Income Wallet transfer from Partner's linked Member Income Wallet
+// Cashback distribution from the Partner's selected wallet to member Income Wallets.
 router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const input = readWalletTransferInput(req);
   if (input.error) return res.status(400).json({ status: 'false', message: input.error });
+  const sourceWallet = String(req.body?.sourceWallet || 'income').trim().toLowerCase();
+  if (sourceWallet !== 'income' && sourceWallet !== 'topup') {
+    return res.status(400).json({ status: 'false', message: 'Select a valid source wallet.' });
+  }
 
   const senderRegno = await memberRegnoForPartner(pmid);
   if (!senderRegno) {
@@ -672,6 +681,7 @@ router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApprove
     amount: input.amount,
     remark: input.remark || 'Partner Panel transfer',
     transferRef: input.requestId,
+    sourceWallet,
     pmid,
     shopName: shop?.companyname || `Shop #${pmid}`,
   });
@@ -685,9 +695,12 @@ router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApprove
     repeated: Boolean(trf.repeated),
     transferRef: trf.transferRef,
     message: trf.repeated
-      ? 'This cashback distribution was already completed. Your Income Wallet was not deducted again.'
-      : `₹${input.amount.toFixed(2)} distributed: ₹${Number(trf.recipientAmount || 0).toFixed(2)} to ${recipientName}, ₹${Number(trf.referralAmount || 0).toFixed(2)} referral, ₹${Number(trf.generationAmount || 0).toFixed(2)} generation and ₹${Number(trf.adminAmount || 0).toFixed(2)} admin.`,
-    incomeBalance: trf.fromBalance,
+      ? 'This cashback distribution was already completed. Your selected wallet was not debited again.'
+      : `₹${input.amount.toFixed(2)} distributed from ${sourceWallet === 'topup' ? 'Top-Up Wallet' : 'Income Wallet'}: ₹${Number(trf.recipientAmount || 0).toFixed(2)} to ${recipientName}, ₹${Number(trf.referralAmount || 0).toFixed(2)} referral, ₹${Number(trf.generationAmount || 0).toFixed(2)} generation and ₹${Number(trf.adminAmount || 0).toFixed(2)} admin.`,
+    sourceWallet,
+    sourceBalance: trf.fromBalance,
+    topupBalance: trf.topupBalance,
+    incomeBalance: trf.incomeBalance,
     distribution: {
       grossAmount: input.amount,
       recipientAmount: Number(trf.recipientAmount || 0),
@@ -706,7 +719,7 @@ router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApprove
   });
 }));
 
-// Linked member Income Wallet debit/credit history for the Partner transfer page.
+// Linked member wallet debit/credit history for the Partner transfer page.
 router.get('/api/partner/cashback/income-history', ...guard, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const memberRegno = await memberRegnoForPartner(pmid);
@@ -781,24 +794,106 @@ router.get('/api/partner/cashback/income-history', ...guard, asyncHandler(async 
     ),
   ]);
 
+  const cashbackTransferRefs = [...new Set(rows
+    .filter((row) => String(row.direction || '').toLowerCase() === 'dr'
+      && /^IWT-/i.test(String(row.reference || '')))
+    .map((row) => String(row.reference)))];
+  const payoutRows = cashbackTransferRefs.length
+    ? await db.query(
+      'affiliate',
+      `WITH transfer_refs AS (
+         SELECT unnest(@refs::text[]) AS transfer_ref
+       )
+       SELECT t.transfer_ref,
+              CASE
+                WHEN ms.referencenumber = t.transfer_ref || '-SELF' THEN 'Recipient'
+                WHEN ms.referencenumber = t.transfer_ref || '-DR' THEN 'Referral'
+                ELSE 'Generation Level ' || substring(ms.referencenumber FROM '-L([0-9]+)$')
+              END AS allocation,
+              ms.regno AS member_regno,
+              COALESCE(NULLIF(member.loginid, ''), NULLIF(member.username, ''), 'CG' || ms.regno::text) AS member_login,
+              trim(concat_ws(' ', member.fname, member.lname)) AS member_name,
+              COALESCE(ms.cr_amount, 0) AS amount,
+              ms.processdate AS credited_at
+       FROM transfer_refs t
+       JOIN dbo.money_statements ms
+         ON left(COALESCE(ms.referencenumber, ''), length(t.transfer_ref) + 1) = t.transfer_ref || '-'
+        AND lower(COALESCE(ms.crdrtype, '')) = 'cr'
+        AND COALESCE(ms.status, true) = true
+        AND (
+          ms.referencenumber = t.transfer_ref || '-SELF'
+          OR ms.referencenumber = t.transfer_ref || '-DR'
+          OR ms.referencenumber ~ ('^' || t.transfer_ref || '-L[0-9]+$')
+        )
+       LEFT JOIN dbo.member_master member ON member.regno = ms.regno
+       ORDER BY t.transfer_ref,
+                CASE
+                  WHEN ms.referencenumber = t.transfer_ref || '-SELF' THEN 1
+                  WHEN ms.referencenumber = t.transfer_ref || '-DR' THEN 2
+                  ELSE 3
+                END,
+                CASE
+                  WHEN ms.referencenumber ~ ('^' || t.transfer_ref || '-L[0-9]+$')
+                  THEN substring(ms.referencenumber FROM '-L([0-9]+)$')::int
+                  ELSE 0
+                END`,
+      { refs: cashbackTransferRefs }
+    )
+    : [];
+  const payoutsByTransfer = new Map();
+  for (const payout of payoutRows) {
+    const ref = String(payout.transfer_ref || '');
+    const items = payoutsByTransfer.get(ref) || [];
+    items.push({
+      allocation: String(payout.allocation || ''),
+      memberRegno: Number(payout.member_regno || 0),
+      memberLogin: String(payout.member_login || ''),
+      memberName: String(payout.member_name || ''),
+      amount: Number(payout.amount || 0),
+      creditedAt: payout.credited_at,
+    });
+    payoutsByTransfer.set(ref, items);
+  }
+
   return res.json({
     status: 'true',
     memberRegno,
-    rows: rows.map((row) => ({
-      id: Number(row.processid),
-      date: row.processdate,
-      direction: String(row.direction || '').toLowerCase() === 'cr' ? 'Cr' : 'Dr',
-      credit: Number(row.credit || 0),
-      debit: Number(row.debit || 0),
-      description: row.description || '',
-      oldBalance: Number(row.old_balance || 0),
-      balance: Number(row.balance || 0),
-      reference: row.reference || '',
-      completed: row.completed !== false,
-      counterpartyRegno: Number(row.counterparty_regno || 0),
-      counterpartyLogin: row.counterparty_login || '',
-      counterpartyName: row.counterparty_name || '',
-    })),
+    rows: rows.map((row) => {
+      const directionValue = String(row.direction || '').toLowerCase() === 'cr' ? 'Cr' : 'Dr';
+      const reference = String(row.reference || '');
+      const payouts = payoutsByTransfer.get(reference) || [];
+      const paidOut = payouts.reduce((sum, payout) => sum + payout.amount, 0);
+      const adminPool = payouts.length
+        ? Math.max(0, Math.round((Number(row.debit || 0) - paidOut) * 100) / 100)
+        : 0;
+      const distribution = adminPool > 0
+        ? [...payouts, {
+          allocation: 'Admin pool',
+          memberRegno: 0,
+          memberLogin: '',
+          memberName: 'Retained by admin',
+          amount: adminPool,
+          creditedAt: row.processdate,
+        }]
+        : payouts;
+      return {
+        id: Number(row.processid),
+        date: row.processdate,
+        direction: directionValue,
+        credit: Number(row.credit || 0),
+        debit: Number(row.debit || 0),
+        description: row.description || '',
+        oldBalance: Number(row.old_balance || 0),
+        balance: Number(row.balance || 0),
+        reference,
+        wallet: /Source Wallet: Top-Up Wallet/i.test(String(row.description || '')) ? 'Top-Up Wallet' : 'Income Wallet',
+        completed: row.completed !== false,
+        counterpartyRegno: Number(row.counterparty_regno || 0),
+        counterpartyLogin: row.counterparty_login || '',
+        counterpartyName: row.counterparty_name || '',
+        distribution: directionValue === 'Dr' && /^IWT-/i.test(reference) ? distribution : [],
+      };
+    }),
     total: Number(summary?.total || 0),
     credits: Number(summary?.credits || 0),
     debits: Number(summary?.debits || 0),
