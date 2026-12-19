@@ -6,6 +6,9 @@
  *   (Signup category dropdown: GET /api/storefront/pincode/:pincode?prime=1 in storefrontApi.js)
  *   GET  /api/locations/states?countryId=96          states (affiliate location master)
  *   GET  /api/locations/cities?stateId=              cities of a state; id = city code (city.ctid_col)
+ *   GET  /api/locations/districts?stateId=           districts of a state
+ *   GET  /api/locations/taluks?districtId=           place names of a district, suggested as taluks (no taluk master exists)
+ *   GET  /api/locations/zones?state=                 zone names used by franchises of a state (no zone master exists)
  *
  * Franchise (franchise JWT from /franchise/visitor_signup/SignIn; no franchise UI in this repo yet)
  *   GET  /api/franchise/meeting-types
@@ -165,6 +168,31 @@ router.get('/api/locations/cities', asyncHandler(async (req, res) => {
   const rows = await db.query('affiliate',
     'SELECT ctid_col, cityname FROM city WHERE sid = @sid AND COALESCE(active, true) = true ORDER BY cityname', { sid });
   res.json({ status: 'true', cities: rows.map((r) => ({ id: Number(r.ctid_col), name: r.cityname })) });
+}));
+
+router.get('/api/locations/districts', asyncHandler(async (req, res) => {
+  const sid = optId(req.query.stateId);
+  if (!sid) return res.json({ status: 'true', districts: [] });
+  const rows = await db.query('affiliate',
+    'SELECT did, districtname FROM district WHERE sid = @sid AND COALESCE(active, true) = true ORDER BY districtname', { sid });
+  res.json({ status: 'true', districts: rows.map((r) => ({ id: Number(r.did), name: r.districtname })) });
+}));
+
+router.get('/api/locations/taluks', asyncHandler(async (req, res) => {
+  const did = optId(req.query.districtId);
+  if (!did) return res.json({ status: 'true', taluks: [] });
+  const rows = await db.query('affiliate',
+    'SELECT DISTINCT cityname FROM city WHERE did = @did AND COALESCE(active, true) = true ORDER BY cityname', { did });
+  res.json({ status: 'true', taluks: rows.map((r) => r.cityname) });
+}));
+
+router.get('/api/locations/zones', asyncHandler(async (req, res) => {
+  const state = String(req.query.state || '').trim();
+  if (!state) return res.json({ status: 'true', zones: [] });
+  const rows = await db.query(DB,
+    `SELECT DISTINCT zone_name FROM dbo.commerza_franchises
+     WHERE lower(state_name) = lower(@state) AND zone_name <> '' ORDER BY zone_name`, { state });
+  res.json({ status: 'true', zones: rows.map((r) => r.zone_name) });
 }));
 
 // ======================================================================================

@@ -46,11 +46,42 @@ function ensureBulkSchema() {
         created_at TIMESTAMP NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+      -- who shares the commission: percent OF THE COMMISSION per level, set by admin on approval (see SPLIT_LEVELS)
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS commission_split JSONB NOT NULL DEFAULT '{}'::jsonb;
       CREATE INDEX IF NOT EXISTS ix_cbl_pmid ON dbo.commerza_bulk_listings (pmid, id DESC);
       CREATE INDEX IF NOT EXISTS ix_cbl_status ON dbo.commerza_bulk_listings (status, id DESC);
     `)).catch((e) => { ready = null; throw e; });
   }
   return ready;
+}
+
+/** Levels admin can share a listing's commission with; Commerzaa keeps whatever is not given to them. */
+const SPLIT_LEVELS = ['state', 'zone', 'district', 'taluk', 'town', 'merchant'];
+
+/**
+ * Validates admin's commission split: { level: percent of the commission }. Returns { error } or { split }, where split
+ * holds every level plus commerzaa (the rest), totalling 100.
+ */
+function readSplit(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Enter how the commission is split' };
+  if (Object.keys(body).some((k) => !SPLIT_LEVELS.includes(k))) return { error: 'Unknown level in the commission split' };
+  const split = {};
+  let given = 0;
+  for (const level of SPLIT_LEVELS) {
+    const n = Number(body[level] ?? 0);
+    if (!Number.isFinite(n) || n < 0 || n > 100) return { error: `The ${level} share must be between 0 and 100%` };
+    split[level] = round2(n);
+    given = round2(given + split[level]);
+  }
+  if (given > 100) return { error: `The commission split adds up to ${given}%. It cannot be more than 100%` };
+  split.commerzaa = round2(100 - given);
+  return { split };
+}
+
+/** Admin only: the saved split, or null when the listing has none (not approved yet, or approved before splits). */
+function splitOut(r) {
+  const s = r.commission_split;
+  return s && Object.keys(s).length ? s : null;
 }
 
 /** Listing as the partner (owner) and admin see it. */
@@ -270,6 +301,6 @@ function bulkItemOut(r) {
 }
 
 module.exports = {
-  STATUSES, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing,
+  STATUSES, SPLIT_LEVELS, readSplit, splitOut, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing,
   posId, text, bulkItems, bulkItemOut, bulkCategories, BULK_SORTS,
 };

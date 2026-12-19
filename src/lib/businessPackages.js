@@ -14,6 +14,7 @@
  *                           -> Town Franchise menu in the partner panel (opens the franchise portal, no own password)
  */
 const db = require('../db');
+const { ensureCommerzaSchema } = require('./commerzaSchema');
 
 const DB = 'shopping';
 const AREAS = ['partner', 'prime_seller', 'town_franchise'];
@@ -127,6 +128,10 @@ function requestOut(row) {
     packageCode: row.package_code || '',
     packageName: row.package_name || '',
     listPrice: Number(row.list_price || 0),
+    /** Area the package is for (Package Plans, partner packages only); '' / [] when none. Set by memberRequests. */
+    areaLevel: row.pkg_area_level || '',
+    areaNames: [row.pkg_area_taluk, row.pkg_area_district, row.pkg_area_zone, row.pkg_area_state].filter(Boolean),
+    areaPincodes: String(row.pkg_area_pincodes || '').split(',').filter(Boolean),
     amount: Number(row.amount || 0),
     durationDays: Number(row.duration_days || 0),
     bonusDays: Number(row.bonus_days || 0),
@@ -174,12 +179,16 @@ function requestOut(row) {
 
 /** Every request of a member except unfinished E-Wallet attempts, newest first. */
 async function memberRequests(regno) {
-  await ensureBusinessPackageSchema();
+  await Promise.all([ensureBusinessPackageSchema(), ensureCommerzaSchema()]);
+  // package_id points to another table for Prime Seller / Town Franchise, so only partner requests are joined.
   const rows = await db.query(
     DB,
-    `SELECT * FROM dbo.commerza_member_package_requests
-     WHERE (member_regno = @regno OR purchased_by_regno = @regno) AND status <> 'paying'
-     ORDER BY id DESC LIMIT 200`,
+    `SELECT r.*, p.area_level AS pkg_area_level, p.area_state AS pkg_area_state, p.area_zone AS pkg_area_zone,
+            p.area_district AS pkg_area_district, p.area_taluk AS pkg_area_taluk, p.area_pincodes AS pkg_area_pincodes
+     FROM dbo.commerza_member_package_requests r
+     LEFT JOIN dbo.commerza_packages p ON p.id = r.package_id AND r.area = 'partner'
+     WHERE (r.member_regno = @regno OR r.purchased_by_regno = @regno) AND r.status <> 'paying'
+     ORDER BY r.id DESC LIMIT 200`,
     { regno: Number(regno) }
   );
   return rows.map(requestOut);

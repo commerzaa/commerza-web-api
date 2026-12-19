@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
 const jwt = require('jsonwebtoken');
@@ -269,6 +270,9 @@ async function getPartnerSubscriptionState(pmid) {
       ? `Product catalog is not enabled for ${businessType || effectivePlan.package_type || 'this'} package.`
       : '';
 
+  // The package itself has no products ("Allow adding products" unticked): KYC or shop details cannot change that.
+  const productsNotInPackage = Boolean(effectivePlan) && (!typeAllows || !planAllows || maxProducts <= 0);
+
   return {
     kycApproved,
     kycStatus,
@@ -281,7 +285,9 @@ async function getPartnerSubscriptionState(pmid) {
     // Adding products needs Shop Registration AND KYC approval; orders, edits and stock need only the shop + package.
     canAddProducts,
     canManageProducts,
-    addProductsBlockedReason: !shopCompleted
+    addProductsBlockedReason: productsNotInPackage
+      ? productPermissionReason
+      : !shopCompleted
       ? 'Complete your Shop Registration in Shop Profile & KYC before adding products.'
       : !kycApproved
         ? (kycStatus === 'PENDING'
@@ -492,11 +498,15 @@ router.post('/api/partner/register', authLimiter, asyncHandler(async (req, res) 
 }));
 
 const activationOtpStore = new Map();
+const MAX_OTP_TRIES = 5;
+/** Shows the OTP on the page, for local testing only: set SHOW_DEV_OTP=true in the local .env, never on a server. */
+const showDevOtp = () => process.env.SHOW_DEV_OTP === 'true' && config.env !== 'production';
 
 function storeActivationOtp(key, otp) {
   activationOtpStore.set(String(key).toLowerCase(), {
     otp: String(otp),
     expiresAt: Date.now() + 10 * 60 * 1000,
+    tries: 0,
   });
 }
 
@@ -507,7 +517,10 @@ function verifyActivationOtp(key, otp) {
     activationOtpStore.delete(String(key).toLowerCase());
     return false;
   }
-  return entry.otp === String(otp).trim();
+  if (entry.otp === String(otp).trim()) return true;
+  entry.tries += 1;
+  if (entry.tries >= MAX_OTP_TRIES) activationOtpStore.delete(String(key).toLowerCase()); // a new OTP is needed
+  return false;
 }
 
 router.post('/api/partner/search-affiliates', asyncHandler(async (req, res) => {
@@ -607,16 +620,20 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
   const registeredShop = requestedType ? await registeredShopOfType(m, requestedType) : null;
   if (registeredShop) return shopAlreadyRegistered(res, m, registeredShop);
 
-  const targetEmail = email || String(m.emailid || '').trim();
+  // Only the member's registered email proves it is them; a typed email is used only when the member has none.
+  const registeredEmail = String(m.emailid || '').trim();
+  if (registeredEmail && email && email.toLowerCase() !== registeredEmail.toLowerCase()) {
+    return res.status(400).json({ status: 'false', message: 'Use the Email ID registered on your Member account. The OTP is sent only to that email.' });
+  }
+  const targetEmail = registeredEmail || email;
   if (!targetEmail) {
     return res.status(400).json({ status: 'false', message: 'Email ID is required to send Email OTP' });
   }
 
   const mailer = require('../lib/mailer');
-  const otp = '1234';
+  const otp = String(crypto.randomInt(100000, 1000000));
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  storeActivationOtp(loginId, otp);
-  storeActivationOtp(targetEmail, otp);
+  storeActivationOtp(loginId, otp); // valid for this member only
 
   // Sent from the Gmail account in .env (src/lib/mailer.js)
   let emailSent = false;
@@ -629,12 +646,17 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     }
   }
 
+  if (!emailSent && !showDevOtp()) {
+    activationOtpStore.delete(loginId.toLowerCase());
+    return res.status(503).json({ status: 'false', message: 'The OTP email could not be sent. Please try again in a few minutes.' });
+  }
+
   res.json({
     status: 'true',
     email: targetEmail,
     emailSent,
-    message: emailSent ? `Email OTP sent to ${targetEmail}.` : 'Use default OTP 1234 to verify.',
-    ...(!emailSent || config.env !== 'production' ? { devOtp: otp } : {}),
+    message: emailSent ? `Email OTP sent to ${targetEmail}.` : 'Email could not be sent. Use the test OTP shown here.',
+    ...(showDevOtp() ? { devOtp: otp } : {}),
   });
 }));
 
@@ -647,7 +669,7 @@ router.post('/api/partner/verify-activation-otp', authLimiter, asyncHandler(asyn
 
   const m = await findAffiliateMember(affiliateId || email || mobile);
   const otpKeyLogin = m ? String(m.loginid || m.username || `CO${m.regno}`).trim() : '';
-  const ok = (otpKeyLogin && verifyActivationOtp(otpKeyLogin, otp)) || (email && verifyActivationOtp(email, otp));
+  const ok = otpKeyLogin && verifyActivationOtp(otpKeyLogin, otp);
   if (!ok) {
     return res.status(400).json({ status: 'false', verified: false, message: 'Invalid or expired OTP' });
   }
@@ -733,8 +755,7 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   if (registeredShop) return shopAlreadyRegistered(res, m, registeredShop);
 
   const loginId = memberLoginId(m);
-  const otpValid = verifyActivationOtp(loginId, otp) || (email && verifyActivationOtp(email, otp));
-  if (!otpValid) {
+  if (!verifyActivationOtp(loginId, otp)) {
     return res.status(400).json({ status: 'false', message: 'Invalid or expired OTP' });
   }
   // Checked after the OTP (only the owner learns this) and before it is used up, so they can retry with another password.
@@ -748,7 +769,6 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
     });
   }
   activationOtpStore.delete(loginId.toLowerCase());
-  if (email) activationOtpStore.delete(email.toLowerCase());
 
   const encPw = Encryptword(password) || password;
   const mEmail = email || String(m.emailid || '').trim();
@@ -1491,7 +1511,7 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
         days: Number(pkg.duration_days || 365),
         bonusDays: Number(pkg.bonus_days || 0),
         effectiveDays: Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0),
-        maxProducts: Number(pkg.max_products || 25),
+        maxProducts: pkg.can_add_products === false ? 0 : Number(pkg.max_products || 25), // 0 = "Allow adding products" unticked
         local: Boolean(pkg.local_delivery_allowed),
         sr: Boolean(pkg.shiprocket_allowed),
         features: JSON.stringify(pkg.features_json || []),
@@ -1674,7 +1694,7 @@ router.post('/api/partner/packages/purchase', ...guard, asyncHandler(async (req,
       days: Number(pkg.duration_days || 365),
       bonusDays: Number(pkg.bonus_days || 0),
       effectiveDays: Number(pkg.duration_days || 365) + Number(pkg.bonus_days || 0),
-      maxProducts: Number(pkg.max_products || 25),
+      maxProducts: pkg.can_add_products === false ? 0 : Number(pkg.max_products || 25), // 0 = "Allow adding products" unticked
       local: Boolean(pkg.local_delivery_allowed),
       sr: Boolean(pkg.shiprocket_allowed),
       features: JSON.stringify(pkg.features_json || []),
@@ -6056,3 +6076,4 @@ router.post('/api/partner/withdrawals', ...guard, asyncHandler(async (req, res) 
 
 module.exports = router;
 module.exports.getPartnerSubscriptionState = getPartnerSubscriptionState;
+module.exports.requireApprovedSubscription = requireApprovedSubscription;

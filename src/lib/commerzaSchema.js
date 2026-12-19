@@ -519,6 +519,13 @@ async function _runEnsureCommerzaSchema() {
     -- HSN / SAC code (mandatory on Package Plans, NULL until admin sets it) and GST rate (src/lib/packageTax.js); prices include GST.
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS hsn_code VARCHAR(8);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2) NOT NULL DEFAULT 18;
+    -- Area the package is for (src/lib/packageArea.js): area_level is state | zone | district | taluk | pincode, NULL = all areas.
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_level VARCHAR(10);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_state VARCHAR(100);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_zone VARCHAR(100);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_pincodes TEXT; -- comma separated, level pincode only
 
     -- One row per package purchase: the referral commission paid for it (src/lib/referralCommission.js).
     CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (

@@ -630,20 +630,24 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
 
   // 3. E-Wallet: already paid, so the package is approved now (no admin step). If that cannot be done (e.g. the
   //    Prime slot or franchise pincode was taken meanwhile), the request stays pending for admin as before.
+  //    A coupon that covers the whole amount leaves nothing to collect, so that is approved now too, also for cash.
+  const freeByCoupon = couponDiscount > 0 && amount === 0;
   let autoApproved = false;
   let autoNote = '';
-  if (paymentMode === 'ewallet' && reserved.status === 'pending') {
+  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending') {
     try {
-      const out = await approvePendingRequest(Number(reserved.id), { by: 'Auto (E-Wallet payment)' });
+      const out = await approvePendingRequest(Number(reserved.id), freeByCoupon
+        ? { by: 'Auto (100% coupon)', body: { paymentMode: 'cash', amount: 0, notes: `Nothing to pay: coupon ${couponCode}` } }
+        : { by: 'Auto (E-Wallet payment)' });
       if (out.done) {
         reserved = out.done;
         autoApproved = true;
         autoNote = `${out.done.invoice_number ? ` Tax invoice ${out.done.invoice_number} issued.` : ''}${out.commissionNote}`;
       } else {
-        console.warn('[business-packages] E-Wallet auto-approval left for admin', reserved.id, out.error);
+        console.warn('[business-packages] auto-approval left for admin', reserved.id, out.error);
       }
     } catch (e) {
-      console.error('[business-packages] E-Wallet auto-approval failed', reserved.id, e.message);
+      console.error('[business-packages] auto-approval failed', reserved.id, e.message);
     }
   }
 
@@ -655,7 +659,11 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     ? ` Coupon ${couponCode} saved you ${money(couponDiscount)}.`
     : '';
   let message;
-  if (paymentMode === 'cash') {
+  if (freeByCoupon) {
+    message = autoApproved
+      ? `${pkg.name} (${type.name}) activated. Nothing to pay. It is now active in your partner panel.${autoNote}`
+      : `${pkg.name} (${type.name}) request sent to admin for approval. Nothing to pay.`;
+  } else if (paymentMode === 'cash') {
     message = `${pkg.name} (${type.name}) request sent to admin. Pay ${money(amount)} to admin; the package opens in your partner panel once admin approves it.`;
   } else if (autoApproved) {
     message = `${pkg.name} (${type.name}) bought with your E-Wallet (${money(amount)}) and activated. It is now active in your partner panel.${autoNote}`;
@@ -1038,7 +1046,8 @@ function readCashPayment(body, row) {
 
 /**
  * Approves a pending request: opens the package in the member's partner shop, issues the tax invoice and pays the
- * referral commission. Used by admin (Member Package Requests) and automatically for E-Wallet purchases.
+ * referral commission. Used by admin (Member Package Requests) and automatically for E-Wallet purchases and
+ * purchases fully covered by a coupon.
  * Returns { done, commissionNote } or { error, httpStatus }.
  */
 async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
@@ -1138,7 +1147,7 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
           {
             pmid: acct.pmid, pkgId: Number(row.package_id), pkgName: row.package_name,
             days: Number(row.duration_days || 365), bonus: Number(row.bonus_days || 0), effective: effectiveDays,
-            maxProducts: Number(pkg?.max_products || 25),
+            maxProducts: pkg?.can_add_products === false ? 0 : Number(pkg?.max_products || 25), // 0 = "Allow adding products" unticked
             local: pkg ? Boolean(pkg.local_delivery_allowed) : true,
             sr: pkg ? Boolean(pkg.shiprocket_allowed) : true,
             features: JSON.stringify(pkg?.features_json || []),

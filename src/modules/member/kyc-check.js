@@ -395,9 +395,16 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
 let gstColumnsReady = null;
 function ensureGstColumns() {
   if (!gstColumnsReady) {
+    // Altered only when a column is missing: locally this is a view (database/compat_affiliate_dbo_views.sql), which cannot be altered.
     gstColumnsReady = exec(DB, `
-      ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstno VARCHAR(15);
-      ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstimg VARCHAR(200);
+      DO $$
+      BEGIN
+        IF (SELECT COUNT(*) FROM pg_attribute WHERE attrelid = 'dbo.tbl_member_kyc_details'::regclass
+              AND attname IN ('gstno', 'gstimg') AND NOT attisdropped) < 2 THEN
+          ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstno VARCHAR(15);
+          ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstimg VARCHAR(200);
+        END IF;
+      END $$;
     `).catch((e) => { gstColumnsReady = null; throw e; });
   }
   return gstColumnsReady;

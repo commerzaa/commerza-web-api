@@ -24,7 +24,9 @@
  *
  * Admin (backoffice token)
  *   GET    /api/admin/bulk-listings?status=&search=&page=&limit=
- *   POST   /api/admin/bulk-listings/:id/approve   { note? }
+ *   POST   /api/admin/bulk-listings/:id/approve   { note?, split: { state, zone, district, taluk, town, merchant } }
+ *                                               split = percent of the commission per level; Commerzaa keeps the rest.
+ *                                               Only recorded on the listing, nothing is paid out; sellers never see it
  *   POST   /api/admin/bulk-listings/:id/reject    { reason }
  */
 const express = require('express');
@@ -36,9 +38,11 @@ const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const {
   STATUSES, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing, posId, text,
-  bulkItems, bulkItemOut, bulkCategories,
+  bulkItems, bulkItemOut, bulkCategories, readSplit, splitOut,
 } = require('../lib/bulkListings');
 const { memberRegnoForPartner } = require('../lib/memberAccount');
+
+const { requireApprovedSubscription } = require('./partnerApi');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -48,7 +52,10 @@ const adminGuard = [auth, requireType('admin'), adminAccess];
 const bad = (res, message) => res.status(400).json({ status: 'false', message });
 const notFound = (res, message = 'Bulk listing not found') => res.status(404).json({ status: 'false', message });
 
-/** Any seller may send bulk requests; the member regno is kept on the listing. */
+/**
+ * Any seller whose package allows products may send bulk requests (requireApprovedSubscription on POST / PUT); the member
+ * regno is kept on the listing.
+ */
 const withSchema = asyncHandler(async (req, res, next) => {
   await ensureBulkSchema();
   req.bulkRegno = await memberRegnoForPartner(Number(req.user.pmid), Number(req.user.memberRegno || 0));
@@ -111,7 +118,7 @@ router.get('/api/partner/bulk/listings', ...partnerGuard, withSchema, asyncHandl
   res.json({ status: 'true', listings: rows.map(listingOut), counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])) });
 }));
 
-router.post('/api/partner/bulk/listings', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
+router.post('/api/partner/bulk/listings', ...partnerGuard, requireApprovedSubscription, withSchema, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const { error, values } = await readListing(req.body, pmid);
   if (error) return bad(res, error);
@@ -119,7 +126,7 @@ router.post('/api/partner/bulk/listings', ...partnerGuard, withSchema, asyncHand
   res.status(201).json({ status: 'true', message: 'Bulk details sent to admin for approval', listing: listingOut(row) });
 }));
 
-router.put('/api/partner/bulk/listings/:id', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
+router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSubscription, withSchema, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const id = posId(req.params.id);
   const current = id ? await db.queryOne(DB, 'SELECT status FROM dbo.commerza_bulk_listings WHERE id = @id AND pmid = @pmid', { id, pmid }) : null;
@@ -133,6 +140,7 @@ router.put('/api/partner/bulk/listings/:id', ...partnerGuard, withSchema, asyncH
          unit_code = @unitCode, unit_label = @unitLabel, min_qty = @minQty, price_per_unit = @pricePerUnit,
          available_qty = @availableQty, commission_type = @commissionType, commission_value = @commissionValue,
          commission_per_unit = @commissionPerUnit, status = 'pending', reject_reason = '', admin_note = '',
+         commission_split = '{}'::jsonb,
          reviewed_by = '', reviewed_at = NULL, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
      RETURNING *`,
@@ -200,6 +208,7 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
     status: 'true',
     listings: rows.map((r) => ({
       ...listingOut(r),
+      commissionSplit: splitOut(r),
       seller: { pmid: Number(r.pmid), name: r.companyname || '', mobile: r.mobileno || '', email: r.comemailid || '', city: r.city || '', state: r.state || '' },
     })),
     counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
@@ -209,12 +218,14 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
 
 router.post('/api/admin/bulk-listings/:id/approve', ...adminGuard, asyncHandler(async (req, res) => {
   await ensureBulkSchema();
+  const { error, split } = readSplit(req.body?.split);
+  if (error) return bad(res, error);
   const row = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_bulk_listings
-     SET status = 'approved', reject_reason = '', admin_note = @note, reviewed_by = @by, reviewed_at = NOW(), updated_at = NOW()
+     SET status = 'approved', commission_split = @split::jsonb, reject_reason = '', admin_note = @note, reviewed_by = @by, reviewed_at = NOW(), updated_at = NOW()
      WHERE id = @id AND status = 'pending' RETURNING *`,
-    { id: posId(req.params.id), note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
+    { id: posId(req.params.id), split: JSON.stringify(split), note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
   );
   if (!row) return bad(res, 'Only a pending listing can be approved');
   res.json({ status: 'true', message: `${row.product_name} approved and listed for Bulk Sellers`, listing: listingOut(row) });

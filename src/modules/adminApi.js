@@ -22,6 +22,7 @@ const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 const { readPackageTax } = require('../lib/packageTax');
+const { readPackageArea } = require('../lib/packageArea');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
@@ -480,9 +481,11 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   const offer = resolveOfferChange(req.body || {}, price);
   const commission = readPackageCommissions(req.body);
   const tax = readPackageTax(req.body);
+  const area = readPackageArea(req.body);
   const validationErr = firstError([
     commission.error || null,
     tax.error || null,
+    area.error,
     checkText(code, 'Package code', { required: true, min: 2, max: 40 }),
     checkText(name, 'Package name', { required: true, min: 2, max: 120 }),
     checkNumber(price, 'Package price', { required: true, min: 0, max: 10000000 }),
@@ -505,16 +508,19 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        max_products, can_add_products, local_delivery_allowed, shiprocket_allowed, features_json, is_active,
        referral_commission_type, referral_commission_value,
        generation_commission_type, generation_commission_value,
-       buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate
+       buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate,
+       area_level, area_state, area_zone, area_district, area_taluk, area_pincodes
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() END,
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @maxProducts, @canAdd, @local, @sr, @features::jsonb, @active, @commType, @commValue,
-       @genType, @genValue, @cbType, @cbValue, @hsn, @gst
+       @genType, @genValue, @cbType, @cbValue, @hsn, @gst,
+       @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes
      ) RETURNING *`,
     {
+      areaLevel: area.level, areaState: area.state, areaZone: area.zone, areaDistrict: area.district, areaTaluk: area.taluk, areaPincodes: area.pincodes,
       code: String(code).toUpperCase().trim(),
       hsn: tax.hsnCode,
       gst: tax.gstRate,
@@ -574,8 +580,10 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
   }
   const bonusDays = b.bonusDays === undefined ? null : Number(b.bonusDays);
   const tax = readPackageTax(b, { partial: true });
+  const area = readPackageArea(b);
   const validationErr = firstError([
     tax.error || null,
+    area.error,
     bonusDays !== null ? checkNumber(bonusDays, 'Bonus days', { required: true, min: 0, max: 3650 }) : null,
     bonusDays !== null && !Number.isInteger(bonusDays) ? 'Bonus days must be a whole number' : null,
   ]);
@@ -608,11 +616,19 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          buyer_cashback_type = CASE WHEN @cbChanged THEN @cbType ELSE buyer_cashback_type END,
          buyer_cashback_value = CASE WHEN @cbChanged THEN @cbValue ELSE buyer_cashback_value END,
          hsn_code = COALESCE(@hsn, hsn_code),
-         gst_rate = COALESCE(@gst::numeric, gst_rate)
+         gst_rate = COALESCE(@gst::numeric, gst_rate),
+         area_level = CASE WHEN @areaChanged THEN @areaLevel ELSE area_level END,
+         area_state = CASE WHEN @areaChanged THEN @areaState ELSE area_state END,
+         area_zone = CASE WHEN @areaChanged THEN @areaZone ELSE area_zone END,
+         area_district = CASE WHEN @areaChanged THEN @areaDistrict ELSE area_district END,
+         area_taluk = CASE WHEN @areaChanged THEN @areaTaluk ELSE area_taluk END,
+         area_pincodes = CASE WHEN @areaChanged THEN @areaPincodes ELSE area_pincodes END
      WHERE id = @id
      RETURNING *`,
     {
       id,
+      areaChanged: area.changed,
+      areaLevel: area.level, areaState: area.state, areaZone: area.zone, areaDistrict: area.district, areaTaluk: area.taluk, areaPincodes: area.pincodes,
       hsn: tax.hsnCode,
       gst: tax.gstRate,
       code: b.code ? String(b.code).toUpperCase().trim() : null,
