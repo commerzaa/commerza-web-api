@@ -615,10 +615,14 @@ async function executeIncomeWalletTransfer({
        ORDER BY processid DESC LIMIT 1`,
       { sender, ref }
     );
-    const [fromMem, toMem] = await Promise.all([
-      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: sender }),
-      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: recipient }),
-    ]);
+    const fromMem = await t.queryOne(
+      "SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1",
+      { r: sender }
+    );
+    const toMem = await t.queryOne(
+      "SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1",
+      { r: recipient }
+    );
     if (!fromMem || !toMem) return { ok: false, message: 'Sender or recipient member account was not found.' };
     const fromLogin = String(fromMem.loginid || `CG${sender}`);
     const toLogin = String(toMem.loginid || `CG${recipient}`);
