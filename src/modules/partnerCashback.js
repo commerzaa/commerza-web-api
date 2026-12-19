@@ -664,12 +664,16 @@ router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApprove
     return res.status(400).json({ status: 'false', message: 'You cannot transfer Income Wallet funds to your own account.' });
   }
 
+  const shop = await db.queryOne(DB, 'SELECT companyname FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+
   const trf = await executeIncomeWalletTransfer({
     fromRegno: senderRegno,
     toRegno: recipientRegno,
     amount: input.amount,
     remark: input.remark || 'Partner Panel transfer',
     transferRef: input.requestId,
+    pmid,
+    shopName: shop?.companyname || `Shop #${pmid}`,
   });
   if (!trf.ok) {
     return res.status(400).json({ status: 'false', message: trf.message || 'Income Wallet transfer failed.' });
@@ -681,9 +685,18 @@ router.post('/api/partner/cashback/income-transfer', ...guard, requireKycApprove
     repeated: Boolean(trf.repeated),
     transferRef: trf.transferRef,
     message: trf.repeated
-      ? 'This transfer was already completed. Cashback / Income Wallet balance was not deducted again.'
-      : `₹${input.amount.toFixed(2)} sent from Cashback / Income Wallet to ${recipientName} (${recipient.loginid}).`,
+      ? 'This cashback distribution was already completed. Your Income Wallet was not deducted again.'
+      : `₹${input.amount.toFixed(2)} distributed: ₹${Number(trf.recipientAmount || 0).toFixed(2)} to ${recipientName}, ₹${Number(trf.referralAmount || 0).toFixed(2)} referral, ₹${Number(trf.generationAmount || 0).toFixed(2)} generation and ₹${Number(trf.adminAmount || 0).toFixed(2)} admin.`,
     incomeBalance: trf.fromBalance,
+    distribution: {
+      grossAmount: input.amount,
+      recipientAmount: Number(trf.recipientAmount || 0),
+      referralAmount: Number(trf.referralAmount || 0),
+      generationAmount: Number(trf.generationAmount || 0),
+      adminAmount: Number(trf.adminAmount || 0),
+      referralMember: trf.directCredited || null,
+      generationLevels: trf.levelsCredited || [],
+    },
     recipient: {
       regno: recipientRegno,
       loginId: recipient.loginid,

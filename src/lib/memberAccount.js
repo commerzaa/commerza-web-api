@@ -15,6 +15,7 @@ const crypto = require('crypto');
 const db = require('../db');
 const { Encryptword } = require('../utils/crypto');
 const { memberRequests } = require('./businessPackages');
+const { round2, calculateClusterOfferSplit, applyAffiliateCashbackSplit } = require('./cashbackSplit');
 
 const DB = 'shopping';
 
@@ -587,9 +588,143 @@ async function executeTopupWalletTransfer(args) {
   return executeMemberWalletTransfer({ ...args, wallet: 'topup' });
 }
 
-/** Atomically transfers Cashback / Income Wallet balance without counting it as newly earned income. */
-async function executeIncomeWalletTransfer(args) {
-  return executeMemberWalletTransfer({ ...args, wallet: 'income' });
+/**
+ * Debits a gross cashback amount from the sender and distributes it atomically:
+ * 50% recipient, 20% direct referrer, 20% generation (10 x 2%), 10% admin.
+ * Missing direct/generation allocations are retained in the admin pool.
+ */
+async function executeIncomeWalletTransfer({
+  fromRegno, toRegno, amount, remark = '', transferRef = '', pmid = 0, shopName = '',
+}) {
+  const amt = round2(Number(amount || 0));
+  const sender = Number(fromRegno || 0);
+  const recipient = Number(toRegno || 0);
+  if (!Number.isFinite(amt) || amt <= 0) return { ok: false, message: 'Enter a valid amount.' };
+  if (!sender || !recipient) return { ok: false, message: 'Invalid sender or recipient account.' };
+  if (sender === recipient) return { ok: false, message: 'Cannot transfer to your own account.' };
+  const suppliedRef = String(transferRef || '').trim();
+  const ref = `IWT-${suppliedRef || crypto.randomUUID()}`.slice(0, 100);
+  const expectedSplit = calculateClusterOfferSplit(amt, { deductCharges: false });
+
+  return db.tx('affiliate', async (t) => {
+    await t.query('SELECT pg_advisory_xact_lock(hashtext(@key))', { key: `member-wallet-transfer:${ref}` });
+    const previous = await t.queryOne(
+      `SELECT COALESCE(dr_amount, 0) AS amount, COALESCE(balance, 0) AS balance, COALESCE(typeid, 0) AS recipient
+       FROM dbo.money_statements
+       WHERE regno = @sender AND lower(COALESCE(crdrtype, '')) = 'dr' AND referencenumber = @ref
+       ORDER BY processid DESC LIMIT 1`,
+      { sender, ref }
+    );
+    const [fromMem, toMem] = await Promise.all([
+      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: sender }),
+      t.queryOne("SELECT COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CG' || regno::text) AS loginid FROM dbo.member_master WHERE regno = @r LIMIT 1", { r: recipient }),
+    ]);
+    if (!fromMem || !toMem) return { ok: false, message: 'Sender or recipient member account was not found.' };
+    const fromLogin = String(fromMem.loginid || `CG${sender}`);
+    const toLogin = String(toMem.loginid || `CG${recipient}`);
+
+    if (previous) {
+      if (Number(previous.amount) !== amt || Number(previous.recipient) !== recipient) {
+        return { ok: false, message: 'This transfer request was already used with different details. Please start a new transfer.' };
+      }
+      const paid = await t.queryOne(
+        `SELECT
+           COALESCE(SUM(CASE WHEN referencenumber = @directRef THEN cr_amount ELSE 0 END), 0) AS direct_paid,
+           COALESCE(SUM(CASE WHEN referencenumber LIKE @levelRefs THEN cr_amount ELSE 0 END), 0) AS generation_paid
+         FROM dbo.money_statements
+         WHERE referencenumber = @directRef OR referencenumber LIKE @levelRefs`,
+        { directRef: `${ref}-DR`, levelRefs: `${ref}-L%` }
+      );
+      const directPaid = round2(paid?.direct_paid || 0);
+      const generationPaid = round2(paid?.generation_paid || 0);
+      const adminPool = round2(Math.max(0, amt - expectedSplit.selfNet - directPaid - generationPaid));
+      return {
+        ok: true,
+        repeated: true,
+        transferRef: ref,
+        fromBalance: Number(previous.balance || 0),
+        toLogin,
+        recipientAmount: expectedSplit.selfNet,
+        referralAmount: directPaid,
+        generationAmount: generationPaid,
+        adminAmount: adminPool,
+        split: { ...expectedSplit, directCreditedAmount: directPaid, allocatedGenGross: generationPaid, adminPool },
+      };
+    }
+
+    const senderWallet = await t.queryOne(
+      `SELECT COALESCE(availablecommissionwallet, 0) AS balance
+       FROM dbo.member_performance WHERE regno = @r FOR UPDATE`,
+      { r: sender }
+    );
+    const fromBalance = Number(senderWallet?.balance || 0);
+    if (fromBalance < amt) return { ok: false, message: 'Insufficient Cashback / Income Wallet balance.' };
+    const fromNewBalance = round2(fromBalance - amt);
+    await t.exec(
+      `UPDATE dbo.member_performance
+       SET availablecommissionwallet = COALESCE(availablecommissionwallet, 0) - @amt
+       WHERE regno = @r`,
+      { r: sender, amt }
+    );
+
+    await t.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
+    const processId = Number(await t.scalar('SELECT COALESCE(MAX(processid), 0) + 1 FROM dbo.money_statements')) || 1;
+    const cleanRemark = String(remark || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    const debitRemark = `Cashback distribution to ${toLogin} · Gross ${amt} · Recipient 50%, Referral 20%, Generation 20%, Admin 10%${cleanRemark ? ` · ${cleanRemark}` : ''}`.slice(0, 500);
+    await t.exec(
+      `INSERT INTO dbo.money_statements
+         (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, typeid,
+          status, traceno, old_bal, balance, transactiontype, referencenumber)
+       VALUES
+         (@pid, @sender, NOW(), 'Dr', 0, @amt, @remarks, 'Cashback Distribution', @recipient,
+          true, @ref, @oldBal, @newBal, 3, @ref)`,
+      {
+        pid: processId,
+        sender,
+        recipient,
+        amt,
+        remarks: debitRemark,
+        ref,
+        oldBal: fromBalance,
+        newBal: fromNewBalance,
+      }
+    );
+
+    const distribution = await applyAffiliateCashbackSplit({
+      transaction: t,
+      totalCp: amt,
+      selfMemberRegno: recipient,
+      creditSelfToMember: true,
+      fromLabel: fromLogin,
+      idempotencyPrefix: ref,
+      deductCharges: false,
+      recordLegacyTracking: true,
+      counterpartyRegno: sender,
+      transactionType: 3,
+      pmid: Number(pmid || 0),
+      shopName: shopName || 'Partner Income Wallet',
+      orderNo: ref,
+    });
+    const recipientWallet = await t.queryOne(
+      'SELECT COALESCE(availablecommissionwallet, 0) AS balance FROM dbo.member_performance WHERE regno = @r',
+      { r: recipient }
+    );
+
+    return {
+      ok: true,
+      transferRef: ref,
+      fromBalance: fromNewBalance,
+      toBalance: Number(recipientWallet?.balance || 0),
+      toLogin,
+      recipientAmount: distribution.split.selfNet,
+      referralAmount: distribution.split.directCreditedAmount,
+      generationAmount: distribution.split.allocatedGenGross,
+      adminAmount: distribution.split.adminPool,
+      split: distribution.split,
+      directCredited: distribution.directCredited,
+      levelsCredited: distribution.levelsCredited,
+    };
+  });
 }
 
 module.exports = {
