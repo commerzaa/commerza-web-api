@@ -62,7 +62,7 @@ const CASHBACK_SCHEMA_REQUIRED = Object.freeze({
     'mcid', 'merchant_id', 'cash_back_bill_amout_flag', 'cash_back_reciept_upload_flag',
     'cash_back_type', 'cash_back_value', 'min_purchase_amount',
   ],
-  commerza_seller_cp_wallet: ['pmid', 'credit_cp', 'used_cp', 'available_cp', 'updated_at'],
+  commerza_seller_cp_wallet: ['pmid', 'credit_cp', 'used_cp', 'available_cp', 'reserved_cp', 'updated_at'],
   commerza_seller_cp_requests: [
     'id', 'pmid', 'bank_name', 'amount', 'cp_points', 'paymode', 'reference_no',
     'reference_date', 'tx_id', 'receipt_url', 'remark', 'admin_remark', 'status',
@@ -313,6 +313,27 @@ router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHa
 }));
 
 // 2. Balance & Banks
+// Income Wallet transfer is backed by the affiliate member wallet. Keep it independent
+// from the seller CP wallet so a CP-only schema issue cannot block member transfers.
+router.get('/api/partner/cashback/income-balance', ...guard, asyncHandler(async (req, res) => {
+  const memberRegno = await memberRegnoForPartner(Number(req.user.pmid));
+  let incomeBalance = 0;
+  if (memberRegno > 0) {
+    const perf = await db.queryOne(
+      'affiliate',
+      'SELECT COALESCE(availablecommissionwallet, 0) AS available_commission FROM member_performance WHERE regno = @r LIMIT 1',
+      { r: memberRegno }
+    );
+    incomeBalance = Number(perf?.available_commission || 0);
+  }
+  res.json({
+    status: 'true',
+    incomeBalance,
+    memberRegno,
+    memberLinked: memberRegno > 0,
+  });
+}));
+
 router.get('/api/partner/cashback/balance', ...guard, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const [wallet, memberRegno] = await Promise.all([
