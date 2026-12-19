@@ -15,6 +15,7 @@ const db = require('../db');
 const config = require('../config');
 const { Encryptword } = require('../utils/crypto');
 const { ensureRefreshTokenTable } = require('./refreshTokens');
+const { findMemberByRegno, memberRegnoForPartner, passwordUsedFor, passwordUsedMessage } = require('./memberAccount');
 
 const DB = 'shopping';
 const TOKEN_TTL_MINUTES = 30;
@@ -131,6 +132,12 @@ async function resetPasswordWithToken(token, newPassword) {
       { hash }
     );
     if (!row) return 'This reset link is invalid or has expired.';
+
+    // Refused before the link is used up, so the partner can retry with another password.
+    const login = await t.queryOne('SELECT pmid FROM portal_login WHERE plid = @plid', { plid: row.plid });
+    const member = await findMemberByRegno(await memberRegnoForPartner(Number(login?.pmid || 0)));
+    const usedFor = member ? await passwordUsedFor(member, newPassword, row.plid) : null;
+    if (usedFor) return passwordUsedMessage(usedFor);
 
     // portal_login keeps the legacy 3DES format: other legacy apps verify partner passwords with it.
     await t.exec('UPDATE portal_login SET password = @pw WHERE plid = @plid', {

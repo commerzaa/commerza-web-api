@@ -237,6 +237,38 @@ async function memberShops(m) {
   return rows.map(shopOut).map(({ password, ...r }) => r);
 }
 
+/**
+ * Where the member already uses `password`: 'Member' (member login), the business type of a registered shop
+ * ('Prime Seller', ...), or null when it is not in use. Passwords are stored encrypted or, in old rows, as plain text.
+ * `exceptPlid`: the shop login whose password is being changed, left out of the check.
+ */
+async function passwordUsedFor(m, password, exceptPlid = 0) {
+  await ensureShopSchema();
+  const stored = [String(password), Encryptword(password)].filter(Boolean);
+  const shop = await db.queryOne(
+    DB,
+    `SELECT ${SHOP_COLUMNS}
+     FROM portal_login pl
+     LEFT JOIN portal_master pm ON pm.pmid = pl.pmid
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     ${TYPE_JOIN}
+     WHERE (lower(pl.loginid) = lower(@login) OR b.member_regno = @regno)
+       AND pm.isverified = 1 AND pl.plid <> @exceptPlid AND pl.password = ANY(@stored::text[])
+     ORDER BY pl.plid LIMIT 1`,
+    { regno: Number(m.regno), login: memberLoginId(m), stored, exceptPlid: Number(exceptPlid || 0) }
+  );
+  if (shop) return shop.business_type || 'Partner';
+  const member = await db.queryOne(
+    'affiliate',
+    `SELECT 1 AS x FROM dbo.member_login
+     WHERE regno = @regno AND convert_from(password, 'UTF8') = ANY(@stored::text[]) LIMIT 1`,
+    { regno: Number(m.regno), stored }
+  );
+  return member ? 'Member' : null;
+}
+
+const passwordUsedMessage = (usedFor) => `This password is already used for your ${usedFor} login. Please set a different partner password.`;
+
 /** A login id for a new shop: the affiliate id for the first one, `AFFID-TYPE` for the others (login ids are unique). */
 async function freeLoginId(tx, m, businessType) {
   const base = memberLoginId(m);
@@ -759,6 +791,8 @@ module.exports = {
   findPartnerAccount,
   ensurePartnerAccount,
   memberShops,
+  passwordUsedFor,
+  passwordUsedMessage,
   ensureShopSchema,
   memberRegnoForPartner,
   memberAccountLoginState,

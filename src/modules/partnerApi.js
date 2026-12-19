@@ -17,7 +17,7 @@ const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
 const {
   findAffiliateMember, findMemberByRegno, evaluateMemberEligibility, eligibilityMessage, memberLoginId, ensurePartnerAccount, findPartnerAccount,
-  memberRegnoForPartner, memberShops, memberAccountLoginState,
+  memberRegnoForPartner, memberShops, memberAccountLoginState, passwordUsedFor, passwordUsedMessage,
 } = require('../lib/memberAccount');
 const DAL_RegistrationOrLogin = require('../lib/member/DAL_RegistrationOrLogin');
 const UtilityClass = require('../lib/member/UtilityClass');
@@ -545,8 +545,8 @@ router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
   }
 
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  const [existing, eligibility] = await Promise.all([
-    findPartnerAccount(m),
+  const [shops, eligibility] = await Promise.all([
+    memberShops(m),
     evaluateMemberEligibility(m),
   ]);
 
@@ -560,11 +560,33 @@ router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
     cityName: String(m.cityname || '').trim(),
     stateName: String(m.statename || '').trim(),
     pincode: String(m.pincode || '').trim(),
-    isActivated: Boolean(existing?.activated),
-    businessType: existing?.businessType || 'Seller',
+    // Types this member already has a shop for. hasUntypedShop: an older shop with no recorded type.
+    registeredTypes: shops.filter((s) => s.activated && s.businessType).map((s) => s.businessType),
+    hasUntypedShop: shops.some((s) => s.activated && !s.businessType),
     ...eligibility,
   });
 }));
+
+/**
+ * The member's registered shop that blocks registering `businessType`: one shop per type, any number of types.
+ * An older shop with no recorded type also blocks, because registering would take it over and replace its password.
+ */
+async function registeredShopOfType(m, businessType) {
+  const shop = await findPartnerAccount(m, null, businessType);
+  return shop?.activated ? shop : null;
+}
+
+function shopAlreadyRegistered(res, m, shop) {
+  const name = shop.businessType || 'Partner';
+  return res.status(400).json({
+    status: 'false',
+    code: 'SHOP_ALREADY_REGISTERED',
+    businessType: name,
+    message: shop.businessType
+      ? `A ${name} shop is already registered for ${memberLoginId(m)}. Sign in to it, or choose another business type.`
+      : `A Partner shop is already registered for ${memberLoginId(m)}. Please sign in.`,
+  });
+}
 
 router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async (req, res) => {
   const affiliateId = String(req.body?.affiliateId || '').trim();
@@ -581,15 +603,9 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     });
   }
 
-  const existingShop = await findPartnerAccount(m);
-  if (existingShop?.activated) {
-    return res.status(400).json({
-      status: 'false',
-      code: 'SHOP_ALREADY_REGISTERED',
-      businessType: existingShop.businessType || 'Partner',
-      message: `A ${existingShop.businessType || 'Partner'} shop is already registered for ${memberLoginId(m)}. Each member can register only one shop.`,
-    });
-  }
+  const requestedType = String(req.body?.businessType || '').trim();
+  const registeredShop = requestedType ? await registeredShopOfType(m, requestedType) : null;
+  if (registeredShop) return shopAlreadyRegistered(res, m, registeredShop);
 
   const targetEmail = email || String(m.emailid || '').trim();
   if (!targetEmail) {
@@ -713,20 +729,23 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
     });
   }
 
-  const existingShop = await findPartnerAccount(m);
-  if (existingShop?.activated) {
-    return res.status(400).json({
-      status: 'false',
-      code: 'SHOP_ALREADY_REGISTERED',
-      businessType: existingShop.businessType || 'Partner',
-      message: `A ${existingShop.businessType || 'Partner'} shop is already registered for ${memberLoginId(m)}. Each member can register only one shop.`,
-    });
-  }
+  const registeredShop = await registeredShopOfType(m, type.name);
+  if (registeredShop) return shopAlreadyRegistered(res, m, registeredShop);
 
   const loginId = memberLoginId(m);
   const otpValid = verifyActivationOtp(loginId, otp) || (email && verifyActivationOtp(email, otp));
   if (!otpValid) {
     return res.status(400).json({ status: 'false', message: 'Invalid or expired OTP' });
+  }
+  // Checked after the OTP (only the owner learns this) and before it is used up, so they can retry with another password.
+  const usedFor = await passwordUsedFor(m, password);
+  if (usedFor) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'PASSWORD_ALREADY_USED',
+      usedFor,
+      message: passwordUsedMessage(usedFor),
+    });
   }
   activationOtpStore.delete(loginId.toLowerCase());
   if (email) activationOtpStore.delete(email.toLowerCase());
@@ -863,6 +882,11 @@ router.post('/api/member/change-partner-password', auth, requireType('member'), 
     if (!matches) {
       return res.status(400).json({ status: 'false', message: 'Current partner password is incorrect' });
     }
+  }
+
+  const usedFor = await passwordUsedFor(m, newPassword, pl.plid);
+  if (usedFor) {
+    return res.status(400).json({ status: 'false', code: 'PASSWORD_ALREADY_USED', usedFor, message: passwordUsedMessage(usedFor) });
   }
 
   const encNew = Encryptword(newPassword) || newPassword;
