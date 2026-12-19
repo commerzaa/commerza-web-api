@@ -1,8 +1,7 @@
 -- LOCAL DEMO DATA ONLY (db_affiliate). Do not run on a live database.
--- Gives the admin dashboard's "Total Sales" (USPALLMEMBERDETAILS mode 6 = sum of package_amt, status 1) real rows to add up.
--- (The "Sales Reports" graph does not use them: on live it is the theme script's fixed demo series.)
+-- Gives the admin dashboard's Total Sales and Sales Reports real approved package orders to add up.
 --   1. Backfill: every approved package order (tbl_allsubscriptionmaster) gets the tbl_tempdirectincomedistribution row that
---      usp_monthlysubscription writes on activation. The seeded demo orders were inserted without it.
+--      usp_monthlysubscription writes on activation. This queues package business volume for the payout job.
 --   2. Demo repurchase orders by the active demo members, 2-5 per month over the last 12 months (deterministic, no random()).
 --      They are marked referencenumber 'DEMO-SALES-n' and commentorremark 'Demo sales data' so they can be removed.
 -- All rows are flagged as already distributed, so payout / income jobs do not pay income on them.
