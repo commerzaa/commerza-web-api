@@ -2123,6 +2123,29 @@ async function findLinkedMemberForPartner(pmid) {
   ).catch(() => null);
 }
 
+/** 'YYYY-MM-DD' of a date column (pg returns a Date; String(Date) is not a usable date). */
+function isoDay(v) {
+  if (!v) return '';
+  if (!(v instanceof Date)) return String(v).slice(0, 10);
+  if (Number.isNaN(v.getTime())) return '';
+  return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
+}
+
+/** Same PAN and bank rules as the Member KYC (member/kyc-check.js InsertKYC). Returns a message, or '' when valid. */
+function partnerKycProblem(k) {
+  if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(k.panno)) return 'Enter a valid PAN, e.g. ABCDE1234F.';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(k.dob || '') || Number.isNaN(Date.parse(k.dob)) || Date.parse(k.dob) > Date.now()) return 'Enter a valid date of birth.';
+  if (!k.accountholdername) return 'Enter the Account Holder Name.';
+  if (!/[A-Za-z]/.test(k.accountholdername)) return 'Account Holder Name must be the name on the bank account, not a number.';
+  if (!/^\d{9,18}$/.test(k.accountno)) return 'Enter a 9 to 18 digit account number.';
+  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(k.ifsccode)) return 'Enter a valid IFSC: 4 letters, then 0, then 6 letters or digits (e.g. SBIN0001234).';
+  for (const [v, label] of [[k.accountholdername, 'Account Holder Name'], [k.bankname, 'Bank Name'], [k.branchname, 'Branch Name']]) {
+    if (!v) return `Enter the ${label}.`;
+    if (v.length > 100) return `${label} must be 100 characters or less.`;
+  }
+  return '';
+}
+
 router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -2159,7 +2182,7 @@ router.get('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
       panno: mm?.panno || kycRow?.pcidno || sd?.pan_number || '',
       kycidtype: 'Passport',
       kycidnumber: mm?.kycidnumber || kycRow?.idfruntimgno || '',
-      dob: (kycRow?.dob || mm?.dob) ? String(kycRow?.dob || mm?.dob).slice(0, 10) : '',
+      dob: isoDay(kycRow?.dob || mm?.dob),
       accountholdername: kycRow?.accountholdername || sd?.bank_account_name || '',
       accountno: kycRow?.accountno || sd?.bank_account_number || '',
       ifsccode: kycRow?.ifsccode || sd?.bank_ifsc || '',
@@ -2189,13 +2212,19 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
   const pancardimg = String(b.pancardimg || '').trim();
   const bankimg = String(b.bankimg || '').trim();
 
-  if (!panno) {
-    return res.status(400).json({ status: 'false', message: 'PAN Number is required.' });
-  }
+  const problem = partnerKycProblem({ panno, dob, accountholdername, accountno, ifsccode, bankname, branchname });
+  if (problem) return res.status(400).json({ status: 'false', message: problem });
 
   const mm = await findLinkedMemberForPartner(pmid);
   if (mm) {
     const regno = Number(mm.regno);
+    const used = await db.queryOne(
+      'affiliate',
+      `SELECT EXISTS (SELECT 1 FROM dbo.tbl_member_kyc_details WHERE upper(trim(pcidno)) = @panno AND regno <> @regno) AS other,
+              EXISTS (SELECT 1 FROM dbo.tbl_member_kyc_details WHERE upper(trim(pcidno)) = @panno AND regno = @regno) AS own`,
+      { panno, regno }
+    );
+    if (used?.other && !used.own) return res.status(400).json({ status: 'false', message: 'This PAN is already used by another member.' });
     await db.exec(
       'affiliate',
       `UPDATE dbo.member_master

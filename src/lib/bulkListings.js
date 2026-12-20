@@ -7,6 +7,7 @@ const db = require('../db');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
 const { memberRegnoForPartner } = require('./memberAccount');
 const { memberRequests } = require('./businessPackages');
+const { readDeliveryArea, deliveryAreaOut, areaText, deliversTo } = require('./bulkDeliveryArea');
 
 const DB = 'shopping';
 const STATUSES = ['pending', 'approved', 'rejected'];
@@ -35,7 +36,7 @@ function ensureBulkSchema() {
         min_qty NUMERIC(14,3) NOT NULL,                    -- minimum order, in unit_code
         price_per_unit NUMERIC(12,2) NOT NULL,             -- bulk price of ONE unit
         available_qty NUMERIC(14,3),                       -- optional stock on hand, in unit_code
-        commission_type VARCHAR(10) NOT NULL,              -- percent | amount (per unit)
+        commission_type VARCHAR(10) NOT NULL,              -- set by the seller only: percent (% of bulk price) | amount (per unit)
         commission_value NUMERIC(12,2) NOT NULL,
         commission_per_unit NUMERIC(12,2) NOT NULL,        -- commission of ONE unit in rupees
         status VARCHAR(20) NOT NULL DEFAULT 'pending',     -- pending | approved | rejected
@@ -48,6 +49,13 @@ function ensureBulkSchema() {
       );
       -- who shares the commission: percent OF THE COMMISSION per level, set by admin on approval (see SPLIT_LEVELS)
       ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS commission_split JSONB NOT NULL DEFAULT '{}'::jsonb;
+      -- where the seller delivers (lib/bulkDeliveryArea.js); area_level NULL = All India
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_level VARCHAR(20);   -- state | zone | district | taluk | pincode
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_state VARCHAR(100);
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_zone VARCHAR(100);
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_pincodes TEXT;       -- comma separated
       CREATE INDEX IF NOT EXISTS ix_cbl_pmid ON dbo.commerza_bulk_listings (pmid, id DESC);
       CREATE INDEX IF NOT EXISTS ix_cbl_status ON dbo.commerza_bulk_listings (status, id DESC);
     `)).catch((e) => { ready = null; throw e; });
@@ -78,7 +86,7 @@ function readSplit(body) {
   return { split };
 }
 
-/** Admin only: the saved split, or null when the listing has none (not approved yet, or approved before splits). */
+/** For the owner and admin: the saved split, or null when the listing has none (not approved yet, or approved before splits). */
 function splitOut(r) {
   const s = r.commission_split;
   return s && Object.keys(s).length ? s : null;
@@ -103,6 +111,9 @@ function listingOut(r) {
     commissionType: r.commission_type,
     commissionValue: Number(r.commission_value),
     commissionPerUnit: Number(r.commission_per_unit),
+    commissionSplit: splitOut(r),
+    deliveryArea: deliveryAreaOut(r),
+    deliveryAreaText: areaText(r),
     status: r.status,
     rejectReason: r.reject_reason || '',
     adminNote: r.admin_note || '',
@@ -113,16 +124,16 @@ function listingOut(r) {
   };
 }
 
-/** True when this shop (pmid) has an approved, unexpired Bulk Sellers package. */
+/** ok when this shop (pmid) has an approved, unexpired Bulk Sellers package; requestIds = those package requests. */
 async function hasActiveBulkPackage(req) {
   const regno = await memberRegnoForPartner(Number(req.user.pmid), Number(req.user.memberRegno || 0));
-  if (!regno) return { ok: false, regno: 0 };
+  if (!regno) return { ok: false, regno: 0, requestIds: [] };
   const pmid = Number(req.user.pmid);
   const requests = await memberRequests(regno);
   // A member can own several shops (Seller, Professional, Bulk Sellers, ...), each with its own login: only the shop
   // the Bulk Sellers package was approved for is a Bulk Seller.
-  const ok = requests.some((r) => String(r.businessType).toLowerCase().startsWith('bulk') && r.active && r.pmid === pmid);
-  return { ok, regno };
+  const active = requests.filter((r) => String(r.businessType).toLowerCase().startsWith('bulk') && r.active && r.pmid === pmid);
+  return { ok: active.length > 0, regno, requestIds: active.map((r) => Number(r.id)) };
 }
 
 async function activeUnits() {
@@ -137,8 +148,9 @@ async function readListing(body, pmid, runner = null) {
   const minQty = Number(b.minQty);
   const pricePerUnit = Number(b.pricePerUnit);
   const availableQty = b.availableQty === '' || b.availableQty == null ? null : Number(b.availableQty);
+  // Only the seller sets it; admin approves it or rejects the request.
   const commissionType = text(b.commissionType, 10).toLowerCase();
-  const commissionValue = Number(b.commissionValue);
+  const commissionValue = b.commissionValue == null || b.commissionValue === '' ? NaN : Number(b.commissionValue);
   const sprid = posId(b.sprid) || null;
 
   if (productName.length < 2) return { error: 'Enter the product name' };
@@ -148,9 +160,12 @@ async function readListing(body, pmid, runner = null) {
   if (availableQty !== null && (!Number.isFinite(availableQty) || availableQty < 0 || availableQty > 1e9)) return { error: 'Available quantity is not valid' };
   if (availableQty !== null && availableQty > 0 && availableQty < minQty) return { error: 'Available quantity cannot be less than the minimum quantity' };
   if (!COMMISSION_TYPES.includes(commissionType)) return { error: 'Choose the commission type: percent or amount' };
-  if (!Number.isFinite(commissionValue) || commissionValue < 0) return { error: 'Commission cannot be negative' };
+  if (!Number.isFinite(commissionValue) || commissionValue < 0) return { error: 'Enter the commission (0 or more)' };
   if (commissionType === 'percent' && commissionValue > 100) return { error: 'Commission percent cannot be more than 100' };
-  if (commissionType === 'amount' && commissionValue >= pricePerUnit) return { error: 'Commission per unit must be less than the bulk price per unit' };
+  if ((commissionType === 'amount' ? commissionValue : (pricePerUnit * commissionValue) / 100) >= pricePerUnit) return { error: 'Commission per unit must be less than the bulk price per unit' };
+
+  const area = readDeliveryArea(b.deliveryArea);
+  if (area.error) return { error: area.error };
 
   const unit = await db.queryOne(DB, 'SELECT code, name FROM commerza_units WHERE lower(code) = @code AND is_active = true', { code: unitCode });
   if (!unit) return { error: 'Unknown unit' };
@@ -185,6 +200,7 @@ async function readListing(body, pmid, runner = null) {
       commissionType,
       commissionValue: round2(commissionValue),
       commissionPerUnit,
+      ...area.values,
     },
   };
 }
@@ -192,9 +208,11 @@ async function readListing(body, pmid, runner = null) {
 
 const INSERT_SQL = `INSERT INTO dbo.commerza_bulk_listings
    (pmid, member_regno, sprid, product_name, description, category, image_url, unit_code, unit_label, min_qty,
-    price_per_unit, available_qty, commission_type, commission_value, commission_per_unit, status)
+    price_per_unit, available_qty, commission_type, commission_value, commission_per_unit,
+    area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, status)
  VALUES (@pmid, @regno, @sprid, @productName, @description, @category, @imageUrl, @unitCode, @unitLabel, @minQty,
-         @pricePerUnit, @availableQty, @commissionType, @commissionValue, @commissionPerUnit, 'pending')
+         @pricePerUnit, @availableQty, @commissionType, @commissionValue, @commissionPerUnit,
+         @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes, 'pending')
  RETURNING *`;
 
 /** Inserts a pending listing from readListing() values; `runner` = a db.tx handle, or null for a plain query. */
@@ -213,6 +231,7 @@ const BULK_ITEMS_SQL = `
          COALESCE(NULLIF(l.image_url, ''), NULLIF(split_part(COALESCE(sp.productimages, ''), '^', 1), ''), '') AS image_url,
          l.unit_code AS unit, l.min_qty, l.price_per_unit AS price, sp.sellmrp AS mrp, l.available_qty,
          COALESCE(l.reviewed_at, l.updated_at) AS approved_at, l.pmid,
+         l.area_level, l.area_state, l.area_zone, l.area_district, l.area_taluk, l.area_pincodes,
          COALESCE(pm.companyname, '') AS seller_name, COALESCE(sd.city, '') AS seller_city, COALESCE(sd.state, '') AS seller_state,
          COALESCE(pm.mobileno, '') AS seller_mobile, COALESCE(pm.address, '') AS seller_address
   FROM dbo.commerza_bulk_listings l
@@ -232,9 +251,37 @@ const BULK_SORTS = {
   name_asc: 'i.name ASC, i.id DESC',
 };
 
-/** WHERE for the Bulk Product List: scope (pmid), free-text search and category. */
-function bulkWhere({ search = '', pmid = 0, category = '', id = 0 }, params) {
+/** SQL: the listing is open to the viewer only because its pincode is near (same taluk), not in the viewer's own area. */
+const nearbySql = (viewer, params) => `(${deliversTo(viewer, params, { nearby: false })}) IS NOT TRUE`;
+
+/** Bulk Product List filters of a request (?delivery=area|nearby|india&seller=&minPrice=&maxPrice=&maxOrderValue=&inStock=1&discount=1). */
+function readBulkFilters(q) {
+  const money = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(n, 1e15) : 0; };
+  return {
+    delivery: ['area', 'nearby', 'india'].includes(q.delivery) ? q.delivery : '',
+    seller: posId(q.seller),
+    minPrice: money(q.minPrice),
+    maxPrice: money(q.maxPrice),
+    maxOrderValue: money(q.maxOrderValue),
+    inStock: q.inStock === '1',
+    discount: q.discount === '1',
+  };
+}
+
+/** WHERE for the Bulk Product List: scope (pmid), the viewer's area (see bulkViewer), search, category and readBulkFilters(). */
+function bulkWhere({ search = '', pmid = 0, category = '', id = 0, viewer = null, filters = {} }, params) {
   const conds = [];
+  if (viewer) conds.push(deliversTo(viewer, params));
+  const f = filters;
+  if (f.delivery === 'india') conds.push('i.area_level IS NULL');
+  if (viewer && f.delivery === 'area') conds.push(`i.area_level IS NOT NULL AND ${deliversTo(viewer, params, { nearby: false })}`);
+  if (viewer && f.delivery === 'nearby') conds.push(nearbySql(viewer, params));
+  if (f.seller) { conds.push('i.pmid = @seller'); params.seller = f.seller; }
+  if (f.minPrice) { conds.push('i.price >= @minPrice'); params.minPrice = f.minPrice; }
+  if (f.maxPrice) { conds.push('i.price <= @maxPrice'); params.maxPrice = f.maxPrice; }
+  if (f.maxOrderValue) { conds.push('i.min_qty * i.price <= @maxOrderValue'); params.maxOrderValue = f.maxOrderValue; }
+  if (f.inStock) conds.push('i.available_qty > 0');
+  if (f.discount) conds.push('i.mrp > i.price');
   if (pmid) { conds.push('i.pmid = @pmid'); params.pmid = pmid; }
   if (id) { conds.push('i.id = @itemId'); params.itemId = id; }
   if (search) {
@@ -246,23 +293,24 @@ function bulkWhere({ search = '', pmid = 0, category = '', id = 0 }, params) {
 }
 
 /** The Bulk Product List, optionally one shop's items only (pmid). Returns { rows, total }. */
-async function bulkItems({ search = '', limit = 1000, offset = 0, pmid = 0, category = '', sort = 'newest', id = 0 } = {}) {
+async function bulkItems({ search = '', limit = 1000, offset = 0, pmid = 0, category = '', sort = 'newest', id = 0, viewer = null, filters = {} } = {}) {
   await ensureBulkSchema();
   const params = { limit, offset };
-  const where = bulkWhere({ search, pmid, category, id }, params);
+  const where = bulkWhere({ search, pmid, category, id, viewer, filters }, params);
+  const nearby = viewer ? nearbySql(viewer, params) : 'FALSE';
   const orderBy = BULK_SORTS[sort] || BULK_SORTS.newest;
   const [rows, total] = await Promise.all([
-    db.query(DB, `SELECT * FROM (${BULK_ITEMS_SQL}) i ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, params),
+    db.query(DB, `SELECT i.*, ${nearby} AS nearby FROM (${BULK_ITEMS_SQL}) i ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int FROM (${BULK_ITEMS_SQL}) i ${where}`, params),
   ]);
   return { rows, total: Number(total || 0) };
 }
 
-/** Category counts for the Bulk Product List filter chips (scope + search, ignoring the chosen category). */
-async function bulkCategories({ search = '', pmid = 0 } = {}) {
+/** Category counts for the Bulk Product List filter chips (scope + search + filters, ignoring the chosen category). */
+async function bulkCategories({ search = '', pmid = 0, viewer = null, filters = {} } = {}) {
   await ensureBulkSchema();
   const params = {};
-  const where = bulkWhere({ search, pmid }, params);
+  const where = bulkWhere({ search, pmid, viewer, filters }, params);
   const rows = await db.query(
     DB,
     `SELECT COALESCE(NULLIF(i.category, ''), 'Other') AS name, COUNT(*)::int AS n
@@ -271,6 +319,21 @@ async function bulkCategories({ search = '', pmid = 0 } = {}) {
     params
   );
   return rows.map((r) => ({ name: r.name, count: Number(r.n) }));
+}
+
+/** Sellers in the viewer's Bulk Product List, for the seller filter. */
+async function bulkSellers({ viewer = null } = {}) {
+  await ensureBulkSchema();
+  const params = {};
+  const where = bulkWhere({ viewer }, params);
+  const rows = await db.query(
+    DB,
+    `SELECT i.pmid, MAX(i.seller_name) AS name, COUNT(*)::int AS n
+     FROM (${BULK_ITEMS_SQL}) i ${where}
+     GROUP BY i.pmid ORDER BY 2 ASC LIMIT 500`,
+    params
+  );
+  return rows.map((r) => ({ pmid: Number(r.pmid), name: r.name || `Shop #${r.pmid}`, count: Number(r.n) }));
 }
 
 /** One Bulk Product List item, the same shape for admin and partner. */
@@ -290,6 +353,8 @@ function bulkItemOut(r) {
     minOrderValue: round2(minQty * price),
     mrp: r.mrp == null ? null : Number(r.mrp),
     availableQty: r.available_qty == null ? null : Number(r.available_qty),
+    deliveryAreaText: areaText(r),
+    nearby: r.nearby === true, // delivers to a pincode near the viewer (same taluk), not to the viewer's own
     approvedAt: r.approved_at || null,
     sellerPmid: Number(r.pmid || 0),
     sellerName: r.seller_name || '',
@@ -302,5 +367,5 @@ function bulkItemOut(r) {
 
 module.exports = {
   STATUSES, SPLIT_LEVELS, readSplit, splitOut, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing,
-  posId, text, bulkItems, bulkItemOut, bulkCategories, BULK_SORTS,
+  posId, text, bulkItems, bulkItemOut, bulkCategories, bulkSellers, readBulkFilters, BULK_SORTS,
 };

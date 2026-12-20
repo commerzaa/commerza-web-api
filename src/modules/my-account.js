@@ -474,10 +474,15 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
   const regno = Number(req.user?.plid || 0);
   if (!regno) return res.json({ status: 'true', notifications: [] });
 
-  const [mm, kyc, deposits] = await Promise.all([
+  const [mm, kyc, deposits, bulk] = await Promise.all([
     queryOne('affiliate', 'SELECT kycstatus, panno, kycidnumber FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
     queryOne('affiliate', 'SELECT allstatus, photoremark, idfruntimgremark, panremark, bankremark, updateddate FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
     query('affiliate', 'SELECT tfhid, amount, status, paymentmodename, referencenumber, remark, created_on FROM dbo.tbl_deposit_request WHERE regno = @r ORDER BY tfhid DESC LIMIT 5', { r: regno }).catch(() => []),
+    // The table is created on the first use of bulk orders.
+    query('shopping', `SELECT o.id, o.order_no, o.product_name, SUM(c.amount) AS amount, MAX(c.created_at) AS created_at
+                       FROM dbo.commerza_bulk_commissions c JOIN dbo.commerza_bulk_orders o ON o.id = c.order_id
+                       WHERE c.member_regno = @r AND c.status = 'earned' GROUP BY o.id HAVING SUM(c.amount) > 0
+                       ORDER BY MAX(c.id) DESC LIMIT 5`, { r: regno }).catch(() => []),
   ]);
 
   const notifications = [];
@@ -550,6 +555,18 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
         date: d.created_on || null,
       });
     }
+  }
+
+  for (const b of bulk) {
+    notifications.push({
+      id: `bulk-commission-${b.id}`,
+      type: 'bulk_commission',
+      status: 'approved',
+      title: `Bulk Commission (₹${Number(b.amount).toLocaleString('en-IN')})`,
+      reason: `${b.product_name}, order ${b.order_no}. Added to your Income Wallet; you can withdraw it.`,
+      href: '/member/wallet/income',
+      date: b.created_at,
+    });
   }
 
   res.json({ status: 'true', notifications });

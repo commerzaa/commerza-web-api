@@ -50,6 +50,8 @@ const RULES = [
   { prefix: '/api/partner/bulk/catalogue', read: ['bulk.products', 'products.bulk'], write: ['bulk.products', 'products.bulk'] },
   // Bulk Orders: orders a Bulk Seller takes (from the Bulk Product List or straight from any shop) and cash collected.
   { prefix: '/api/partner/bulk-orders', read: ['bulk.orders'], write: ['bulk.orders'] },
+  // Bulk Commission: what the shop itself earned from completed bulk orders.
+  { prefix: '/api/partner/bulk-commissions', read: ['bulk.commission'], write: [] },
   // Orders placed for the shop's own bulk products (the listing seller's view).
   { prefix: '/api/partner/bulk-orders/received', read: ['products.bulk_orders'], write: ['products.bulk_orders'] },
   { prefix: '/api/partner/franchise-session', read: ['franchise.panel'], write: ['franchise.panel'] },

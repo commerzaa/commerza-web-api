@@ -82,6 +82,7 @@ const PARTNER_MENU_GROUPS = [
       { key: 'bulk.home', label: 'Bulk Seller Home' },
       { key: 'bulk.products', label: 'Bulk Product List' },
       { key: 'bulk.orders', label: 'Bulk Orders & Payments' },
+      { key: 'bulk.commission', label: 'Bulk Commission' },
     ],
   },
   {
@@ -133,7 +134,9 @@ function defaultMenuKeys(type) {
       : (canProducts ? [feature, 'shop'] : [feature]);
   const isSeller = String(type.name || '').trim().toLowerCase() === 'seller' || String(type.area || '').trim().toLowerCase() === 'seller';
   if (isSeller || feature === 'service') own.push('seller');
-  return ALL_ITEMS.filter((i) => !i.group.feature || own.includes(i.group.feature)).map((i) => i.key);
+  // Only Bulk Marketers packages earn bulk commission (lib/bulkCommission.js).
+  const earnsBulk = /^bulk marketer/i.test(String(type.name || '').trim());
+  return ALL_ITEMS.filter((i) => (!i.group.feature || own.includes(i.group.feature)) && (i.key !== 'bulk.commission' || earnsBulk)).map((i) => i.key);
 }
 
 function parseStored(value) {

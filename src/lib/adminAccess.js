@@ -44,8 +44,10 @@ const ROUTE_ROLES = {
   'GET /api/admin/categories/:catid/catalog-rules': ['moderator'],
   'GET /api/admin/units': ['moderator'],
   'GET /api/admin/bulk-listings': ['moderator', 'support'],
+  'GET /api/admin/bulk-listings/:id/marketers': ['moderator', 'support'],
   'POST /api/admin/bulk-listings/:id/approve': ['moderator'],
   'POST /api/admin/bulk-listings/:id/reject': ['moderator'],
+  'PATCH /api/admin/bulk-listings/:id/commission': ['moderator'],
   'GET /api/admin/bulk-products': ['moderator', 'support'],
   // Bulk Seller registrations are Bulk Sellers package requests (same roles as member-package-requests)
   'GET /api/admin/bulk-sellers': ['finance', 'moderator', 'support'],
@@ -53,6 +55,11 @@ const ROUTE_ROLES = {
   'POST /api/admin/bulk-sellers/:id/reject': ['finance'],
   // Bulk Orders the seller chose to manage through Commerzaa (read only)
   'GET /api/admin/bulk-orders': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-commissions': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-settlements': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-settlements/attention': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-settlements/:id/commission': ['finance', 'moderator', 'support'],
+  'POST /api/admin/bulk-settlements/:id': ['finance'],
   'GET /api/admin/sizes': ['moderator'],
 
   // Finance: packages (read), subscription and top-up payments

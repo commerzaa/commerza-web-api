@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Bulk Seller Requests: any seller, when adding a product (Add Product, section 3), can offer it for bulk buying with a
- * minimum order quantity (kg, pieces, litres, ...), a bulk price per one unit and the commission they offer Commerzaa.
+ * minimum order quantity (kg, pieces, litres, ...), a bulk price per one unit and the commission per unit, which only the seller can set.
  * Admin approves or rejects each request (Admin → Bulk Sellers → Bulk Seller Requests); approved ones show to logged-in
  * Bulk Sellers (approved Bulk Sellers package) in their Bulk Product List, WITHOUT the commission.
  *
@@ -13,18 +13,26 @@
  *   GET    /api/partner/bulk/listings          own listings (with commission), ?status=
  *   POST   /api/partner/bulk/listings          { sprid?, productName, description?, category?, unitCode, minQty,
  *                                                pricePerUnit, availableQty?, commissionType: percent|amount,
- *                                                commissionValue }
+ *                                                commissionValue (per unit; admin cannot change it), deliveryArea }; deliveryArea = { areaLevel: all|state|zone|
+ *                                                district|taluk|pincode, areaState, areaZone, areaDistrict, areaTaluk,
+ *                                                areaPincodes[] }, required (PUT: left out = keeps the saved area)
  *   PUT    /api/partner/bulk/listings/:id      same body; goes back to 'pending' (an approved one leaves the list until re-approved)
  *   DELETE /api/partner/bulk/listings/:id      withdraw the listing (also an approved one)
  *   GET    /api/partner/bulk/catalogue         the Bulk Product List (same list as Admin → Bulk Products), no commission,
  *                                               ?search=&category=&sort=newest|price_asc|price_desc|min_qty_asc|
- *                                               min_value_asc|savings_desc|name_asc&id=&page=&limit=; also returns
- *                                               categories [{ name, count }]. Active Bulk Sellers package: all sellers' approved listings;
- *                                               otherwise the shop's own approved listings. Returns scope: all|own
+ *                                               min_value_asc|savings_desc|name_asc&id=&page=&limit=
+ *                                               &delivery=area|nearby|india&seller=&minPrice=&maxPrice=&maxOrderValue=
+ *                                               &inStock=1&discount=1; also returns sellers [{ pmid, name, count }] and
+ *                                               categories [{ name, count }]. Active Bulk Sellers package: all sellers' approved listings
+ *                                               that deliver to the shop's area (lib/bulkDeliveryArea.js);
+ *                                               otherwise the shop's own approved listings (403 for a Bulk shop
+ *                                               without an active package). Returns scope: all|own
  *
  * Admin (backoffice token)
  *   GET    /api/admin/bulk-listings?status=&search=&page=&limit=
- *   POST   /api/admin/bulk-listings/:id/approve   { note?, split: { state, zone, district, taluk, town, merchant } }
+ *   POST   /api/admin/bulk-listings/:id/approve    { split: { state, zone, ... }, commissionPerUnit (as shown to admin), note? }
+ *   GET    /api/admin/bulk-listings/:id/marketers  { levels: { state: [{ pmid, name }], ... } } active Bulk Marketers in its delivery area
+ *   PATCH  /api/admin/bulk-listings/:id/commission { split, commissionPerUnit }  change the split of an approved product (new orders only)
  *                                               split = percent of the commission per level; Commerzaa keeps the rest.
  *                                               Only recorded on the listing, nothing is paid out; sellers never see it
  *   POST   /api/admin/bulk-listings/:id/reject    { reason }
@@ -35,14 +43,18 @@ const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { adminAccess } = require('../lib/adminAccess');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
+const { featureOfType } = require('../lib/partnerMenus');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const {
   STATUSES, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing, posId, text,
-  bulkItems, bulkItemOut, bulkCategories, readSplit, splitOut,
+  bulkItems, bulkItemOut, bulkCategories, bulkSellers, readBulkFilters, readSplit,
 } = require('../lib/bulkListings');
 const { memberRegnoForPartner } = require('../lib/memberAccount');
+const { bulkViewer, viewerAreaText, deliveryAreaOut } = require('../lib/bulkDeliveryArea');
 
 const { requireApprovedSubscription } = require('./partnerApi');
+
+const { marketersFor } = require('../lib/bulkCommission');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -63,13 +75,34 @@ const withSchema = asyncHandler(async (req, res, next) => {
 });
 
 /**
- * Bulk Product List scope: a shop with an active Bulk Sellers package sees every seller's approved bulk products;
- * any other seller sees its own bulk products once admin approves them.
+ * Bulk Product List scope: a shop with an active Bulk Sellers package sees every seller's approved bulk products that
+ * deliver to its area (req.bulkViewer);
+ * any other seller sees its own bulk products once admin approves them. A shop registered as a Bulk type gets nothing
+ * until that package is active (not bought, pending, rejected or expired = locked).
  */
 const bulkScope = asyncHandler(async (req, res, next) => {
   await ensureBulkSchema();
-  const { ok } = await hasActiveBulkPackage(req);
+  const { ok, requestIds } = await hasActiveBulkPackage(req);
+  if (!ok) {
+    const type = await db.queryOne(
+      DB,
+      `SELECT COALESCE(t.name, b.business_type) AS name, COALESCE(t.area, 'partner') AS area
+       FROM dbo.commerza_partner_business_type b
+       LEFT JOIN dbo.commerza_package_types t
+         ON t.id = b.business_type_id OR (b.business_type_id IS NULL AND lower(t.name) = lower(b.business_type))
+       WHERE b.pmid = @pmid`,
+      { pmid: Number(req.user.pmid) }
+    );
+    if (type && featureOfType(type) === 'bulk') {
+      return res.status(403).json({
+        status: 'false',
+        code: 'SUBSCRIPTION_REQUIRED',
+        message: `The Bulk Product List opens when your ${type.name} package is active.`,
+      });
+    }
+  }
   req.bulkScope = ok ? 'all' : 'own';
+  req.bulkViewer = ok ? await bulkViewer(Number(req.user.pmid), requestIds) : null;
   return next();
 });
 
@@ -129,9 +162,9 @@ router.post('/api/partner/bulk/listings', ...partnerGuard, requireApprovedSubscr
 router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSubscription, withSchema, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const id = posId(req.params.id);
-  const current = id ? await db.queryOne(DB, 'SELECT status FROM dbo.commerza_bulk_listings WHERE id = @id AND pmid = @pmid', { id, pmid }) : null;
+  const current = id ? await db.queryOne(DB, 'SELECT * FROM dbo.commerza_bulk_listings WHERE id = @id AND pmid = @pmid', { id, pmid }) : null;
   if (!current) return notFound(res);
-  const { error, values } = await readListing(req.body, pmid);
+  const { error, values } = await readListing({ ...req.body, deliveryArea: req.body?.deliveryArea ?? deliveryAreaOut(current) }, pmid);
   if (error) return bad(res, error);
   const row = await db.queryOne(
     DB,
@@ -139,7 +172,8 @@ router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSub
      SET sprid = @sprid, product_name = @productName, description = @description, category = @category, image_url = @imageUrl,
          unit_code = @unitCode, unit_label = @unitLabel, min_qty = @minQty, price_per_unit = @pricePerUnit,
          available_qty = @availableQty, commission_type = @commissionType, commission_value = @commissionValue,
-         commission_per_unit = @commissionPerUnit, status = 'pending', reject_reason = '', admin_note = '',
+         commission_per_unit = @commissionPerUnit, area_level = @areaLevel, area_state = @areaState, area_zone = @areaZone,
+         area_district = @areaDistrict, area_taluk = @areaTaluk, area_pincodes = @areaPincodes, status = 'pending', reject_reason = '', admin_note = '',
          commission_split = '{}'::jsonb,
          reviewed_by = '', reviewed_at = NULL, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
@@ -168,15 +202,19 @@ router.get('/api/partner/bulk/catalogue', ...partnerGuard, bulkScope, asyncHandl
   const category = text(req.query.category, 120);
   const sort = String(req.query.sort || 'newest');
   const id = Math.max(0, Math.trunc(Number(req.query.id) || 0)); // one product, e.g. "Take order" past the first page
-  const [{ rows, total }, categories] = await Promise.all([
-    bulkItems({ search, category, sort, limit, offset, pmid, id }),
-    bulkCategories({ search, pmid }),
+  const filters = readBulkFilters(req.query);
+  const [{ rows, total }, categories, sellers] = await Promise.all([
+    bulkItems({ search, category, sort, limit, offset, pmid, id, viewer: req.bulkViewer, filters }),
+    bulkCategories({ search, pmid, viewer: req.bulkViewer, filters }),
+    req.bulkViewer ? bulkSellers({ viewer: req.bulkViewer }) : [],
   ]);
   res.json({
     status: 'true',
     scope: req.bulkScope,
+    viewerArea: req.bulkViewer ? viewerAreaText(req.bulkViewer) : '', // the shop's area; other areas' products are left out
     listings: rows.map(bulkItemOut),
     categories,
+    sellers,
     pagination: buildPagination(page, limit, total),
   });
 }));
@@ -198,9 +236,10 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
   const whereSql = where.join(' AND ');
   const from = `FROM dbo.commerza_bulk_listings l
                 LEFT JOIN portal_master pm ON pm.pmid = l.pmid
-                LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid`;
+                LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid
+                LEFT JOIN ims_subproduct sp ON sp.sprid = l.sprid`;
   const [rows, total, counts] = await Promise.all([
-    db.query(DB, `SELECT l.*, pm.companyname, pm.mobileno, pm.comemailid, sd.city, sd.state ${from} WHERE ${whereSql} ORDER BY l.id DESC LIMIT @limit OFFSET @offset`, params),
+    db.query(DB, `SELECT l.*, pm.companyname, pm.mobileno, pm.comemailid, sd.city, sd.state, sp.sellmrp AS mrp ${from} WHERE ${whereSql} ORDER BY l.id DESC LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${whereSql}`, params),
     db.query(DB, 'SELECT status, COUNT(*)::int AS n FROM dbo.commerza_bulk_listings GROUP BY status'),
   ]);
@@ -208,7 +247,7 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
     status: 'true',
     listings: rows.map((r) => ({
       ...listingOut(r),
-      commissionSplit: splitOut(r),
+      mrp: r.mrp == null ? null : Number(r.mrp), // of the linked product
       seller: { pmid: Number(r.pmid), name: r.companyname || '', mobile: r.mobileno || '', email: r.comemailid || '', city: r.city || '', state: r.state || '' },
     })),
     counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
@@ -216,19 +255,54 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
   });
 }));
 
+router.get('/api/admin/bulk-listings/:id/marketers', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureBulkSchema();
+  const levels = await marketersFor(posId(req.params.id));
+  if (!levels) return bad(res, 'Bulk listing not found');
+  res.json({ status: 'true', levels });
+}));
+
+/**
+ * Reads { split, commissionPerUnit } for a listing. The commission itself is the seller's: admin only divides it, and
+ * commissionPerUnit is what admin saw, so a change by the seller meanwhile is not approved unseen. Returns { error } or { params }.
+ */
+function readAdminSplit(req) {
+  if (req.body?.commission !== undefined) return { error: 'Only the seller can set the commission of a product. Reload the page.' };
+  const { error, split } = readSplit(req.body?.split);
+  if (error) return { error };
+  const seen = Number(req.body.commissionPerUnit ?? NaN);
+  if (!Number.isFinite(seen)) return { error: 'Reload the page and try again' };
+  return { params: { id: posId(req.params.id), seen, split: JSON.stringify(split) } };
+}
+
 router.post('/api/admin/bulk-listings/:id/approve', ...adminGuard, asyncHandler(async (req, res) => {
   await ensureBulkSchema();
-  const { error, split } = readSplit(req.body?.split);
+  const { error, params } = readAdminSplit(req);
   if (error) return bad(res, error);
   const row = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_bulk_listings
-     SET status = 'approved', commission_split = @split::jsonb, reject_reason = '', admin_note = @note, reviewed_by = @by, reviewed_at = NOW(), updated_at = NOW()
-     WHERE id = @id AND status = 'pending' RETURNING *`,
-    { id: posId(req.params.id), split: JSON.stringify(split), note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
+     SET status = 'approved', commission_split = @split::jsonb, updated_at = NOW(), reject_reason = '', admin_note = @note, reviewed_by = @by, reviewed_at = NOW()
+     WHERE id = @id AND status = 'pending' AND commission_per_unit = @seen RETURNING *`,
+    { ...params, note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
   );
-  if (!row) return bad(res, 'Only a pending listing can be approved');
+  if (!row) return bad(res, 'This listing is not pending any more, or the seller changed it. Reload the page.');
   res.json({ status: 'true', message: `${row.product_name} approved and listed for Bulk Sellers`, listing: listingOut(row) });
+}));
+
+/** Changes the split of an approved product. Orders already taken keep the split they were taken with. */
+router.patch('/api/admin/bulk-listings/:id/commission', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureBulkSchema();
+  const { error, params } = readAdminSplit(req);
+  if (error) return bad(res, error);
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_bulk_listings SET commission_split = @split::jsonb, updated_at = NOW()
+     WHERE id = @id AND status = 'approved' AND commission_per_unit = @seen RETURNING *`,
+    params
+  );
+  if (!row) return bad(res, 'This product is not in the Bulk Product List any more, or the seller changed it. Reload the page.');
+  res.json({ status: 'true', message: `Commission split of ${row.product_name} saved`, listing: listingOut(row) });
 }));
 
 router.post('/api/admin/bulk-listings/:id/reject', ...adminGuard, asyncHandler(async (req, res) => {

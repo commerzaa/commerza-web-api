@@ -8,7 +8,9 @@
  *                      (where it is bought from is optional).
  *
  * Commission (new products only): the Bulk Seller states Commerzaa's commission as a percent of the order total or a
- * fixed amount; commissionAmount is what it comes to. Commerzaa bulk products carry no commission.
+ * fixed amount; commissionAmount is what it comes to. Commerzaa bulk products carry the listing's own commission and split
+ * (listing_commission, listing_split; not shown to the Bulk Seller). Once fully paid, the Bulk Seller sends all the cash to
+ * admin, who pays the product's shop and sets the commission: see lib/bulkCommission.js ("Settlement").
  *
  * The customer is the shop the Bulk Seller visits and takes the order from (customer_* columns: shop name, contact
  * person, mobile, address). customer_pmid is set when it is a shop registered on Commerzaa (picked from
@@ -32,11 +34,18 @@
  *   POST   /api/partner/bulk-orders                 { source, listingId? | supplier*, productName, unitCode, pricePerUnit,
  *                                                    qty, commissionType?, commissionValue?, customer*, dueDate (required while a balance is left), notes, payment?: { amount, mode,
  *                                                    reference, note, paidAt } }
- *   PUT    /api/partner/bulk-orders/:id             same body without payment
+ *                                                    Many products at once: items: [{ source, listingId?, qty, product fields }] (max 30) with the
+ *                                                    shop, due date, notes and one payment for all. Each product becomes its own order (its own
+ *                                                    seller, commission and settlement), linked by groupNo = the first order's number; the payment
+ *                                                    fills the orders one after the other. -> order (the first), orders
+ *   PUT    /api/partner/bulk-orders/:id             same body without payment or items
  *   PATCH  /api/partner/bulk-orders/:id/status      { status: open|delivered|cancelled }
  *   PATCH  /api/partner/bulk-orders/:id/due-date    { dueDate: 'YYYY-MM-DD' | '' }  when the pending balance should be paid
  *   POST   /api/partner/bulk-orders/:id/payments    { amount, mode, reference?, note?, paidAt? }
  *   DELETE /api/partner/bulk-orders/:id/payments/:paymentId
+ *   POST   /api/partner/bulk-orders/:id/cash-sent   { mode, reference? }  all the cash of a fully paid Commerzaa product order
+ *                                                    was sent to admin; locks the order
+ *   DELETE /api/partner/bulk-orders/:id/cash-sent    not sent after all (until admin confirms it)
  *
  * Listing seller (partner token, menu products.bulk_orders)
  *   GET    /api/partner/bulk-orders/received        orders placed for this shop's bulk products, same filters
@@ -52,7 +61,9 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { adminAccess } = require('../lib/adminAccess');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
-const { ensureBulkSchema, hasActiveBulkPackage, posId, text } = require('../lib/bulkListings');
+const { ensureBulkSchema, hasActiveBulkPackage, bulkItems, posId, text } = require('../lib/bulkListings');
+const { bulkViewer } = require('../lib/bulkDeliveryArea');
+const { COMMISSION_SCHEMA_SQL, lockSettlement } = require('../lib/bulkCommission');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -61,6 +72,7 @@ const adminGuard = [auth, requireType('admin'), adminAccess];
 
 const ORDER_STATUSES = ['open', 'delivered', 'cancelled'];
 const PAY_MODES = ['cash', 'upi', 'bank', 'cheque', 'other'];
+const MAX_ITEMS = 30;
 const PAY_STATUSES = ['unpaid', 'partial', 'paid'];
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 const bad = (res, message) => res.status(400).json({ status: 'false', message });
@@ -112,10 +124,12 @@ function ensureOrderSchema() {
 
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS customer_contact VARCHAR(200) NOT NULL DEFAULT '';
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS due_date DATE;
+      ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS group_no VARCHAR(30) NOT NULL DEFAULT '';   -- orders taken together: order_no of the first
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS customer_pmid BIGINT;                 -- registered shop, if picked
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS commission_type VARCHAR(10) NOT NULL DEFAULT '';   -- percent | amount | ''
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS commission_value NUMERIC(12,2) NOT NULL DEFAULT 0;
       ALTER TABLE dbo.commerza_bulk_orders ADD COLUMN IF NOT EXISTS commission_amount NUMERIC(14,2) NOT NULL DEFAULT 0;
+${COMMISSION_SCHEMA_SQL}
     `)).catch((e) => { ready = null; throw e; });
   }
   return ready;
@@ -159,6 +173,8 @@ function orderOut(r) {
   return {
     id: Number(r.id),
     orderNo: r.order_no,
+    /** Number shared by products ordered together; '' for a single product. */
+    groupNo: r.group_no || '',
     bulkSellerPmid: Number(r.pmid),
     source: r.source,
     listingId: r.listing_id == null ? null : Number(r.listing_id),
@@ -194,6 +210,8 @@ function orderOut(r) {
     notes: r.notes || '',
     managedByCommerza: Boolean(r.managed_by_commerza),
     status: r.status,
+    /** Cash of a Commerzaa product order sent to admin; once sent, the order is locked. */
+    cash: { sentAt: r.cash_sent_at || null, receivedAt: r.cash_received_at || null, mode: r.cash_mode || '', reference: r.cash_reference || '' },
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -261,11 +279,13 @@ const MAX_TOTAL = 1e11;
 
 /** Locks the order row for the rest of the transaction and returns it with what has been collected so far. */
 async function lockOrder(t, id, pmid) {
-  const row = await t.queryOne('SELECT id, status, total_amount FROM dbo.commerza_bulk_orders WHERE id = @id AND pmid = @pmid FOR UPDATE', { id, pmid });
+  const row = await t.queryOne('SELECT id, status, total_amount, (cash_sent_at IS NOT NULL OR cash_received_at IS NOT NULL) AS cash_sent FROM dbo.commerza_bulk_orders WHERE id = @id AND pmid = @pmid FOR UPDATE', { id, pmid });
   if (!row) return null;
   const paid = Number(await t.scalar('SELECT COALESCE(SUM(amount), 0) AS paid FROM dbo.commerza_bulk_order_payments WHERE order_id = @id', { id }));
   return { ...row, paid };
 }
+
+const CASH_SENT = 'The cash of this order was sent to admin, so it cannot be changed';
 
 async function readOrder(b, req, current = null) {
   b = b || {};
@@ -303,6 +323,7 @@ async function readOrder(b, req, current = null) {
     managed: true, // every bulk order is managed through Commerzaa
     listingId: null, supplierPmid: null,
     commissionType: '', commissionValue: 0,
+    listingCommission: null, listingSplit: null,
   };
 
   if (source === 'listing' && current && current.source === 'listing'
@@ -319,6 +340,8 @@ async function readOrder(b, req, current = null) {
       category: current.category || '',
       unitCode: current.unit_code,
       pricePerUnit: Number(current.price_per_unit),
+      listingCommission: current.listing_commission,
+      listingSplit: current.listing_split ? JSON.stringify(current.listing_split) : null,
     });
   } else if (source === 'listing') {
     const listingId = posId(b.listingId);
@@ -335,8 +358,13 @@ async function readOrder(b, req, current = null) {
     );
     if (!l) return { error: 'This product is no longer in the Bulk Product List' };
     // Without a Bulk Sellers package a shop only sees its own bulk products, so only those can be ordered.
-    const { ok } = await hasActiveBulkPackage(req);
-    if (!ok && Number(l.pmid) !== Number(req.user.pmid)) return { error: 'This product is not in your Bulk Product List' };
+    if (Number(l.pmid) !== Number(req.user.pmid)) {
+      const { ok, requestIds } = await hasActiveBulkPackage(req);
+      if (!ok) return { error: 'This product is not in your Bulk Product List' };
+      const viewer = await bulkViewer(Number(req.user.pmid), requestIds);
+      const { total } = await bulkItems({ id: listingId, limit: 1, viewer });
+      if (!total) return { error: 'The seller does not deliver this product to your area' };
+    }
     if (qty < Number(l.min_qty)) return { error: `Minimum order is ${Number(l.min_qty)} ${l.unit_code}` };
     Object.assign(v, {
       listingId,
@@ -348,6 +376,8 @@ async function readOrder(b, req, current = null) {
       category: l.category || '',
       unitCode: l.unit_code,
       pricePerUnit: Number(l.price_per_unit),
+      listingCommission: Number(l.commission_per_unit),
+      listingSplit: JSON.stringify(l.commission_split || {}),
     });
   } else {
     const supplierName = text(b.supplierName, 200);
@@ -388,7 +418,7 @@ function listWhere(base, q, params) {
   const where = [base];
   const search = text(q.search, 100);
   if (search) {
-    where.push(`(o.order_no ILIKE @like OR o.product_name ILIKE @like OR o.customer_name ILIKE @like OR o.customer_mobile ILIKE @like OR o.customer_contact ILIKE @like
+    where.push(`(o.order_no ILIKE @like OR o.group_no ILIKE @like OR o.product_name ILIKE @like OR o.customer_name ILIKE @like OR o.customer_mobile ILIKE @like OR o.customer_contact ILIKE @like
                  OR o.supplier_name ILIKE @like OR o.category ILIKE @like OR spm.companyname ILIKE @like OR cpm.companyname ILIKE @like)`);
     params.like = `%${search}%`;
   }
@@ -471,7 +501,26 @@ async function withSellerAndPayments(orders) {
  */
 router.get('/api/partner/bulk-orders/received', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
   const out = await listOrders(`o.source = 'listing' AND o.supplier_pmid = @pmid`, { pmid: Number(req.user.pmid) }, req.query);
-  const orders = (await withSellerAndPayments(out.orders)).map((o) => ({ ...o, customer: { ...o.customer, mobile: '' } }));
+  const ids = out.orders.map((o) => o.id);
+  const [listed, shares] = await Promise.all([
+    db.query(DB, `SELECT id, listing_commission AS per_unit, round(qty * listing_commission, 2) AS total, seller_paid_at, seller_paid_amount, seller_paid_mode, seller_paid_reference
+                  FROM dbo.commerza_bulk_orders WHERE id = ANY(@ids::int[]) AND listing_commission IS NOT NULL`, { ids }),
+    db.query(DB, `SELECT c.order_id, c.level, c.share_percent, c.amount, c.created_at, COALESCE(NULLIF(pm.companyname, ''), c.receiver_name) AS name
+                  FROM dbo.commerza_bulk_commissions c LEFT JOIN portal_master pm ON pm.pmid = c.pmid
+                  WHERE c.order_id = ANY(@ids::int[]) AND c.status = 'earned' ORDER BY c.id`, { ids }),
+  ]);
+  /** Commission taken from this order, what admin paid this shop, and who earned the commission once admin set it. */
+  const commissionOf = (id) => {
+    const l = listed.find((x) => Number(x.id) === id);
+    if (!l) return null;
+    const own = shares.filter((c) => Number(c.order_id) === id);
+    return {
+      perUnit: Number(l.per_unit), total: Number(l.total), earnedAt: own[0]?.created_at || null,
+      shopPaid: l.seller_paid_at ? { at: l.seller_paid_at, amount: Number(l.seller_paid_amount), mode: l.seller_paid_mode, reference: l.seller_paid_reference } : null,
+      shares: own.map((c) => ({ level: c.level, percent: Number(c.share_percent), name: c.name, amount: Number(c.amount) })),
+    };
+  };
+  const orders = (await withSellerAndPayments(out.orders)).map((o) => ({ ...o, cash: undefined, customer: { ...o.customer, mobile: '' }, listingCommission: commissionOf(o.id) }));
   res.json({ status: 'true', ...out, orders });
 }));
 
@@ -500,41 +549,76 @@ router.get('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
   res.json({ status: 'true', order: orderOut(row), payments: (await paymentsOf(row.id)).map(paymentOut) });
 }));
 
+/** Saves one order with its first payment (or null), inside a transaction. Returns its id. */
+async function insertOrder(t, pmid, v, pay) {
+  const row = await t.queryOne(
+    `INSERT INTO dbo.commerza_bulk_orders
+       (pmid, source, listing_id, supplier_pmid, supplier_name, supplier_mobile, supplier_location, product_name, category,
+        unit_code, qty, price_per_unit, total_amount, customer_pmid, customer_name, customer_contact, customer_mobile, customer_address, due_date,
+        notes, managed_by_commerza, commission_type, commission_value, commission_amount, listing_commission, listing_split)
+     VALUES (@pmid, @source, @listingId, @supplierPmid, @supplierName, @supplierMobile, @supplierLocation, @productName, @category,
+        @unitCode, @qty, @pricePerUnit, @totalAmount, @customerPmid, @customerName, @customerContact, @customerMobile, @customerAddress, @dueDate::date,
+        @notes, @managed, @commissionType, @commissionValue, @commissionAmount, @listingCommission, @listingSplit::jsonb)
+     RETURNING id`,
+    { pmid, ...v }
+  );
+  await t.exec(`UPDATE dbo.commerza_bulk_orders SET order_no = 'BO' || to_char(NOW(), 'YYMM') || lpad(id::text, 5, '0') WHERE id = @id`, { id: row.id });
+  if (pay) {
+    await t.exec(
+      `INSERT INTO dbo.commerza_bulk_order_payments (order_id, amount, mode, reference, note, paid_at)
+       VALUES (@id, @amount, @mode, @reference, @note, COALESCE(@paidAt, NOW()))`,
+      { id: row.id, ...pay }
+    );
+  }
+  return Number(row.id);
+}
+
 router.post('/api/partner/bulk-orders', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
-  const { error, values: v } = await readOrder(req.body, req);
-  if (error) return bad(res, error);
+  const body = req.body || {};
+  const items = Array.isArray(body.items) ? body.items : [body];
+  if (!items.length) return bad(res, 'Add at least one product');
+  if (items.length > MAX_ITEMS) return bad(res, `One order can have up to ${MAX_ITEMS} products`);
+  const orders = [];
+  for (const item of items) {
+    const { error, values } = await readOrder({ ...body, ...(item && typeof item === 'object' ? item : {}) }, req);
+    if (error) return bad(res, items.length > 1 && text(item?.productName, 200) ? `${text(item.productName, 200)}: ${error}` : error);
+    if (values.listingId && orders.some((o) => o.listingId === values.listingId)) return bad(res, `${values.productName} is added twice. Change its quantity instead.`);
+    orders.push(values);
+  }
+  const grandTotal = round2(orders.reduce((a, o) => a + o.totalAmount, 0));
   let pay = null;
-  if (req.body?.payment && Number(req.body.payment.amount) > 0) {
-    const p = readPayment(req.body.payment, v.totalAmount);
+  if (body.payment && Number(body.payment.amount) > 0) {
+    const p = readPayment(body.payment, grandTotal);
     if (p.error) return bad(res, p.error);
     pay = p.values;
   }
-  if (v.totalAmount - (pay ? pay.amount : 0) > 0.001 && !v.dueDate) return bad(res, 'Choose the date the pending amount will be paid by');
-  const id = await db.tx(DB, async (t) => {
-    const row = await t.queryOne(
-      `INSERT INTO dbo.commerza_bulk_orders
-         (pmid, source, listing_id, supplier_pmid, supplier_name, supplier_mobile, supplier_location, product_name, category,
-          unit_code, qty, price_per_unit, total_amount, customer_pmid, customer_name, customer_contact, customer_mobile, customer_address, due_date,
-          notes, managed_by_commerza, commission_type, commission_value, commission_amount)
-       VALUES (@pmid, @source, @listingId, @supplierPmid, @supplierName, @supplierMobile, @supplierLocation, @productName, @category,
-          @unitCode, @qty, @pricePerUnit, @totalAmount, @customerPmid, @customerName, @customerContact, @customerMobile, @customerAddress, @dueDate::date,
-          @notes, @managed, @commissionType, @commissionValue, @commissionAmount)
-       RETURNING id`,
-      { pmid, ...v }
-    );
-    await t.exec(`UPDATE dbo.commerza_bulk_orders SET order_no = 'BO' || to_char(NOW(), 'YYMM') || lpad(id::text, 5, '0') WHERE id = @id`, { id: row.id });
-    if (pay) {
+  if (grandTotal - (pay ? pay.amount : 0) > 0.001 && !orders[0].dueDate) return bad(res, 'Choose the date the pending amount will be paid by');
+  const ids = await db.tx(DB, async (t) => {
+    const saved = [];
+    let left = pay ? pay.amount : 0;
+    for (const v of orders) {
+      // The payment fills the orders one after the other, so fully paid ones can go on to admin.
+      const part = round2(Math.min(left, v.totalAmount));
+      left = round2(left - part);
+      saved.push(await insertOrder(t, pmid, v, pay && part > 0 ? { ...pay, amount: part } : null));
+    }
+    if (saved.length > 1) {
       await t.exec(
-        `INSERT INTO dbo.commerza_bulk_order_payments (order_id, amount, mode, reference, note, paid_at)
-         VALUES (@id, @amount, @mode, @reference, @note, COALESCE(@paidAt, NOW()))`,
-        { id: row.id, ...pay }
+        `UPDATE dbo.commerza_bulk_orders SET group_no = (SELECT order_no FROM dbo.commerza_bulk_orders WHERE id = @first) WHERE id = ANY(@ids::int[])`,
+        { first: saved[0], ids: saved }
       );
     }
-    return row.id;
+    return saved;
   });
-  const row = await ownOrder(id, pmid);
-  res.status(201).json({ status: 'true', message: `Order ${row.order_no} saved`, order: orderOut(row), payments: (await paymentsOf(id)).map(paymentOut) });
+  const rows = await Promise.all(ids.map((id) => ownOrder(id, pmid)));
+  res.status(201).json({
+    status: 'true',
+    message: rows.length > 1 ? `${rows.length} products ordered together, number ${rows[0].group_no}` : `Order ${rows[0].order_no} saved`,
+    order: orderOut(rows[0]),
+    orders: rows.map(orderOut),
+    payments: (await paymentsOf(ids[0])).map(paymentOut),
+  });
 }));
 
 router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
@@ -547,6 +631,7 @@ router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
   const result = await db.tx(DB, async (t) => {
     const locked = await lockOrder(t, current.id, pmid);
     if (!locked) return { notFound: true };
+    if (locked.cash_sent) return { error: CASH_SENT };
     if (v.totalAmount + 0.001 < locked.paid) {
       return { error: `The new total (₹${v.totalAmount.toLocaleString('en-IN')}) is less than what was already collected (₹${round2(locked.paid).toLocaleString('en-IN')}). Remove a payment first.` };
     }
@@ -561,6 +646,7 @@ router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
          customer_pmid = @customerPmid, customer_name = @customerName, customer_contact = @customerContact, customer_mobile = @customerMobile,
          customer_address = @customerAddress, due_date = @dueDate::date, notes = @notes,
          commission_type = @commissionType, commission_value = @commissionValue, commission_amount = @commissionAmount,
+         listing_commission = @listingCommission, listing_split = @listingSplit::jsonb,
          managed_by_commerza = @managed, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid`,
     { id: current.id, pmid, ...v }
@@ -577,8 +663,16 @@ router.patch('/api/partner/bulk-orders/:id/status', ...partnerGuard, withSchema,
   const status = text(req.body?.status, 20).toLowerCase();
   if (!ORDER_STATUSES.includes(status)) return bad(res, 'Choose a valid status');
   const pmid = Number(req.user.pmid);
-  const n = await db.exec(DB, 'UPDATE dbo.commerza_bulk_orders SET status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid', { id: posId(req.params.id), pmid, status });
-  if (!n) return notFound(res);
+  const id = posId(req.params.id);
+  const result = await db.tx(DB, async (t) => {
+    const locked = await lockOrder(t, id, pmid);
+    if (!locked) return { notFound: true };
+    if (locked.cash_sent && status !== 'delivered') return { error: CASH_SENT }; // it can still be marked delivered
+    await t.exec('UPDATE dbo.commerza_bulk_orders SET status = @status, updated_at = NOW() WHERE id = @id', { id, status });
+    return {};
+  });
+  if (result.notFound) return notFound(res);
+  if (result.error) return bad(res, result.error);
   res.json({ status: 'true', message: `Order marked ${status}`, order: orderOut(await ownOrder(posId(req.params.id), pmid)) });
 }));
 
@@ -635,20 +729,64 @@ router.delete('/api/partner/bulk-orders/:id/payments/:paymentId', ...partnerGuar
   const pmid = Number(req.user.pmid);
   const current = await ownOrder(posId(req.params.id), pmid);
   if (!current) return notFound(res);
-  const n = await db.exec(DB, 'DELETE FROM dbo.commerza_bulk_order_payments WHERE id = @pid AND order_id = @id', { pid: posId(req.params.paymentId), id: current.id });
+  const n = await db.tx(DB, async (t) => {
+    const locked = await lockOrder(t, current.id, pmid);
+    if (!locked) return 0;
+    if (locked.cash_sent) return -1;
+    return t.exec('DELETE FROM dbo.commerza_bulk_order_payments WHERE id = @pid AND order_id = @id', { pid: posId(req.params.paymentId), id: current.id });
+  });
+  if (n < 0) return bad(res, CASH_SENT);
   if (!n) return res.status(404).json({ status: 'false', message: 'Payment not found' });
   const row = await ownOrder(current.id, pmid);
   res.json({ status: 'true', message: 'Payment removed', order: orderOut(row), payments: (await paymentsOf(current.id)).map(paymentOut) });
 }));
+
+/** The Bulk Marketer sent all the collected cash of a Commerzaa product order to admin (or undoes that). */
+const cashSent = (sent) => asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const id = posId(req.params.id);
+  const mode = text(req.body?.mode, 20).toLowerCase();
+  if (sent && !PAY_MODES.includes(mode)) return bad(res, 'Choose how the cash was sent');
+  const result = await db.tx(DB, async (t) => {
+    if (!(await lockOrder(t, id, pmid))) return { notFound: true };
+    const o = await lockSettlement(t, id);
+    if (!o) return { error: 'Only orders of Commerzaa products that are not cancelled are sent to admin' };
+    if (sent && o.step === 'collect') return { error: 'Collect the full payment first' };
+    if (o.step !== (sent ? 'send' : 'receive')) return { error: sent ? 'The cash of this order was already sent' : 'Admin has already confirmed this cash' };
+    await t.exec(
+      `UPDATE dbo.commerza_bulk_orders SET cash_sent_at = CASE WHEN @sent::boolean THEN NOW() END, cash_mode = @mode, cash_reference = @reference, updated_at = NOW()
+       WHERE id = @id`,
+      { id, sent, mode: sent ? mode : '', reference: sent ? text(req.body?.reference, 100) : '' }
+    );
+    return {};
+  });
+  if (result.notFound) return notFound(res);
+  if (result.error) return bad(res, result.error);
+  res.json({ status: 'true', message: sent ? 'Marked as sent. Admin will confirm the cash.' : 'Marked as not sent', order: orderOut(await ownOrder(id, pmid)) });
+});
+router.post('/api/partner/bulk-orders/:id/cash-sent', ...partnerGuard, withSchema, cashSent(true));
+router.delete('/api/partner/bulk-orders/:id/cash-sent', ...partnerGuard, withSchema, cashSent(false));
 
 // ----------------------------------------------------------------------------- Admin
 
 router.get('/api/admin/bulk-orders', ...adminGuard, withSchema, asyncHandler(async (req, res) => {
   const base = 'true'; // every bulk order is managed through Commerzaa
   const out = await listOrders(base, {}, req.query);
-  res.json({ status: 'true', ...out, orders: await withSellerAndPayments(out.orders) });
+  const listed = await db.query(
+    DB,
+    `SELECT o.id, round(o.qty * o.listing_commission, 2) AS amount,
+            EXISTS (SELECT 1 FROM dbo.commerza_bulk_commissions c WHERE c.order_id = o.id AND c.status = 'earned') AS earned
+     FROM dbo.commerza_bulk_orders o WHERE o.id = ANY(@ids::int[]) AND o.listing_commission IS NOT NULL`,
+    { ids: out.orders.map((o) => o.id) }
+  );
+  const orders = (await withSellerAndPayments(out.orders)).map((o) => {
+    // Commission of a Bulk Product List order; shared out in Admin → Bulk Sellers → Bulk Commission.
+    const l = listed.find((x) => Number(x.id) === o.id);
+    return { ...o, listingCommission: l ? { amount: Number(l.amount), earned: l.earned } : null };
+  });
+  res.json({ status: 'true', ...out, orders });
 }));
 
 module.exports = router;
 // For scripts and tests.
-Object.assign(module.exports, { __ensure: ensureOrderSchema, __listOrders: listOrders, __orderOut: orderOut, __ORDER_SQL: ORDER_SQL, __SHOP_SQL: SHOP_SQL, __shopOut: shopOut });
+Object.assign(module.exports, { PAY_MODES, __ensure: ensureOrderSchema, __listOrders: listOrders, __orderOut: orderOut, __ORDER_SQL: ORDER_SQL, __SHOP_SQL: SHOP_SQL, __shopOut: shopOut });
