@@ -12,18 +12,22 @@ const server = app.listen(config.port, () => {
   const t = Date.now();
   routes.load().then(
     (loaded) => {
-      stopOrderCpSharePointWorker = require('./lib/sharePoints').startOrderSharePointWorker();
+      if (config.backgroundJobs) {
+        stopOrderCpSharePointWorker = require('./lib/sharePoints').startOrderSharePointWorker();
+      }
       console.log(`${loaded.length} modules ready in ${((Date.now() - t) / 1000).toFixed(1)}s`);
     },
     (e) => { console.error('Failed to load route modules:', e); process.exit(1); }
   );
 });
 
-// Franchise money jobs (legacy Global.asax timers). Opt-in, run on ONE instance only.
-if (process.env.FRANCHISE_JOBS === 'true') require('./jobs/franchiseJobs').start();
+if (config.backgroundJobs) {
+  // Franchise money jobs (legacy Global.asax timers). Opt-in, run on ONE instance only.
+  if (process.env.FRANCHISE_JOBS === 'true') require('./jobs/franchiseJobs').start();
 
-// Product offers: ended offers go back to the normal selling price (every 5 minutes).
-require('./lib/productOffers').startOfferResetJob();
+  // Product offers: ended offers go back to the normal selling price (every 5 minutes).
+  require('./lib/productOffers').startOfferResetJob();
+}
 
 // Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
 storage.startSync();
