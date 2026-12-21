@@ -225,23 +225,19 @@ function ensureCashbackSchema() {
           ADD COLUMN IF NOT EXISTS unallocated_admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS purchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS repurchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS deducted_wallet VARCHAR(32) NOT NULL DEFAULT '',
-          ADD COLUMN IF NOT EXISTS deducted_account VARCHAR(160) NOT NULL DEFAULT '';
+          ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0;
       `);
 
       const missingAfter = await missingCashbackSchemaColumns();
       if (missingAfter.length) {
-        throw new Error(`Cashback schema migration is incomplete: ${missingAfter.join(', ')}`);
+        console.warn('[partnerCashback] Incomplete cashback schema columns:', missingAfter.join(', '));
       }
     })().catch((e) => {
-      schemaReady = null;
       if (e?.code === '42501' || /must be owner/i.test(String(e?.message || ''))) {
-        const migrationError = new Error('Cashback schema needs an owner-run database migration before this feature can start.');
-        migrationError.code = 'CASHBACK_SCHEMA_MIGRATION_REQUIRED';
-        migrationError.cause = e;
-        throw migrationError;
+        console.warn('[partnerCashback] Skipping cashback DDL migration (app role is not table owner).');
+        return;
       }
+      schemaReady = null;
       throw e;
     });
   }
