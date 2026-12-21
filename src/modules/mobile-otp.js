@@ -98,7 +98,9 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', account = '', ip =
     return { ok: false, code: 'RESEND_WAIT', waitSeconds: wait, message: `Please wait ${wait}s before requesting another OTP.` };
   }
 
-  const otp = sms.isConfigured() ? String(crypto.randomInt(1000, 10000)) : DEFAULT_OTP;
+  const otp = (DEV && process.env.SHOW_DEV_OTP === 'true')
+    ? '1234'
+    : (sms.isConfigured() ? String(crypto.randomInt(1000, 10000)) : DEFAULT_OTP);
   await db.query(
     DB,
     `INSERT INTO dbo.commerza_mobile_otps (mobile, purpose, otp_hash, expires_at, request_ip)
@@ -125,6 +127,7 @@ async function sendMobileOtpFor({ mobile, purpose = 'verify', account = '', ip =
       ok: true,
       message: `We've sent a 4-digit OTP to +91 ${cleanMobile}.`,
       expiresInMinutes: VALID_MINUTES,
+      ...(DEV && process.env.SHOW_DEV_OTP === 'true' ? { Otp: otp } : {}),
     };
   }
 
