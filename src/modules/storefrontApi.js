@@ -17,7 +17,7 @@ const sms = require('../lib/sms');
 
 const router = express.Router();
 const DB = 'shopping';
-const FALLBACK_IMAGE = '/images/product-thumb-1.png';
+const FALLBACK_IMAGE = '/images/no-image.svg'; // neutral placeholder served by the website
 
 const slugify = (v) =>
   String(v || '')
@@ -43,12 +43,23 @@ function safeImageUrl(raw, fallback = FALLBACK_IMAGE) {
   return fallback;
 }
 
+/**
+ * Image for a product with no photo of its own: what Admin set on its subcategory, else on its category.
+ * Most subcategories still carry seed stock photos (images.unsplash.com) in image_url; those are skipped so the
+ * category image Admin uploaded wins over an unrelated stock picture.
+ */
+const PRODUCT_FALLBACK_IMAGE_SQL = `COALESCE(
+                NULLIF(sc.web_image, ''),
+                CASE WHEN sc.image_url ILIKE '%images.unsplash.com%' THEN NULL ELSE NULLIF(sc.image_url, '') END,
+                NULLIF(pc.web_image, ''), NULLIF(pc.image_url, ''), NULLIF(pc.catimgname, ''),
+                NULLIF(sc.web_icon, ''), NULLIF(pc.web_icon, ''), '')`;
+
 function parseGalleryUrls(raw) {
   const parts = String(raw || '')
     .split(/[;,|^]/) // partner products join photos with "^"
     .map((p) => p.trim())
     .filter((p) => p && !/^data:/i.test(p) && (/^https?:\/\//i.test(p) || p.startsWith('/')));
-  return parts.length > 0 ? parts : [FALLBACK_IMAGE];
+  return parts;
 }
 
 function groupIcon(name) {
@@ -71,7 +82,9 @@ function mapProductRow(r, attrs = []) {
     originalPrice > price
       ? Math.round(((originalPrice - price) / originalPrice) * 100)
       : offerWindowActive ? Number(r.discountpercentage || 0) : 0;
-  const galleryImages = parseGalleryUrls(r.productimages);
+  // A product without its own photo shows the image Admin set on its subcategory / category, then the placeholder.
+  const ownImages = parseGalleryUrls(r.productimages);
+  const galleryImages = ownImages.length > 0 ? ownImages : [safeImageUrl(r.fallback_image)];
   const rating = Number(r.ratingstar || 4.4);
   const inStock = !r.isoutofstock && Number(r.stocknet ?? 1) > 0;
   const brandName = String(r.brandname || r.manufacturerdetails || '').trim();
@@ -445,6 +458,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
       `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
               mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
               pc.gmid, gm.groupname, pc.catname, sc.scatname,
+              ${PRODUCT_FALLBACK_IMAGE_SQL} AS fallback_image,
               CASE
                 WHEN LOWER(COALESCE(pc.card_style, '')) = 'long' OR LOWER(COALESCE(gm.card_style, '')) = 'long' THEN 'long'
                 ELSE 'normal'
@@ -534,6 +548,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
     `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
             mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
             pc.gmid, gm.groupname, pc.catname, sc.scatname,
+              ${PRODUCT_FALLBACK_IMAGE_SQL} AS fallback_image,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
@@ -579,6 +594,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
     `SELECT sp.sprid, sp.subprcode, sp.mprid, mp.producttitle, mp.productcode,
             mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
             pc.gmid, gm.groupname, pc.catname, sc.scatname,
+              ${PRODUCT_FALLBACK_IMAGE_SQL} AS fallback_image,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
