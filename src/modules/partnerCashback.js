@@ -81,6 +81,7 @@ const CASHBACK_SCHEMA_REQUIRED = Object.freeze({
     'admin_charge', 'tds_amount', 'self_net', 'generation_pool', 'direct_pool',
     'direct_net', 'direct_member_regno', 'direct_member_loginid',
     'unallocated_admin_pool', 'purchase_pool', 'repurchase_pool', 'admin_pool',
+    'deducted_wallet', 'deducted_account',
   ],
 });
 
@@ -197,7 +198,9 @@ function ensureCashbackSchema() {
           ADD COLUMN IF NOT EXISTS unallocated_admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS purchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
           ADD COLUMN IF NOT EXISTS repurchase_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
-          ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0;
+          ADD COLUMN IF NOT EXISTS admin_pool NUMERIC(18,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS deducted_wallet VARCHAR(32) NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS deducted_account VARCHAR(160) NOT NULL DEFAULT '';
       `);
 
       const missingAfter = await missingCashbackSchemaColumns();
@@ -1032,6 +1035,10 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
   }
 
   const cpPoints = Number(row.cp_points || 0);
+  const walletSource = String(req.body?.walletSource || 'topup').trim().toLowerCase();
+  if (!['topup', 'income'].includes(walletSource)) {
+    return res.status(400).json({ status: 'false', message: 'Invalid walletSource. Use topup or income.' });
+  }
   const split = calculateClusterOfferSplit(cpPoints);
   const shopRow = await db.queryOne(DB, 'SELECT companyname FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
   const shopName = shopRow?.companyname || `Shop #${pmid}`;
@@ -1039,8 +1046,117 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
   const memberRegno = Number(row.customer_regno || 0);
   const referralMemberRegno = Number(row.referral_member_regno || 0);
   const isCustomerRequester = customerClid > 0 || String(row.requester_type || '').toLowerCase() === 'customer';
+  const linkedMemberRegno = await memberRegnoForPartner(pmid);
 
-  await getCpWallet(pmid);
+  const [partnerTopupRaw, partnerIncomeRaw, pendingWithdrawRaw, memberPerfRow] = await Promise.all([
+    db.scalar(DB, "SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2) FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid AND wallet_type = 'topup'", { pmid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2) FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid AND COALESCE(wallet_type, 'income') = 'income'", { pmid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(amount), 0)::numeric(18,2) FROM dbo.commerza_partner_withdrawals WHERE pmid = @pmid AND status = 'pending'", { pmid }),
+    linkedMemberRegno > 0
+      ? db.queryOne('affiliate', 'SELECT COALESCE(available_fund, 0) AS topup, COALESCE(availablecommissionwallet, 0) AS income FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: linkedMemberRegno })
+      : null,
+  ]);
+  const partnerTopupBal = Math.max(0, Number(partnerTopupRaw || 0));
+  const partnerIncomeBal = Math.max(0, Number(partnerIncomeRaw || 0) - Number(pendingWithdrawRaw || 0));
+  const memberTopupBal = Math.max(0, Number(memberPerfRow?.topup || 0));
+  const memberIncomeBal = Math.max(0, Number(memberPerfRow?.income || 0));
+  const totalTopupBal = round2(partnerTopupBal + memberTopupBal);
+  const totalIncomeBal = round2(partnerIncomeBal + memberIncomeBal);
+
+  let chosenSource = '';
+  let deductedWalletLabel = '';
+  let deductedAccountLabel = '';
+  if (cpPoints > 0) {
+    if (walletSource === 'topup') {
+      if (partnerTopupBal >= cpPoints) {
+        chosenSource = 'partner_topup';
+        deductedWalletLabel = 'topup';
+        deductedAccountLabel = `Partner Top-Up Wallet (${shopName})`;
+      } else if (linkedMemberRegno > 0 && memberTopupBal >= cpPoints) {
+        chosenSource = 'member_topup';
+        deductedWalletLabel = 'member_topup';
+        deductedAccountLabel = `Member Top-Up Wallet (Reg #${linkedMemberRegno})`;
+      } else if (partnerIncomeBal >= cpPoints || (linkedMemberRegno > 0 && memberIncomeBal >= cpPoints)) {
+        return res.status(409).json({
+          status: 'false',
+          code: 'TOPUP_INSUFFICIENT_OFFER_INCOME',
+          message: `Top-up wallet has insufficient balance (Available: ₹${totalTopupBal.toFixed(2)}, Required: ₹${cpPoints.toFixed(2)}). Do you want to proceed and reduce it from your Income Wallet?`,
+          requiredAmount: cpPoints,
+          topupBalance: totalTopupBal,
+          incomeBalance: totalIncomeBal,
+        });
+      } else {
+        return res.status(400).json({
+          status: 'false',
+          code: 'BOTH_WALLETS_INSUFFICIENT',
+          message: `Insufficient balance on both Top-Up Wallet (₹${totalTopupBal.toFixed(2)}) and Income Wallet (₹${totalIncomeBal.toFixed(2)}). Please top up your wallet.`,
+          requiredAmount: cpPoints,
+          topupBalance: totalTopupBal,
+          incomeBalance: totalIncomeBal,
+        });
+      }
+    } else {
+      if (partnerIncomeBal >= cpPoints) {
+        chosenSource = 'partner_income';
+        deductedWalletLabel = 'income';
+        deductedAccountLabel = `Partner Income Wallet (${shopName})`;
+      } else if (linkedMemberRegno > 0 && memberIncomeBal >= cpPoints) {
+        chosenSource = 'member_income';
+        deductedWalletLabel = 'member_income';
+        deductedAccountLabel = `Member Income Wallet (Reg #${linkedMemberRegno})`;
+      } else {
+        return res.status(400).json({
+          status: 'false',
+          code: 'BOTH_WALLETS_INSUFFICIENT',
+          message: `Insufficient balance on both Top-Up Wallet (₹${totalTopupBal.toFixed(2)}) and Income Wallet (₹${totalIncomeBal.toFixed(2)}). Please top up your wallet.`,
+          requiredAmount: cpPoints,
+          topupBalance: totalTopupBal,
+          incomeBalance: totalIncomeBal,
+        });
+      }
+    }
+  }
+
+  let memberDeductDone = false;
+  if (cpPoints > 0 && (chosenSource === 'member_topup' || chosenSource === 'member_income')) {
+    const col = chosenSource === 'member_topup' ? 'available_fund' : 'availablecommissionwallet';
+    const okMem = await db.tx('affiliate', async (tAff) => {
+      await tAff.exec('SELECT pg_advisory_xact_lock(hashtext(@k))', { k: `qr-cashback-mem-debit:${linkedMemberRegno}` });
+      const cur = await tAff.queryOne(`SELECT COALESCE(${col}, 0) AS bal FROM dbo.member_performance WHERE regno = @r FOR UPDATE`, { r: linkedMemberRegno });
+      const oldBal = Number(cur?.bal || 0);
+      if (oldBal < cpPoints) return false;
+      const newBal = round2(oldBal - cpPoints);
+      await tAff.exec(`UPDATE dbo.member_performance SET ${col} = @bal WHERE regno = @r`, { r: linkedMemberRegno, bal: newBal });
+      await tAff.query("SELECT pg_advisory_xact_lock(hashtext('money_statements.processid'))");
+      const nextPid = await tAff.queryOne('SELECT COALESCE(MAX(processid), 0) + 1 AS pid FROM dbo.money_statements');
+      await tAff.exec(
+        `INSERT INTO dbo.money_statements
+           (processid, regno, processdate, crdrtype, cr_amount, dr_amount, remarks, type, status, traceno, old_bal, balance, transactiontype, referencenumber)
+         VALUES (@pid, @regno, NOW(), 'Dr', 0, @amt, @remark, 'Cashback', true, @trace, @old, @bal, 2, @trace)`,
+        {
+          pid: Number(nextPid?.pid || 1),
+          regno: linkedMemberRegno,
+          amt: cpPoints,
+          remark: `QR Cashback approved for ${row.order_no || `SQR-${id}`} (${deductedAccountLabel})`,
+          trace: `SQR-DEBIT-${id}`,
+          old: oldBal,
+          bal: newBal,
+        }
+      );
+      return true;
+    });
+    if (!okMem) {
+      return res.status(400).json({
+        status: 'false',
+        code: 'BOTH_WALLETS_INSUFFICIENT',
+        message: 'Wallet balance changed. Please top up your wallet and try again.',
+        requiredAmount: cpPoints,
+        topupBalance: totalTopupBal,
+        incomeBalance: totalIncomeBal,
+      });
+    }
+    memberDeductDone = true;
+  }
 
   const ok = await db.tx(DB, async (t) => {
     const locked = await t.queryOne(
@@ -1050,17 +1166,25 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
     if (!locked || !['pending', 'processing'].includes(String(locked.status).toLowerCase())) return 'ALREADY_PROCESSED';
     const wasProcessing = String(locked.status).toLowerCase() === 'processing';
 
-    if (!wasProcessing && cpPoints > 0) {
-      const debited = await t.queryOne(
-        `UPDATE dbo.commerza_seller_cp_wallet
-         SET used_cp = used_cp + @cp,
-             available_cp = available_cp - @cp,
-             updated_at = NOW()
-         WHERE pmid = @pmid AND available_cp >= @cp
-         RETURNING available_cp`,
-        { pmid, cp: cpPoints }
+    if (!wasProcessing && cpPoints > 0 && (chosenSource === 'partner_topup' || chosenSource === 'partner_income')) {
+      const wType = chosenSource === 'partner_topup' ? 'topup' : 'income';
+      await t.exec('SELECT pg_advisory_xact_lock(hashtext(@k))', { k: `partner-wallet:${pmid}:${wType}` });
+      const curBal = Number(await t.scalar(
+        "SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2) FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid AND COALESCE(wallet_type, 'income') = @wt",
+        { pmid, wt: wType }
+      ) || 0);
+      if (curBal < cpPoints) return 'INSUFFICIENT_WALLET';
+      await t.exec(
+        `INSERT INTO dbo.commerza_partner_wallet_tx (pmid, wallet_type, tx_type, category, amount, description, ref_id)
+         VALUES (@pmid, @wt, 'debit', 'qr_cashback', @amt, @desc, @refId)`,
+        {
+          pmid,
+          wt: wType,
+          amt: cpPoints,
+          desc: `QR Cashback approved · Order ${row.order_no || `SQR-${id}`} · Buyer ${row.customer_username || row.customer_name || ''}`.slice(0, 500),
+          refId: `SQR-DEBIT-${id}`,
+        }
       );
-      if (!debited) return 'INSUFFICIENT_CP';
     }
 
     if (!wasProcessing && isCustomerRequester && memberRegno <= 0 && customerClid > 0 && split.selfNet > 0) {
@@ -1084,6 +1208,8 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
            purchase_pool = @purPool,
            repurchase_pool = @repPool,
            admin_pool = @admPool,
+           deducted_wallet = @dedWallet,
+           deducted_account = @dedAccount,
            admin_remark = @remark,
            processed_at = NOW()
        WHERE id = @id`,
@@ -1097,7 +1223,9 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
         purPool: split.purchasePool,
         repPool: split.repurchasePool,
         admPool: split.adminPool,
-        remark: remark || `Approved · Self Net ₹${split.selfNet.toFixed(2)} · Gen Pool ${split.generationPool.toFixed(2)}`,
+        dedWallet: deductedWalletLabel,
+        dedAccount: deductedAccountLabel,
+        remark: remark || `Approved (${deductedAccountLabel || 'Wallet'}) · Self Net ₹${split.selfNet.toFixed(2)} · Gen Pool ${split.generationPool.toFixed(2)}`,
       }
     );
 
@@ -1114,17 +1242,30 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
         email: row.customer_email || '',
         orderNo: row.order_no || '',
         cp: cpPoints,
-        remark: remark || `QR Cashback approved for bill ₹${Number(row.bill_amount || 0).toFixed(2)} (Self Net ₹${split.selfNet.toFixed(2)})`,
+        remark: remark || `[${deductedAccountLabel || 'Wallet'}] QR Cashback approved for bill ₹${Number(row.bill_amount || 0).toFixed(2)} (Self Net ₹${split.selfNet.toFixed(2)})`,
       }
     );
     return 'OK';
   });
 
+  if (ok !== 'OK' && memberDeductDone) {
+    // Compensate member wallet if shopping tx did not finalize
+    const col = chosenSource === 'member_topup' ? 'available_fund' : 'availablecommissionwallet';
+    await db.exec('affiliate', `UPDATE dbo.member_performance SET ${col} = COALESCE(${col}, 0) + @amt WHERE regno = @r`, { r: linkedMemberRegno, amt: cpPoints });
+  }
+
   if (ok === 'ALREADY_PROCESSED') {
     return res.status(409).json({ status: 'false', message: 'Request was already processed.' });
   }
   if (ok !== 'OK') {
-    return res.status(400).json({ status: 'false', message: 'Insufficient CP Point balance in your Merchant Wallet to approve this request.' });
+    return res.status(400).json({
+      status: 'false',
+      code: 'BOTH_WALLETS_INSUFFICIENT',
+      message: 'Insufficient balance in your wallet. Please top up your wallet.',
+      requiredAmount: cpPoints,
+      topupBalance: totalTopupBal,
+      incomeBalance: totalIncomeBal,
+    });
   }
 
   let affRes = {
@@ -1213,7 +1354,9 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
 
   res.json({
     status: 'true',
-    message: `Approved! Total ${cpPoints.toFixed(2)} CP → Self Net ₹${affRes.split.selfNet.toFixed(2)}, Direct Net ₹${affRes.split.directCreditedAmount.toFixed(2)}, Gen ${affRes.levelsCredited.length} level(s), Admin ${affRes.split.adminPool.toFixed(2)} CP.`,
+    message: `Approved (${deductedAccountLabel || 'Top-Up Wallet'})! Total ${cpPoints.toFixed(2)} CP → Self Net ₹${affRes.split.selfNet.toFixed(2)}, Direct Net ₹${affRes.split.directCreditedAmount.toFixed(2)}, Gen ${affRes.levelsCredited.length} level(s), Admin ${affRes.split.adminPool.toFixed(2)} CP.`,
+    deductedWallet: deductedWalletLabel,
+    deductedAccount: deductedAccountLabel,
     split: affRes.split,
     directCredited: affRes.directCredited,
     levelsCredited: affRes.levelsCredited,
