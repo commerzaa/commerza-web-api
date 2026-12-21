@@ -138,8 +138,15 @@ router.all(`/admin/${C}/ExportReport{/:id}`, adminAuth, asyncHandler(async (req,
 }));
 
 /** Path.GetExtension (null => null; no extension => "") */
-const getExt = (p) => (p === null || p === undefined ? null : path.extname(String(p)));
-const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp'];
+const getExt = (p) => (p === null || p === undefined ? null : path.extname(String(p).split(/[?#]/, 1)[0]).toLowerCase());
+const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp', '.webp'];
+function publicImageUrl(baseUrl, value) {
+  const image = String(value || '').trim().replace(/\\/g, '/');
+  if (/^(?:https?:\/\/|data:image\/)/i.test(image)) return image;
+  if (image.startsWith('/')) return image;
+  if (/^(?:uploads|KYC_Images)\//i.test(image)) return '/' + image;
+  return String(baseUrl || '').replace(/\/$/, '') + '/KYC_Images/' + image;
+}
 /** File.OpenText(MemberURL + name).ReadLine() (first line or null).
  * PORT-NOTE: MemberKYCURL is read from config.app.MemberKYCURL (legacy Windows path prefix). */
 function readFirstLine(MemberURL, name) {
@@ -172,7 +179,7 @@ function singleImage(MODE, field) {
       }
     }
     if (IMG_EXT.includes(Extension)) {
-      if (img !== '') NewStrmImge = WebsiteUrls + '/KYC_Images/' + img;
+      if (img !== '') NewStrmImge = publicImageUrl(WebsiteUrls, img);
     }
     return res.json(NewStrmImge);
   });
@@ -209,9 +216,9 @@ router.all(`/admin/${C}/GetFruntBackIMG{/:id}`, adminAuth, asyncHandler(async (r
     }
   }
   if (IMG_EXT.includes(ExtFrunt)) {
-    if (lstimg.FRUNTIMG !== '') FruntImg = WebsiteUrls + '/KYC_Images/' + lstimg.FRUNTIMG;
+    if (lstimg.FRUNTIMG !== '') FruntImg = publicImageUrl(WebsiteUrls, lstimg.FRUNTIMG);
     if (IMG_EXT.includes(ExtBack)) {
-      if (lstimg.BACKIMG !== '') BackImg = WebsiteUrls + '/KYC_Images/' + lstimg.BACKIMG;
+      if (lstimg.BACKIMG !== '') BackImg = publicImageUrl(WebsiteUrls, lstimg.BACKIMG);
       NewReadStrmfruntImge = FruntImg + '^' + BackImg;
     }
   }

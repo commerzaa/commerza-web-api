@@ -23,7 +23,7 @@ let running = 0;
 const root = (...p) => path.join(config.uploadDir, ...p);
 const OriginalImageFolder = () => root('Product_Images_Large'); // "../Product_Images_Large"
 const ThumbNailImageFolder = () => root('Product_Images');      // "../Product_Images"
-const isImg = (f) => ['.png', '.jpg', '.jpeg'].includes(path.extname(f).toLowerCase());
+const isImg = (f) => ['.png', '.jpg', '.jpeg', '.webp'].includes(path.extname(f).toLowerCase());
 const filesOf = (dir) => {
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isFile())

@@ -47,7 +47,7 @@ async function saveAndUpdateTreeIcon(req, fieldName) {
       const named = fileByName(req, fieldName);
       if (!named) throw NRE(); // Request.Files["FileUploader..."].FileName on null
       const FileExtension = path.extname(named.originalname).toLowerCase();
-      const validFileTypes = ['.jpg', '.png', '.gif', '.bmp'];
+      const validFileTypes = ['.jpg', '.png', '.gif', '.bmp', '.webp'];
       const dir = mapPath('~/MasterImageUploads');
       const PathForFile = `${dir}/${TimeStamp}${named.originalname}`;
       Filename = path.basename(PathForFile);
