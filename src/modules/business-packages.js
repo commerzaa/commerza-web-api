@@ -134,7 +134,26 @@ function packageOut(p, area) {
   };
 }
 
-async function packagesForType(type) {
+/**
+ * An area package (one with area_level, e.g. Bulk Marketers "Tirur Taluk") is for one member at a time: while
+ * another member holds it (approved, not expired) or is buying it (paying / pending), it is taken. Alias p = package.
+ */
+const AREA_HOLDER_SQL = `SELECT h.id, h.status, h.member_regno FROM dbo.commerza_member_package_requests h
+  WHERE h.package_id = p.id AND h.area = 'partner' AND h.member_regno <> @regno
+    AND (h.status IN ('paying', 'pending') OR (h.status = 'approved' AND (h.expires_at IS NULL OR h.expires_at > NOW())))`;
+
+/** Another member's request holding this area package, or null. pending = also count requests waiting for admin. */
+async function areaPackageHolder(packageId, regno, { pending = true } = {}) {
+  return db.queryOne(
+    DB,
+    `SELECT x.* FROM dbo.commerza_packages p, LATERAL (${AREA_HOLDER_SQL}) x
+     WHERE p.id = @id AND p.area_level IS NOT NULL ${pending ? '' : "AND x.status = 'approved'"} LIMIT 1`,
+    { id: packageId, regno: Number(regno) || 0 }
+  );
+}
+
+/** regno: the member looking; area packages another member holds are left out (their own stays, for renewal). */
+async function packagesForType(type, regno = 0) {
   if (type.area === 'town_franchise') {
     const rows = await db.query(
       DB,
@@ -155,8 +174,9 @@ async function packagesForType(type) {
     DB,
     `SELECT p.*, ${packageOfferProjection('p')} FROM dbo.commerza_packages p
      WHERE p.is_active = true AND lower(p.package_type) = lower(@type)
+       AND NOT (p.area_level IS NOT NULL AND EXISTS (${AREA_HOLDER_SQL}))
      ORDER BY p.sort_order, p.id`,
-    { type: type.name }
+    { type: type.name, regno: Number(regno) || 0 }
   );
   return rows.map((p) => packageOut(p, 'partner'));
 }
@@ -311,7 +331,7 @@ const handleOverview = asyncHandler(async (req, res) => {
   const withPackages = await Promise.all(types.map(async (t) => ({
     name: t.name,
     area: t.area,
-    packages: await packagesForType(t),
+    packages: await packagesForType(t, regno),
   })));
   res.json({
     status: 'true',
@@ -407,6 +427,9 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   const packageId = posId(b.packageId);
   const pkg = await findPackage(type, packageId);
   if (!pkg) return bad(res, `Select a ${type.name} package`);
+  if (type.area === 'partner' && pkg.area_level && await areaPackageHolder(pkg.id, regno)) {
+    return conflict(res, `${pkg.name} is already taken by another member. Choose another area.`, { code: 'AREA_TAKEN' });
+  }
   const price = Math.round(Number(pkg.current_price || 0) * 100) / 100;
   if (!(price >= 0)) return bad(res, 'This package has no valid price. Contact Admin.');
   let amount = price;
@@ -1068,6 +1091,12 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
   const m = await findMemberByRegno(Number(row.member_regno));
   if (!m) return fail(400, 'The member account of this request no longer exists.');
   const effectiveDays = Number(row.duration_days || 365) + Number(row.bonus_days || 0);
+
+  // An area package (e.g. Bulk Marketers "Tirur Taluk") has one active member at a time.
+  if (row.area === 'partner' && row.package_id) {
+    const holder = await areaPackageHolder(Number(row.package_id), Number(row.member_regno), { pending: false });
+    if (holder) return fail(409, `${row.package_name} is already active for another member (request #${holder.id}). Reject this request with a reason.`);
+  }
 
   if (row.area === 'town_franchise') {
     const own = await memberFranchise(Number(row.member_regno));

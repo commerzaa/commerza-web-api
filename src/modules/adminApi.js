@@ -247,7 +247,16 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const [total, packages] = await Promise.all([
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_packages ${where}`, params),
-    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')} FROM commerza_packages p ${where} ORDER BY p.sort_order ASC, p.id ASC LIMIT @limit OFFSET @offset`, params),
+    // holders: members who hold an area package now (approved, not expired) or are buying it (paying / pending);
+    // the Member Portal hides a held area package from everyone else.
+    db.query(DB, `SELECT p.*, ${packageOfferProjection('p')},
+        CASE WHEN p.area_level IS NULL THEN '[]'::json ELSE COALESCE((
+          SELECT json_agg(json_build_object('id', h.id, 'login', h.member_login, 'name', h.member_name, 'status', h.status, 'expiresAt', h.expires_at) ORDER BY h.id)
+          FROM dbo.commerza_member_package_requests h
+          WHERE h.package_id = p.id AND h.area = 'partner'
+            AND (h.status IN ('paying', 'pending') OR (h.status = 'approved' AND (h.expires_at IS NULL OR h.expires_at > NOW())))
+        ), '[]'::json) END AS holders
+      FROM commerza_packages p ${where} ORDER BY p.sort_order ASC, p.id ASC LIMIT @limit OFFSET @offset`, params),
   ]);
   res.json({ status: 'true', packages, pagination: buildPagination(page, limit, total) });
 }));
