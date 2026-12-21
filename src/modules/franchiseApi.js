@@ -9,6 +9,7 @@ const { packageOfferProjection } = require('../lib/packageOffers');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { authLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const orderEmails = require('../lib/orderEmails');
+const { emitShopOrderEvent } = require('../lib/shopEvents');
 
 const { str, checkText, checkEmail, checkNumber, firstError } = require('../lib/validators');
 const { cleanMobile, checkMobile, checkPin, checkVehicle, identifierTaken, pincodeClash } = require('../lib/franchiseValidation');
@@ -715,6 +716,179 @@ router.get('/api/franchise/dashboard', ...guard, asyncHandler(async (req, res) =
     earningsThisMonth: Number(earningsThisMonth || 0),
     consignmentsInHand,
   });
+}));
+
+// ---- Marketplace Incoming Orders -----------------------------------------------------------
+router.get('/api/franchise/incoming-orders', ...guard, asyncHandler(async (req, res) => {
+  const fid = Number(req.user.franchiseId);
+  const q = String(req.query.q || '').trim();
+  const status = String(req.query.status || 'awaiting_franchise_approval').trim().toLowerCase();
+  const params = { fid, status };
+  let where = 'r.franchise_id = @fid AND r.routing_status = @status';
+  if (q) {
+    where += ` AND (
+      o.order_number ILIKE @q OR o.customer_name ILIKE @q OR o.delivery_pincode ILIKE @q
+      OR COALESCE(o.warehouse_snapshot_json->>'name', '') ILIKE @q
+      OR COALESCE(o.warehouse_snapshot_json->>'pincode', '') ILIKE @q
+    )`;
+    params.q = `%${q}%`;
+  }
+  const orders = await db.query(
+    DB,
+    `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
+            o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.delivery_distance_km,
+            o.delivery_breakdown_json, o.warehouse_snapshot_json, o.subtotal, o.total_amount,
+            o.payment_status, o.fulfillment_status, o.items_json, o.created_at,
+            r.routing_mode, r.routing_status, r.routed_at, r.sla_due_at
+     FROM dbo.commerza_order_routing r
+     JOIN dbo.commerza_orders o ON o.id = r.order_id
+     WHERE ${where}
+     ORDER BY r.sla_due_at ASC NULLS LAST, o.created_at ASC`,
+    params
+  );
+  res.json({ status: 'true', orders });
+}));
+
+router.get('/api/franchise/incoming-orders/:id', ...guard, asyncHandler(async (req, res) => {
+  const fid = Number(req.user.franchiseId);
+  const id = parseInt(req.params.id, 10);
+  const order = await db.queryOne(
+    DB,
+    `SELECT o.*, r.routing_mode, r.franchise_id, r.routing_status, r.routed_at,
+            r.reviewed_by, r.reviewed_at, r.review_note, r.sent_to_shop_at, r.sla_due_at,
+            r.escalated_at
+     FROM dbo.commerza_order_routing r
+     JOIN dbo.commerza_orders o ON o.id = r.order_id
+     WHERE r.order_id = @id AND r.franchise_id = @fid`,
+    { id, fid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Incoming order not found' });
+  const events = await db.query(
+    DB,
+    `SELECT actor_type, actor_id, action, from_status, to_status, reason, metadata, created_at
+     FROM dbo.commerza_order_routing_events
+     WHERE order_id = @id ORDER BY created_at ASC, id ASC`,
+    { id }
+  );
+  res.json({ status: 'true', order, events });
+}));
+
+router.post('/api/franchise/incoming-orders/:id/approve', ...guard, asyncHandler(async (req, res) => {
+  const fid = Number(req.user.franchiseId);
+  const id = parseInt(req.params.id, 10);
+  const note = String(req.body?.remarks || '').trim().slice(0, 1000);
+  const result = await db.tx(DB, async (t) => {
+    const route = await t.queryOne(
+      'SELECT * FROM dbo.commerza_order_routing WHERE order_id = @id AND franchise_id = @fid FOR UPDATE',
+      { id, fid }
+    );
+    if (!route) return { error: 'NOT_FOUND' };
+    if (route.routing_status === 'sent_to_shop') return { route, alreadyProcessed: true };
+    if (route.routing_status !== 'awaiting_franchise_approval') return { error: 'CONFLICT', route };
+    const order = await t.queryOne('SELECT * FROM dbo.commerza_orders WHERE id = @id FOR UPDATE', { id });
+    const shopSlaMinutes = String(order?.delivery_method || '').toLowerCase() === 'local' ? 5 : 10;
+    const updated = await t.queryOne(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_status = 'sent_to_shop', reviewed_by = @fid, reviewed_at = NOW(),
+           review_note = @note, sent_to_shop_at = NOW(),
+           sla_due_at = NOW() + (@minutes::int * INTERVAL '1 minute'), updated_at = NOW()
+       WHERE order_id = @id AND franchise_id = @fid
+       RETURNING *`,
+      { id, fid, note, minutes: shopSlaMinutes }
+    );
+    await t.exec(
+      `INSERT INTO dbo.commerza_order_routing_events
+         (order_id, actor_type, actor_id, action, from_status, to_status, reason)
+       VALUES (@id, 'franchise', @fid, 'approved', 'awaiting_franchise_approval', 'sent_to_shop', @note)`,
+      { id, fid, note }
+    );
+    return { route: updated, alreadyProcessed: false, order };
+  });
+  if (result.error === 'NOT_FOUND') return res.status(404).json({ status: 'false', message: 'Incoming order not found' });
+  if (result.error === 'CONFLICT') {
+    return res.status(409).json({ status: 'false', message: `Order is already ${result.route.routing_status}` });
+  }
+  if (!result.alreadyProcessed) {
+    const order = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_orders WHERE id = @id', { id });
+    if (order) {
+      emitShopOrderEvent(Number(order.pmid), 'new_order', {
+        id: order.id,
+        orderNumber: order.order_number,
+        customerName: order.customer_name,
+        totalAmount: Number(order.total_amount || 0),
+        deliveryMethod: order.delivery_method,
+        createdAt: order.created_at,
+      });
+      orderEmails.notifyOrderPlaced([order], { paymentMethod: order.payment_status });
+    }
+  }
+  res.json({ status: 'true', message: 'Order approved and sent to the shop', routing: result.route, idempotent: result.alreadyProcessed });
+}));
+
+router.post('/api/franchise/incoming-orders/:id/reject', ...guard, asyncHandler(async (req, res) => {
+  const fid = Number(req.user.franchiseId);
+  const id = parseInt(req.params.id, 10);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) return bad(res, 'A rejection reason is required');
+  if (reason.length > 1000) return bad(res, 'Rejection reason cannot exceed 1000 characters');
+  const result = await db.tx(DB, async (t) => {
+    const route = await t.queryOne(
+      'SELECT * FROM dbo.commerza_order_routing WHERE order_id = @id AND franchise_id = @fid FOR UPDATE',
+      { id, fid }
+    );
+    if (!route) return { error: 'NOT_FOUND' };
+    if (route.routing_status !== 'awaiting_franchise_approval') return { error: 'CONFLICT', status: route.routing_status };
+    const updated = await t.queryOne(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_status = 'franchise_rejected', reviewed_by = @fid, reviewed_at = NOW(),
+           review_note = @reason, sla_due_at = NULL, updated_at = NOW()
+       WHERE order_id = @id AND franchise_id = @fid RETURNING *`,
+      { id, fid, reason }
+    );
+    await t.exec(
+      `INSERT INTO dbo.commerza_order_routing_events
+         (order_id, actor_type, actor_id, action, from_status, to_status, reason)
+       VALUES (@id, 'franchise', @fid, 'rejected', 'awaiting_franchise_approval', 'franchise_rejected', @reason)`,
+      { id, fid, reason }
+    );
+    return { route: updated };
+  });
+  if (result.error === 'NOT_FOUND') return res.status(404).json({ status: 'false', message: 'Incoming order not found' });
+  if (result.error === 'CONFLICT') return res.status(409).json({ status: 'false', message: `Order is already ${result.status}` });
+  res.json({ status: 'true', message: 'Order rejection recorded for Admin review', routing: result.route });
+}));
+
+router.post('/api/franchise/incoming-orders/:id/escalate', ...guard, asyncHandler(async (req, res) => {
+  const fid = Number(req.user.franchiseId);
+  const id = parseInt(req.params.id, 10);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) return bad(res, 'An escalation reason is required');
+  if (reason.length > 1000) return bad(res, 'Escalation reason cannot exceed 1000 characters');
+  const result = await db.tx(DB, async (t) => {
+    const route = await t.queryOne(
+      'SELECT * FROM dbo.commerza_order_routing WHERE order_id = @id AND franchise_id = @fid FOR UPDATE',
+      { id, fid }
+    );
+    if (!route) return { error: 'NOT_FOUND' };
+    if (route.routing_status !== 'awaiting_franchise_approval') return { error: 'CONFLICT', status: route.routing_status };
+    const updated = await t.queryOne(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_status = 'franchise_escalated', reviewed_by = @fid, reviewed_at = NOW(),
+           review_note = @reason, escalated_at = NOW(), sla_due_at = NULL, updated_at = NOW()
+       WHERE order_id = @id AND franchise_id = @fid RETURNING *`,
+      { id, fid, reason }
+    );
+    await t.exec(
+      `INSERT INTO dbo.commerza_order_routing_events
+         (order_id, actor_type, actor_id, action, from_status, to_status, reason)
+       VALUES (@id, 'franchise', @fid, 'escalated', 'awaiting_franchise_approval', 'franchise_escalated', @reason)`,
+      { id, fid, reason }
+    );
+    return { route: updated };
+  });
+  if (result.error === 'NOT_FOUND') return res.status(404).json({ status: 'false', message: 'Incoming order not found' });
+  if (result.error === 'CONFLICT') return res.status(409).json({ status: 'false', message: `Order is already ${result.status}` });
+  res.json({ status: 'true', message: 'Order escalated to Admin', routing: result.route });
 }));
 
 // ---- Shipments & New Booking ----

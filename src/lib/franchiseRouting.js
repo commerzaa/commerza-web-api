@@ -4,120 +4,203 @@ const { ensureCommerzaSchema } = require('./commerzaSchema');
 
 const DB = 'shopping';
 
-function genCode(prefix) {
-  const d = new Date();
-  const y = String(d.getFullYear()).slice(-2);
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const rand = Math.floor(100000 + Math.random() * 900000);
-  return `${prefix}${y}${m}${day}${rand}`;
-}
-
-/**
- * Finds an active Franchise covering the partner shop's pincode (or customer's pincode)
- * and auto-creates a Franchise Shipment (CG...) + Pickup Request (PK...) for the order.
- */
-async function routeOrderToTerritoryFranchise(orderRow, storeQuote) {
-  if (!orderRow || !storeQuote) return null;
-  if (String(storeQuote.deliveryMethod || '').toLowerCase() === 'pickup') return null;
-
+async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction) {
+  if (!orderRow?.id || !storeQuote?.pmid) throw new Error('Order and shop are required for routing');
   await ensureCommerzaSchema();
-  const storePin = String(storeQuote.storePincode || '').trim();
-  const destPin = String(orderRow.delivery_pincode || '').trim();
-  const lookupPins = [storePin, destPin].filter((p) => /^\d{6}$/.test(p));
-  if (lookupPins.length === 0) return null;
+  if (!transaction) {
+    return db.tx(DB, (t) => routeOrderToTerritoryFranchise(orderRow, storeQuote, t));
+  }
 
-  const fr = await db.queryOne(
-    DB,
-    `SELECT f.id, f.code, f.pincode, f.commission_rate
-     FROM dbo.commerza_franchises f
-     LEFT JOIN dbo.commerza_franchise_pincodes fp ON fp.franchise_id = f.id AND fp.is_active = true
-     WHERE UPPER(f.status) = 'ACTIVE'
-       AND (fp.pincode = ANY(@pins::text[]) OR f.pincode = ANY(@pins::text[]))
-     ORDER BY CASE WHEN fp.pincode = @storePin OR f.pincode = @storePin THEN 0 ELSE 1 END, f.id ASC
+  const queryOne = (sql, params) => transaction.queryOne(sql, params);
+  const exec = (sql, params) => transaction.exec(sql, params);
+  const existingRouting = await queryOne(
+    'SELECT routing_mode, routing_status, franchise_id FROM dbo.commerza_order_routing WHERE order_id = @orderId',
+    { orderId: Number(orderRow.id) }
+  );
+  if (existingRouting) {
+    return {
+      routingMode: existingRouting.routing_mode,
+      routingStatus: existingRouting.routing_status,
+      franchiseId: existingRouting.franchise_id == null ? null : Number(existingRouting.franchise_id),
+    };
+  }
+  const pmid = Number(storeQuote.pmid);
+  let warehouse = await queryOne(
+    `SELECT * FROM dbo.commerza_warehouses
+     WHERE pmid = @pmid AND is_active = TRUE
+     ORDER BY is_primary DESC, id ASC
      LIMIT 1`,
-    { pins: lookupPins, storePin }
+    { pmid }
   );
-  if (!fr) return null;
 
-  const shop = await db.queryOne(
-    DB,
-    'SELECT companyname, mobileno, seller_contactno, address, pincode FROM dbo.portal_master WHERE pmid = @pmid LIMIT 1',
-    { pmid: Number(storeQuote.pmid || 0) }
-  );
-  const sellerPhone = String(shop?.mobileno || shop?.seller_contactno || '').trim();
-  const sellerName = String(shop?.companyname || storeQuote.storeName || `Store #${storeQuote.pmid}`);
-  const sellerAddress = String(shop?.address || storeQuote.storeAddress || '').trim();
-  const originPin = String(shop?.pincode || storePin || fr.pincode || '').trim();
+  if (!warehouse) {
+    const shop = await queryOne(
+      `SELECT pm.companyname, pm.mobileno, pm.seller_contactno, pm.address, pm.pincode,
+              sd.city, sd.state, sd.latitude, sd.longitude
+       FROM dbo.portal_master pm
+       LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+       WHERE pm.pmid = @pmid
+       LIMIT 1`,
+      { pmid }
+    );
+    if (!shop) throw new Error(`Shop ${pmid} was not found while selecting its primary warehouse`);
+    warehouse = await queryOne(
+      `INSERT INTO dbo.commerza_warehouses (
+         pmid, warehouse_code, name, is_primary, is_active, contact_name, contact_phone,
+         address, city, state, pincode, latitude, longitude, shiprocket_pickup_location_name
+       ) VALUES (
+         @pmid, @code, @name, TRUE, TRUE, @name, @phone,
+         @address, @city, @state, @pincode, @lat, @lng, ''
+       )
+       ON CONFLICT (pmid, warehouse_code) DO UPDATE SET updated_at = NOW()
+       RETURNING *`,
+      {
+        pmid,
+        code: `PRIMARY-${pmid}`,
+        name: String(shop.companyname || storeQuote.storeName || `Shop ${pmid}`).slice(0, 150),
+        phone: String(shop.mobileno || shop.seller_contactno || '').slice(0, 40),
+        address: String(shop.address || storeQuote.storeAddress || ''),
+        city: String(shop.city || storeQuote.storeCity || ''),
+        state: String(shop.state || ''),
+        pincode: String(shop.pincode || storeQuote.storePincode || '').trim(),
+        lat: shop.latitude == null ? null : Number(shop.latitude),
+        lng: shop.longitude == null ? null : Number(shop.longitude),
+      }
+    );
+  }
 
-  const items = Array.isArray(storeQuote.items) ? storeQuote.items : [];
-  const pieces = Math.max(1, items.reduce((s, it) => s + (Number(it.quantity) || 1), 0));
-  // Collect cash on delivery unless the order is really paid (an unpaid online order is collected too).
-  const isCod = String(orderRow.payment_status || '').toLowerCase() !== 'paid';
-  const freightAmount = Number(storeQuote.deliveryFee || 0);
-  const commissionAmount = Number(((Math.max(freightAmount, 40) * Number(fr.commission_rate || 10)) / 100).toFixed(2));
-  const awb = genCode('CG');
-  const edd = new Date();
-  edd.setDate(edd.getDate() + (String(storeQuote.deliveryMethod) === 'local' ? 0 : 3));
+  const warehousePin = String(warehouse.pincode || '').trim();
+  const validWarehousePin = /^\d{6}$/.test(warehousePin);
+  const matches = validWarehousePin
+    ? await transaction.query(
+      `SELECT DISTINCT f.id, f.code, f.name, f.commission_rate
+       FROM dbo.commerza_franchises f
+       LEFT JOIN dbo.commerza_franchise_pincodes fp
+         ON fp.franchise_id = f.id AND fp.is_active = TRUE AND fp.pincode = @pin
+       WHERE UPPER(f.status) = 'ACTIVE'
+         AND LOWER(COALESCE(f.approval_status, 'approved')) = 'approved'
+         AND (f.expires_at IS NULL OR f.expires_at > NOW())
+         AND (f.pincode = @pin OR fp.pincode = @pin)
+       ORDER BY f.id ASC`,
+      { pin: warehousePin }
+    )
+    : [];
 
-  const shipment = await db.queryOne(
-    DB,
-    `INSERT INTO dbo.commerza_franchise_shipments
-      (awb, order_id, franchise_id, booking_source, payment_mode, sender_json, receiver_json,
-       origin_pincode, dest_pincode, pieces, actual_weight_kg, chargeable_weight_kg, declared_value,
-       contents, order_ref, freight_amount, cod_amount, status, edd, is_quick, commission_amount)
-     VALUES
-      (@awb, @orderId, @fid, 'seller', @payMode, @sender::jsonb, @receiver::jsonb,
-       @originPin, @destPin, @pieces, 0.5, 0.5, @declared,
-       @contents, @orderRef, @freight, @codAmt, 'booked', @edd, @isQuick, @commission)
-     RETURNING *`,
+  const conflict = matches.length > 1;
+  const invalidWarehouse = !validWarehousePin;
+  const franchise = matches.length === 1 ? matches[0] : null;
+  const requiresAdminReview = conflict || invalidWarehouse;
+  const routingMode = requiresAdminReview ? 'admin_review' : (franchise ? 'town_franchise' : 'direct_to_shop');
+  const routingStatus = requiresAdminReview ? 'franchise_escalated' : (franchise ? 'awaiting_franchise_approval' : 'sent_to_shop');
+  const quickOrder = String(storeQuote.deliveryMethod || '').toLowerCase() === 'local';
+  const franchiseSlaMinutes = quickOrder ? 5 : 15;
+  const shopSlaMinutes = quickOrder ? 5 : 10;
+  const franchiseDueAt = new Date(Date.now() + franchiseSlaMinutes * 60 * 1000);
+  const shopDueAt = new Date(Date.now() + shopSlaMinutes * 60 * 1000);
+  const snapshot = {
+    id: warehouse.id,
+    code: warehouse.warehouse_code,
+    name: warehouse.name,
+    address: warehouse.address,
+    landmark: warehouse.landmark,
+    city: warehouse.city,
+    state: warehouse.state,
+    pincode: warehousePin,
+    latitude: warehouse.latitude,
+    longitude: warehouse.longitude,
+    locationVerified: Boolean(warehouse.location_verified),
+    contactName: warehouse.contact_name,
+    contactPhone: warehouse.contact_phone,
+    shiprocketPickupLocationId: warehouse.shiprocket_pickup_location_id,
+    shiprocketPickupLocationName: warehouse.shiprocket_pickup_location_name,
+    shiprocketVerified: Boolean(warehouse.shiprocket_verified),
+    defaultWeightKg: Number(warehouse.default_weight_kg || 0.5),
+    defaultLengthCm: Number(warehouse.default_length_cm || 15),
+    defaultBreadthCm: Number(warehouse.default_breadth_cm || 15),
+    defaultHeightCm: Number(warehouse.default_height_cm || 10),
+  };
+
+  await exec(
+    `UPDATE dbo.commerza_orders
+     SET warehouse_id = @warehouseId, warehouse_snapshot_json = @snapshot::jsonb,
+         original_delivery_method = delivery_method, distance_source = @distanceSource,
+         local_radius_km = @radius, included_distance_km = @includedDistance,
+         local_base_fee = @baseFee, local_per_km_fee = @perKmFee,
+         chargeable_extra_km = @extraKm,
+         shiprocket_courier_id = @courierId,
+         shiprocket_courier_name = @courierName,
+         shiprocket_quote_amount = @courierRate,
+         shiprocket_quote_expires_at = @quoteExpiresAt,
+         updated_at = NOW()
+     WHERE id = @orderId`,
     {
-      awb,
-      orderId: orderRow.id,
-      fid: fr.id,
-      payMode: isCod ? 'cod' : 'prepaid',
-      sender: JSON.stringify({ name: sellerName, phone: sellerPhone, address: sellerAddress, pincode: originPin }),
-      receiver: JSON.stringify({
-        name: orderRow.customer_name,
-        phone: orderRow.customer_phone,
-        address: orderRow.delivery_address,
-        pincode: destPin,
-      }),
-      originPin,
-      destPin,
-      pieces,
-      declared: Number(orderRow.subtotal || 0),
-      contents: items.map((i) => i.name || 'Item').slice(0, 3).join(', ').slice(0, 180) || 'Marketplace Order',
-      orderRef: String(orderRow.order_number || ''),
-      freight: freightAmount,
-      codAmt: isCod ? Number(orderRow.total_amount || 0) : 0,
-      edd: edd.toISOString().slice(0, 10),
-      isQuick: String(storeQuote.deliveryMethod) === 'local',
-      commission: commissionAmount,
+      orderId: Number(orderRow.id),
+      warehouseId: Number(warehouse.id),
+      snapshot: JSON.stringify(snapshot),
+      distanceSource: String(storeQuote.distanceSource || ''),
+      radius: storeQuote.localRadiusKm ?? null,
+      includedDistance: storeQuote.includedDistanceKm ?? null,
+      baseFee: storeQuote.baseFee ?? null,
+      perKmFee: storeQuote.perKmFee ?? null,
+      extraKm: storeQuote.chargeableExtraKm ?? null,
+      courierId: String(storeQuote.deliveryMethod || '') === 'shiprocket' ? storeQuote.shiprocketCourierId || null : null,
+      courierName: String(storeQuote.deliveryMethod || '') === 'shiprocket' ? storeQuote.shiprocketCourierName || '' : '',
+      courierRate: String(storeQuote.deliveryMethod || '') === 'shiprocket' ? storeQuote.shiprocketCourierFee ?? null : null,
+      quoteExpiresAt: String(storeQuote.deliveryMethod || '') === 'shiprocket' ? storeQuote.shiprocketQuoteExpiresAt : null,
     }
   );
 
-  const pickupCode = genCode('PK');
-  await db.queryOne(
-    DB,
-    `INSERT INTO dbo.commerza_franchise_pickups
-      (pickup_code, franchise_id, shipment_id, seller_name, contact_phone, address, pincode, slot, expected_pieces, status)
-     VALUES
-      (@pk, @fid, @shId, @seller, @phone, @addr, @pin, 'Any time', @pieces, 'REQUESTED')
-     RETURNING id`,
+  await exec(
+    `INSERT INTO dbo.commerza_order_routing (
+       order_id, routing_mode, franchise_id, warehouse_id, routing_status,
+       routed_at, sent_to_shop_at, sla_due_at, escalated_at
+     ) VALUES (
+       @orderId, @mode, @franchiseId, @warehouseId, @status,
+       NOW(), CASE WHEN @status = 'sent_to_shop' THEN NOW() ELSE NULL END,
+       CASE WHEN @status = 'awaiting_franchise_approval' THEN @franchiseDueAt
+            WHEN @status = 'sent_to_shop' THEN @shopDueAt ELSE NULL END,
+       CASE WHEN @status = 'franchise_escalated' THEN NOW() ELSE NULL END
+     )
+     ON CONFLICT (order_id) DO NOTHING`,
     {
-      pk: pickupCode,
-      fid: fr.id,
-      shId: shipment?.id || null,
-      seller: sellerName,
-      phone: sellerPhone,
-      addr: sellerAddress,
-      pin: originPin,
-      pieces,
+      orderId: Number(orderRow.id),
+      mode: routingMode,
+      franchiseId: franchise?.id || null,
+      warehouseId: Number(warehouse.id),
+      status: routingStatus,
+      franchiseDueAt,
+      shopDueAt,
+    }
+  );
+  await exec(
+    `INSERT INTO dbo.commerza_order_routing_events (
+       order_id, actor_type, actor_id, action, to_status, reason, metadata
+     ) VALUES (
+       @orderId, 'system', NULL, @action, @status, @reason, @metadata::jsonb
+     )`,
+    {
+      orderId: Number(orderRow.id),
+      action: invalidWarehouse ? 'warehouse_pincode_missing' : (conflict ? 'territory_conflict' : (franchise ? 'routed_to_franchise' : 'routed_direct_to_shop')),
+      status: routingStatus,
+      reason: invalidWarehouse
+        ? 'The selected warehouse does not have a valid six-digit pincode'
+        : (conflict ? 'More than one active franchise covers the warehouse pincode' : ''),
+      metadata: JSON.stringify({ warehouseId: warehouse.id, warehousePincode: warehousePin }),
     }
   );
 
-  return { franchiseCode: fr.code, awb, pickupCode };
+  if (franchise) {
+    return {
+      routingMode,
+      routingStatus,
+      franchiseId: Number(franchise.id),
+      franchiseCode: franchise.code,
+      franchiseName: franchise.name,
+      warehouse,
+      warehouseSnapshot: snapshot,
+    };
+  }
+  return { routingMode, routingStatus, warehouse, warehouseSnapshot: snapshot };
 }
 
 module.exports = { routeOrderToTerritoryFranchise };

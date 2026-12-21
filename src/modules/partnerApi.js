@@ -59,6 +59,28 @@ const guard = [auth, requireType('merchant'), partnerMenuAccess];
  * only the seller sees them, marked Deleted, in Product Upload History.
  */
 const PRODUCT_DELETED = 3;
+async function ensureShopOrderReleased(orderId, pmid, res) {
+  const result = await db.queryOne(
+    DB,
+    `SELECT o.id, r.routing_status
+     FROM dbo.commerza_orders o
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+     WHERE o.id = @id AND o.pmid = @pmid`,
+    { id: orderId, pmid }
+  );
+  if (!result) {
+    res.status(404).json({ status: 'false', message: 'Order not found' });
+    return false;
+  }
+  const status = result.routing_status;
+  if (!status || ['sent_to_shop', 'shop_accepted'].includes(String(status))) return true;
+  res.status(409).json({
+    status: 'false',
+    code: 'ORDER_NOT_RELEASED_TO_SHOP',
+    message: `This order is not actionable by the shop while routing is ${status.replace(/_/g, ' ')}.`,
+  });
+  return false;
+}
 router.use('/api/partner', portalMethodLimiter);
 
 // Live per-shop SSE subscribers imported from ../lib/shopEvents
@@ -2329,6 +2351,267 @@ router.put('/api/partner/kyc', ...guard, asyncHandler(async (req, res) => {
   res.json({ status: 'true', kyc_status: 'PENDING', message: 'KYC details saved and sent for Admin approval.' });
 }));
 
+router.get('/api/partner/warehouses', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const warehouses = await db.query(
+    DB,
+    `SELECT w.*,
+            (SELECT COUNT(*)::int FROM dbo.commerza_orders o WHERE o.warehouse_id = w.id) AS referenced_order_count
+     FROM dbo.commerza_warehouses w
+     WHERE w.pmid = @pmid
+     ORDER BY w.is_primary DESC, w.is_active DESC, w.id ASC`,
+    { pmid }
+  );
+  res.json({ status: 'true', warehouses });
+}));
+
+router.get('/api/partner/warehouses/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const warehouse = await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.commerza_warehouses WHERE id = @id AND pmid = @pmid',
+    { id: parseInt(req.params.id, 10), pmid: Number(req.user.pmid) }
+  );
+  if (!warehouse) return res.status(404).json({ status: 'false', message: 'Warehouse not found' });
+  res.json({ status: 'true', warehouse });
+}));
+
+router.post('/api/partner/warehouses', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const b = req.body || {};
+  const error = firstError([
+    checkText(b.name, 'Warehouse name', { required: true, max: 150 }),
+    checkText(b.address, 'Warehouse address', { required: true, max: 2000 }),
+    checkPincode(b.pincode, { required: true }),
+    checkText(b.city, 'City', { required: false, max: 100 }),
+    checkText(b.state, 'State', { required: false, max: 100 }),
+    checkText(b.contact_name, 'Contact name', { required: false, max: 150 }),
+    checkPhone(b.contact_phone, { required: false }),
+    checkNumber(b.latitude, 'Latitude', { required: false, min: -90, max: 90 }),
+    checkNumber(b.longitude, 'Longitude', { required: false, min: -180, max: 180 }),
+    checkNumber(b.default_weight_kg, 'Default weight (kg)', { required: false, min: 0.05, max: 500 }),
+  ]);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  const isPrimary = Boolean(b.is_primary)
+    || !await db.scalar(DB, 'SELECT COUNT(*)::int FROM dbo.commerza_warehouses WHERE pmid = @pmid AND is_active = TRUE', { pmid });
+  const warehouse = await db.tx(DB, async (t) => {
+    if (isPrimary) await t.exec('UPDATE dbo.commerza_warehouses SET is_primary = FALSE WHERE pmid = @pmid', { pmid });
+    return t.queryOne(
+      `INSERT INTO dbo.commerza_warehouses (
+         pmid, warehouse_code, name, is_primary, is_active, contact_name, contact_phone,
+         address, landmark, city, state, pincode, latitude, longitude, pickup_instructions,
+         local_rider_pickup_enabled, customer_pickup_enabled, shiprocket_pickup_location_id,
+         shiprocket_pickup_location_name, default_weight_kg, default_length_cm, default_breadth_cm,
+         default_height_cm, return_address
+       ) VALUES (
+         @pmid, @code, @name, @primary, TRUE, @contactName, @contactPhone,
+         @address, @landmark, @city, @state, @pin, @lat, @lng, @instructions,
+         @localPickup, @customerPickup, '', '', @weight, @length,
+         @breadth, @height, @returnAddress
+       ) RETURNING *`,
+      {
+        pmid,
+        code: String(b.warehouse_code || `WH-${pmid}-${Date.now()}`).trim().slice(0, 40),
+        name: String(b.name).trim(),
+        primary: isPrimary,
+        contactName: String(b.contact_name || '').trim(),
+        contactPhone: String(b.contact_phone || '').trim(),
+        address: String(b.address).trim(),
+        landmark: String(b.landmark || '').trim().slice(0, 200),
+        city: String(b.city || '').trim(),
+        state: String(b.state || '').trim(),
+        pin: String(b.pincode).trim(),
+        lat: b.latitude === undefined || b.latitude === '' ? null : Number(b.latitude),
+        lng: b.longitude === undefined || b.longitude === '' ? null : Number(b.longitude),
+        instructions: String(b.pickup_instructions || '').trim(),
+        localPickup: b.local_rider_pickup_enabled !== false,
+        customerPickup: b.customer_pickup_enabled !== false,
+        weight: Number(b.default_weight_kg ?? 0.5),
+        length: Number(b.default_length_cm ?? 15),
+        breadth: Number(b.default_breadth_cm ?? 15),
+        height: Number(b.default_height_cm ?? 10),
+        returnAddress: String(b.return_address || '').trim(),
+      }
+    );
+  });
+  res.status(201).json({ status: 'true', warehouse });
+}));
+
+router.put('/api/partner/warehouses/:id', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const b = req.body || {};
+  const existing = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_warehouses WHERE id = @id AND pmid = @pmid', { id, pmid });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Warehouse not found' });
+  const merged = {
+    ...existing,
+    ...b,
+  };
+  const error = firstError([
+    checkText(merged.name, 'Warehouse name', { required: true, max: 150 }),
+    checkText(merged.address, 'Warehouse address', { required: true, max: 2000 }),
+    checkPincode(merged.pincode, { required: true }),
+    checkNumber(merged.latitude, 'Latitude', { required: false, min: -90, max: 90 }),
+    checkNumber(merged.longitude, 'Longitude', { required: false, min: -180, max: 180 }),
+  ]);
+  if (error) return res.status(400).json({ status: 'false', message: error });
+  if (merged.is_active === false && existing.is_primary) {
+    const activeCount = Number(await db.scalar(
+      DB,
+      'SELECT COUNT(*)::int FROM dbo.commerza_warehouses WHERE pmid = @pmid AND is_active = TRUE AND id <> @id',
+      { pmid, id }
+    ) || 0);
+    if (activeCount === 0) return res.status(409).json({ status: 'false', message: 'A shop must keep at least one active warehouse' });
+  }
+  const warehouse = await db.tx(DB, async (t) => {
+    if (merged.is_active === false && existing.is_primary) {
+      await t.exec('UPDATE dbo.commerza_warehouses SET is_primary = FALSE WHERE id = @id AND pmid = @pmid', { id, pmid });
+      const replacement = await t.queryOne(
+        `SELECT id FROM dbo.commerza_warehouses
+         WHERE pmid = @pmid AND is_active = TRUE AND id <> @id
+         ORDER BY id ASC LIMIT 1 FOR UPDATE`,
+        { id, pmid }
+      );
+      if (replacement) {
+        await t.exec(
+          'UPDATE dbo.commerza_warehouses SET is_primary = TRUE, updated_at = NOW() WHERE id = @replacementId AND pmid = @pmid',
+          { replacementId: replacement.id, pmid }
+        );
+      }
+    }
+    return t.queryOne(
+      `UPDATE dbo.commerza_warehouses SET
+         name = @name, is_active = @active, contact_name = @contactName, contact_phone = @contactPhone,
+         address = @address, landmark = @landmark, city = @city, state = @state, pincode = @pin,
+         latitude = @lat, longitude = @lng, pickup_instructions = @instructions,
+         local_rider_pickup_enabled = @localPickup, customer_pickup_enabled = @customerPickup,
+         shiprocket_pickup_location_id = CASE WHEN @locationChanged THEN '' ELSE shiprocket_pickup_location_id END,
+         shiprocket_pickup_location_name = CASE WHEN @locationChanged THEN '' ELSE shiprocket_pickup_location_name END,
+         shiprocket_verified = CASE WHEN @locationChanged THEN FALSE ELSE shiprocket_verified END,
+         default_weight_kg = @weight, default_length_cm = @length, default_breadth_cm = @breadth,
+         default_height_cm = @height, return_address = @returnAddress,
+         location_verified = CASE WHEN @locationChanged THEN FALSE ELSE location_verified END,
+         location_verified_at = CASE WHEN @locationChanged THEN NULL ELSE location_verified_at END,
+         updated_at = NOW()
+       WHERE id = @id AND pmid = @pmid RETURNING *`,
+      {
+        id, pmid,
+        name: String(merged.name).trim(),
+        active: merged.is_active !== false,
+        contactName: String(merged.contact_name || '').trim(),
+        contactPhone: String(merged.contact_phone || '').trim(),
+        address: String(merged.address).trim(),
+        landmark: String(merged.landmark || '').trim(),
+        city: String(merged.city || '').trim(),
+        state: String(merged.state || '').trim(),
+        pin: String(merged.pincode).trim(),
+        lat: merged.latitude === undefined || merged.latitude === '' ? null : Number(merged.latitude),
+        lng: merged.longitude === undefined || merged.longitude === '' ? null : Number(merged.longitude),
+        instructions: String(merged.pickup_instructions || '').trim(),
+        localPickup: merged.local_rider_pickup_enabled !== false,
+        customerPickup: merged.customer_pickup_enabled !== false,
+        weight: Number(merged.default_weight_kg || 0.5),
+        length: Number(merged.default_length_cm || 15),
+        breadth: Number(merged.default_breadth_cm || 15),
+        height: Number(merged.default_height_cm || 10),
+        returnAddress: String(merged.return_address || '').trim(),
+        locationChanged: Number(merged.latitude) !== Number(existing.latitude)
+          || Number(merged.longitude) !== Number(existing.longitude)
+          || String(merged.pincode) !== String(existing.pincode)
+          || String(merged.address || '') !== String(existing.address || '')
+          || String(merged.city || '') !== String(existing.city || '')
+          || String(merged.state || '') !== String(existing.state || ''),
+      }
+    );
+  });
+  res.json({ status: 'true', warehouse });
+}));
+
+router.post('/api/partner/warehouses/:id/make-primary', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const warehouse = await db.tx(DB, async (t) => {
+    const selected = await t.queryOne(
+      'SELECT id FROM dbo.commerza_warehouses WHERE id = @id AND pmid = @pmid AND is_active = TRUE FOR UPDATE',
+      { id, pmid }
+    );
+    if (!selected) return null;
+    await t.exec('UPDATE dbo.commerza_warehouses SET is_primary = FALSE WHERE pmid = @pmid', { pmid });
+    return t.queryOne(
+      'UPDATE dbo.commerza_warehouses SET is_primary = TRUE, updated_at = NOW() WHERE id = @id AND pmid = @pmid RETURNING *',
+      { id, pmid }
+    );
+  });
+  if (!warehouse) return res.status(404).json({ status: 'false', message: 'Active warehouse not found' });
+  res.json({ status: 'true', warehouse });
+}));
+
+router.post('/api/partner/warehouses/:id/sync-shiprocket', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const warehouse = await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.commerza_warehouses WHERE id = @id AND pmid = @pmid AND is_active = TRUE',
+    { id, pmid }
+  );
+  if (!warehouse) return res.status(404).json({ status: 'false', message: 'Active warehouse not found' });
+  if (!shiprocket.isConfigured()) {
+    return res.status(503).json({ status: 'false', message: 'Shiprocket is not configured in the backend' });
+  }
+  const providerLocations = await shiprocket.listPickupLocations();
+  const warehousePin = String(warehouse.pincode || '').replace(/\D/g, '');
+  const locations = providerLocations.map((location) => ({
+    id: String(location.pickup_location_id ?? location.id ?? ''),
+    name: String(location.pickup_location ?? location.pickup_location_name ?? location.name ?? ''),
+    pincode: String(location.pin_code ?? location.pincode ?? location.pinCode ?? location.postcode ?? '').replace(/\D/g, ''),
+  })).filter((location) => location.id && location.name && location.pincode === warehousePin);
+  const pickupLocationId = String(req.body?.pickupLocationId || '').trim();
+  if (!pickupLocationId) {
+    return res.json({ status: 'true', locations, warehousePincode: warehousePin });
+  }
+  const selected = locations.find((location) => location.id === pickupLocationId);
+  if (!selected) {
+    return res.status(409).json({
+      status: 'false',
+      message: 'The selected Shiprocket pickup location is not registered at this warehouse pincode. Refresh the list and choose a matching location.',
+      warehousePincode: warehousePin,
+    });
+  }
+  const updated = await db.queryOne(
+    `UPDATE dbo.commerza_warehouses
+     SET shiprocket_pickup_location_id = @pickupLocationId,
+         shiprocket_pickup_location_name = @pickupLocationName,
+         shiprocket_verified = TRUE, updated_at = NOW()
+     WHERE id = @id AND pmid = @pmid AND is_active = TRUE
+     RETURNING *`,
+    { id, pmid, pickupLocationId: selected.id, pickupLocationName: selected.name }
+  );
+  res.json({ status: 'true', warehouse: updated, message: 'Shiprocket pickup location verified and linked to this warehouse.' });
+}));
+
+router.post('/api/partner/warehouses/:id/verify-location', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const warehouse = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_warehouses
+     SET location_verified = TRUE, location_verified_at = NOW(), updated_at = NOW()
+     WHERE id = @id AND pmid = @pmid AND is_active = TRUE
+       AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180
+       AND pincode ~ '^[1-9][0-9]{5}$'
+     RETURNING *`,
+    { id, pmid }
+  );
+  if (!warehouse) return res.status(400).json({ status: 'false', message: 'Set valid warehouse coordinates and a six-digit pincode before verifying its location' });
+  res.json({ status: 'true', warehouse });
+}));
+
 router.get('/api/partner/delivery-settings', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -2346,6 +2629,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
   const b = req.body || {};
   const validationErr = firstError([
     checkNumber(b.local_radius_km, 'Local radius (km)', { required: false, min: 0.5, max: 200 }),
+    checkNumber(b.included_distance_km, 'Included local distance (km)', { required: false, min: 0, max: 100 }),
     checkNumber(b.local_fee, 'Local delivery fee', { required: false, min: 0, max: 10000 }),
     checkNumber(b.per_km_fee, 'Per-km delivery fee', { required: false, min: 0, max: 1000 }),
     checkNumber(b.default_weight_kg, 'Default weight (kg)', { required: false, min: 0.05, max: 500 }),
@@ -2361,11 +2645,11 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
   await db.query(
     DB,
     `INSERT INTO commerza_shop_delivery_settings (
-       pmid, local_delivery_enabled, local_pincodes, local_radius_km, local_fee, per_km_fee, local_eta_text,
+       pmid, local_delivery_enabled, local_pincodes, local_radius_km, local_fee, per_km_fee, included_distance_km, local_eta_text,
        local_rider_type, shiprocket_enabled, shiprocket_pickup_location,
        default_weight_kg, default_length_cm, default_breadth_cm, default_height_cm, updated_at
      ) VALUES (
-       @pmid, @localEnabled, @localPincodes, @localRadius, @localFee, @perKmFee, @localEta,
+       @pmid, @localEnabled, @localPincodes, @localRadius, @localFee, @perKmFee, @includedDistance, @localEta,
        @riderType, @srEnabled, @srPickup,
        @w, @l, @br, @h, NOW()
      )
@@ -2375,6 +2659,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
        local_radius_km = EXCLUDED.local_radius_km,
        local_fee = EXCLUDED.local_fee,
        per_km_fee = EXCLUDED.per_km_fee,
+       included_distance_km = EXCLUDED.included_distance_km,
        local_eta_text = EXCLUDED.local_eta_text,
        local_rider_type = EXCLUDED.local_rider_type,
        shiprocket_enabled = EXCLUDED.shiprocket_enabled,
@@ -2388,9 +2673,10 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
       pmid,
       localEnabled: b.local_delivery_enabled !== undefined ? Boolean(b.local_delivery_enabled) : true,
       localPincodes: String(b.local_pincodes ?? ''),
-      localRadius: Number(b.local_radius_km ?? 5),
-      localFee: Number(b.local_fee ?? 30),
-      perKmFee: Number(b.per_km_fee ?? 10),
+      localRadius: Number(b.local_radius_km ?? 10),
+      localFee: Number(b.local_fee ?? 20),
+      perKmFee: Number(b.per_km_fee ?? 30),
+      includedDistance: Number(b.included_distance_km ?? 2),
       localEta: String(b.local_eta_text ?? '45-60 mins'),
       riderType: String(b.local_rider_type ?? 'self'),
       srEnabled: Boolean(b.shiprocket_enabled),
@@ -4303,7 +4589,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     if (customer?.referred_member_regno) referralMemberRegno = Number(customer.referred_member_regno);
   }
 
-  // Group by store (pmid) and auto-route each store between local (per-km) and shiprocket (product shipping)
+  // Group by store and calculate each order from the server-side live delivery quote.
   const quote = await calculateStoreDeliveryQuotes({
     items,
     pincode,
@@ -4312,6 +4598,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     latitude: b.latitude,
     longitude: b.longitude,
     deliveryMethod: b.deliveryMethod || 'auto',
+    cod: String(b.paymentMethod || '').toUpperCase() === 'COD',
   });
   // Prices and totals come from the database (calculateStoreDeliveryQuotes); refuse items that cannot be ordered.
   if (quote.unavailableItems.length > 0) {
@@ -4323,6 +4610,20 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   }
   if (quote.stores.length === 0) {
     return res.status(400).json({ status: 'false', message: 'Order items are required' });
+  }
+  const unavailableStores = quote.stores.filter((store) => store.deliveryMethod === 'unavailable');
+  if (unavailableStores.length > 0) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'DELIVERY_UNAVAILABLE',
+      message: 'A delivery method is unavailable for one or more shops. Select a valid option before placing the order.',
+      stores: unavailableStores.map((store) => ({
+        pmid: store.pmid,
+        storeName: store.storeName,
+        reason: store.deliveryUnavailableReason,
+        availableMethods: store.availableMethods,
+      })),
+    });
   }
 
   // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
@@ -4349,18 +4650,30 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     const breakdown = {
       storeName: storeQuote.storeName,
       distanceKm: storeQuote.distanceKm,
+      distanceSource: storeQuote.distanceSource,
+      warehouseId: storeQuote.warehouseId,
+      warehouseName: storeQuote.warehouseName,
       baseFee: storeQuote.baseFee,
       perKmFee: storeQuote.perKmFee,
+      includedDistanceKm: storeQuote.includedDistanceKm,
+      chargeableExtraKm: storeQuote.chargeableExtraKm,
       distanceFee: storeQuote.distanceFee,
       localDeliveryFee: storeQuote.localDeliveryFee,
       productShippingFee: storeQuote.productShippingFee,
+      shiprocketCourierFee: storeQuote.shiprocketCourierFee,
+      shiprocketCourierId: storeQuote.shiprocketCourierId,
+      shiprocketCourierName: storeQuote.shiprocketCourierName,
+      shiprocketQuoteEtd: storeQuote.shiprocketQuoteEtd,
+      shiprocketCodCharge: storeQuote.shiprocketCodCharge,
+      chargeableWeightKg: storeQuote.chargeableWeightKg,
+      shiprocketQuoteExpiresAt: storeQuote.shiprocketQuoteExpiresAt,
       deliveryFee: storeQuote.deliveryFee,
       etaText: storeQuote.etaText,
     };
 
-    const row = await db.queryOne(
-      DB,
-      `INSERT INTO commerza_orders (
+    const created = await db.tx(DB, async (t) => {
+      const row = await t.queryOne(
+        `INSERT INTO commerza_orders (
          order_number, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
@@ -4371,34 +4684,37 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb, @note
        ) RETURNING *`,
-      {
-        orderNumber,
-        pmid,
-        customerClid,
-        referralMemberRegno,
-        cashbackAmount: referralMemberRegno ? Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) : 0,
-        name: customerName,
-        phone: customerPhone,
-        email: customerEmail,
-        addr: address,
-        pin: pincode,
-        state: String(b.state || '').trim().slice(0, 100),
-        lat: quote.customerLocation.latitude,
-        lng: quote.customerLocation.longitude,
-        method: storeQuote.deliveryMethod,
-        orderSource: String(b.orderSource || b.source || 'customer').toLowerCase().slice(0, 30),
-        note: String(b.notes || b.note || '').trim().slice(0, 500),
-        fee: deliveryFee,
-        distKm: Number(storeQuote.distanceKm || 0),
-        breakdown: JSON.stringify(breakdown),
-        sub: shopSubtotal,
-        total: totalAmount,
-        // No online payment is taken on this public endpoint, so the order is never marked paid here: COD waits for
-        // cash, anything else waits for payment until the shop confirms it (PATCH /api/partner/orders/:id/payment).
-        payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
-        items: JSON.stringify(storeQuote.items),
-      }
-    );
+        {
+          orderNumber,
+          pmid,
+          customerClid,
+          referralMemberRegno,
+          cashbackAmount: referralMemberRegno ? Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) : 0,
+          name: customerName,
+          phone: customerPhone,
+          email: customerEmail,
+          addr: address,
+          pin: pincode,
+          state: String(b.state || '').trim().slice(0, 100),
+          lat: quote.customerLocation.latitude,
+          lng: quote.customerLocation.longitude,
+          method: storeQuote.deliveryMethod,
+          orderSource: String(b.orderSource || b.source || 'customer').toLowerCase().slice(0, 30),
+          note: String(b.notes || b.note || '').trim().slice(0, 500),
+          fee: deliveryFee,
+          distKm: Number(storeQuote.distanceKm || 0),
+          breakdown: JSON.stringify(breakdown),
+          sub: shopSubtotal,
+          total: totalAmount,
+          // Online payments are not taken by this endpoint; the shop confirms settlement separately.
+          payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
+          items: JSON.stringify(storeQuote.items),
+        }
+      );
+      const routing = await routeOrderToTerritoryFranchise(row, storeQuote, t);
+      return { row, routing };
+    });
+    const { row, routing } = created;
     if (row && customerClid && referralMemberRegno) {
       await db.exec(DB,
         `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
@@ -4409,12 +4725,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
         .catch((e) => console.error('recordOrderSharePoints:', e.message));
     }
-    // Do NOT dispatch riders on unapproved 'pending' orders — riders are notified only after
-    // the partner accepts the order and chooses Local Delivery (POST /api/partner/orders/:id/approve).
-    if (row) {
-      await routeOrderToTerritoryFranchise(row, storeQuote).catch((e) =>
-        console.error('routeOrderToTerritoryFranchise:', e.message)
-      );
+    if (routing.routingStatus === 'sent_to_shop') {
       emitShopOrderEvent(pmid, 'new_order', {
         id: row.id,
         orderNumber: row.order_number,
@@ -4428,16 +4739,29 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       ...row,
       storeName: storeQuote.storeName,
       deliveryBreakdown: breakdown,
+      routingMode: routing.routingMode,
+      routingStatus: routing.routingStatus,
+      franchiseId: routing.franchiseId || null,
+      franchiseCode: routing.franchiseCode || '',
+      franchiseName: routing.franchiseName || '',
+      warehouse: routing.warehouseSnapshot || null,
     });
   }
 
-  orderEmails.notifyOrderPlaced(createdOrders, { paymentMethod: b.paymentMethod, clid: customerClid });
+  const releasedOrders = createdOrders.filter((order) => order.routingStatus === 'sent_to_shop');
+  if (releasedOrders.length > 0) {
+    orderEmails.notifyOrderPlaced(releasedOrders, { paymentMethod: b.paymentMethod, clid: customerClid });
+  }
 
   res.status(201).json({
     status: 'true',
     message: createdOrders.length > 1
       ? `Placed ${createdOrders.length} separate store orders`
-      : 'Order placed and sent to partner shop',
+      : createdOrders[0]?.routingStatus === 'awaiting_franchise_approval'
+        ? 'Order received and awaiting Town Franchise review'
+        : createdOrders[0]?.routingStatus === 'franchise_escalated'
+          ? 'Order received and sent for Admin routing review'
+          : 'Order placed and sent to partner shop',
     orders: createdOrders,
     quote,
   });
@@ -4574,7 +4898,9 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || 25, 10) || 25));
   const offset = (page - 1) * limit;
 
-  let where = 'o.pmid = @pmid';
+  let where = `o.pmid = @pmid
+    AND (r.routing_status IS NULL OR r.routing_status NOT IN
+      ('awaiting_franchise_approval','franchise_rejected','franchise_escalated','expired','shop_rejected'))`;
   if (status && status !== 'all') where += ' AND o.fulfillment_status = @status';
   if (deliveryMethod && deliveryMethod !== 'all') where += ' AND o.delivery_method = @deliveryMethod';
   if (search) {
@@ -4583,13 +4909,20 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
 
   const params = { pmid, status, deliveryMethod, q: `%${search}%`, limit, offset };
   const [total, pendingCount] = await Promise.all([
-    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o WHERE ${where}`, params),
-    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o
+                   LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id WHERE ${where}`, params),
+    db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders o
+                   LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+                   WHERE o.pmid = @pmid AND o.fulfillment_status = 'pending'
+                     AND (r.routing_status IS NULL OR r.routing_status NOT IN
+                       ('awaiting_franchise_approval','franchise_rejected','franchise_escalated','expired','shop_rejected'))`, { pmid }),
   ]);
 
   const orders = await db.query(
     DB,
-    `SELECT o.*, s.provider, s.awb_code, s.courier_name, s.status AS shipment_status, s.tracking_url,
+    `SELECT o.*, r.routing_mode, r.routing_status, r.franchise_id, r.routed_at,
+            r.reviewed_at, r.review_note, f.code AS franchise_code, f.name AS franchise_name,
+            s.provider, s.awb_code, s.courier_name, s.status AS shipment_status, s.tracking_url,
             sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
             pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode,
             du.vehicle_type AS delivery_vehicle_type, du.vehicle_number AS delivery_vehicle_number,
@@ -4598,6 +4931,8 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
      FROM commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+     LEFT JOIN dbo.commerza_franchises f ON f.id = r.franchise_id
      LEFT JOIN commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
      LEFT JOIN LATERAL (
        SELECT * FROM commerza_shipments sh WHERE sh.order_id = o.id ORDER BY sh.id DESC LIMIT 1
@@ -4672,8 +5007,101 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
 
   const existing = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  if (['cancelled', 'delivered'].includes(String(existing.fulfillment_status || '').toLowerCase())) {
+  if (!(await ensureShopOrderReleased(id, pmid, res))) return;
+  const currentMethod = String(existing.delivery_method || '').toLowerCase();
+  const fulfillmentStatus = String(existing.fulfillment_status || '').toLowerCase();
+  const committedShipment = await db.queryOne(
+    `SELECT id, awb_code FROM dbo.commerza_shipments
+     WHERE order_id = @id AND COALESCE(awb_code, '') <> ''
+     ORDER BY id DESC LIMIT 1`,
+    { id }
+  );
+  if (['cancelled', 'delivered'].includes(fulfillmentStatus)) {
     return res.status(400).json({ status: 'false', message: `Cannot approve an order that is already ${existing.fulfillment_status}` });
+  }
+  if (method !== currentMethod && (
+    existing.assigned_delivery_user_id
+    || committedShipment
+    || ['out_for_delivery', 'shipped'].includes(fulfillmentStatus)
+  )) {
+    return res.status(409).json({
+      status: 'false',
+      code: 'DELIVERY_METHOD_LOCKED',
+      message: 'Delivery method is locked after rider assignment or AWB allocation. Cancel the current assignment or shipment before switching.',
+    });
+  }
+  if (method === 'shiprocket' && req.body?.bookShiprocket && committedShipment) {
+    return res.status(409).json({
+      status: 'false',
+      code: 'SHIPMENT_ALREADY_BOOKED',
+      message: 'A Shiprocket AWB is already allocated for this order.',
+      awbCode: committedShipment.awb_code,
+    });
+  }
+
+  const courierId = String(req.body?.courierId || '').trim();
+  const feeResolution = String(req.body?.priceResolution || '').trim();
+  const paymentStatus = String(existing.payment_status || '').toLowerCase();
+  const itemsForQuote = Array.isArray(existing.items_json) ? existing.items_json : [];
+  const deliveryQuote = await calculateStoreDeliveryQuotes({
+    items: itemsForQuote,
+    pincode: existing.delivery_pincode,
+    city: String(existing.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || '',
+    state: existing.delivery_state,
+    latitude: existing.customer_latitude,
+    longitude: existing.customer_longitude,
+    deliveryMethod: method,
+    cod: paymentStatus === 'cod_pending',
+  });
+  const storeQuote = deliveryQuote.stores.find((item) => Number(item.pmid) === pmid);
+  if (!storeQuote || storeQuote.deliveryMethod === 'unavailable') {
+    return res.status(409).json({
+      status: 'false',
+      code: 'DELIVERY_UNAVAILABLE',
+      message: storeQuote?.deliveryUnavailableReason || 'No delivery quote is available for this method',
+    });
+  }
+  let quotedFee = Number(storeQuote.deliveryFee || 0);
+  let selectedCourier = null;
+  if (method === 'shiprocket') {
+    selectedCourier = (storeQuote.shiprocketCouriers || [])
+      .find((candidate) => String(candidate.courierId || '') === courierId) || null;
+    if (!selectedCourier) {
+      return res.status(409).json({
+        status: 'false',
+        code: 'COURIER_SELECTION_REQUIRED',
+        message: 'Choose a currently serviceable Shiprocket courier before approving.',
+        couriers: storeQuote.shiprocketCouriers || [],
+      });
+    }
+    quotedFee = Number(selectedCourier.rate);
+  }
+  const oldFee = Number(existing.delivery_fee || 0);
+  const feeDifference = Number((quotedFee - oldFee).toFixed(2));
+  const requiresPriceResolution = paymentStatus !== 'cod_pending' && paymentStatus !== 'cancelled';
+  let customerDeliveryFee = quotedFee;
+  let customerTotal = Number((Number(existing.total_amount || 0) + feeDifference).toFixed(2));
+  if (requiresPriceResolution && feeDifference !== 0) {
+    if (!['shop_absorbs', 'retain_original'].includes(feeResolution)) {
+      return res.status(409).json({
+        status: 'false',
+        code: 'PRICE_CHANGE_REQUIRES_RESOLUTION',
+        message: 'This paid or payment-pending order needs an explicit price-difference resolution before its delivery method can change.',
+        oldFee,
+        newFee: quotedFee,
+        difference: feeDifference,
+        oldTotal: Number(existing.total_amount || 0),
+        newTotal: customerTotal,
+        allowedResolutions: feeDifference > 0 ? ['shop_absorbs', 'retain_original'] : ['retain_original'],
+      });
+    }
+    if (feeResolution === 'shop_absorbs' && feeDifference < 0) {
+      return res.status(400).json({ status: 'false', message: 'Use retain_original when the new delivery quote is lower.' });
+    }
+    customerDeliveryFee = oldFee;
+    customerTotal = Number(existing.total_amount || 0);
+  } else if (feeResolution && !['shop_absorbs', 'retain_original'].includes(feeResolution)) {
+    return res.status(400).json({ status: 'false', message: 'Unsupported delivery price resolution' });
   }
 
   let rider = null;
@@ -4698,6 +5126,16 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
     DB,
     `UPDATE commerza_orders
      SET delivery_method = @method::text,
+         delivery_fee = @deliveryFee,
+         total_amount = @totalAmount,
+         delivery_breakdown_json = @breakdown::jsonb,
+         shiprocket_courier_id = @courierId,
+         shiprocket_courier_name = @courierName,
+         shiprocket_quote_amount = @shiprocketQuoteAmount,
+         shiprocket_quote_expires_at = @quoteExpiresAt,
+         delivery_method_changed_by = CASE WHEN @method <> @oldMethod THEN @changedBy ELSE delivery_method_changed_by END,
+         delivery_method_changed_at = CASE WHEN @method <> @oldMethod THEN NOW() ELSE delivery_method_changed_at END,
+         delivery_method_change_reason = CASE WHEN @method <> @oldMethod THEN @changeReason ELSE delivery_method_change_reason END,
          fulfillment_status = @nextStatus::text,
          assigned_delivery_user_id = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN @uid::int ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN NULL ELSE assigned_delivery_user_id END END,
          assigned_delivery_name = CASE WHEN @method::text = 'local' AND @uid::int IS NOT NULL THEN @riderName::text ELSE CASE WHEN @method::text IN ('shiprocket', 'pickup') THEN '' ELSE assigned_delivery_name END END,
@@ -4710,12 +5148,50 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
       id,
       pmid,
       method,
+      oldMethod: currentMethod,
+      changedBy: `partner:${pmid}`,
+      changeReason: String(req.body?.changeReason || 'Shop confirmed delivery method').trim().slice(0, 500),
+      deliveryFee: customerDeliveryFee,
+      totalAmount: customerTotal,
+      breakdown: JSON.stringify({
+        ...(existing.delivery_breakdown_json && typeof existing.delivery_breakdown_json === 'object' ? existing.delivery_breakdown_json : {}),
+        deliveryMethod: method,
+        courierId: selectedCourier?.courierId || null,
+        courierName: selectedCourier?.courierName || null,
+        quotedDeliveryFee: quotedFee,
+        shiprocketCodCharge: selectedCourier?.codCharge || 0,
+        customerDeliveryFee,
+        priceResolution: feeDifference ? (feeResolution || 'updated_before_payment') : 'no_change',
+        distanceKm: storeQuote.distanceKm,
+        distanceSource: storeQuote.distanceSource,
+      }),
+      courierId: method === 'shiprocket' ? selectedCourier?.courierId : null,
+      courierName: method === 'shiprocket' ? selectedCourier?.courierName : '',
+      shiprocketQuoteAmount: method === 'shiprocket' ? quotedFee : null,
+      quoteExpiresAt: storeQuote.shiprocketQuoteExpiresAt,
       nextStatus,
       uid: rider ? rider.id : null,
       riderName: rider ? rider.full_name : '',
       riderPhone: rider ? (rider.phone || '') : '',
     }
   );
+  await db.tx(DB, async (t) => {
+    const route = await t.queryOne(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_status = 'shop_accepted', shop_responded_at = NOW(), updated_at = NOW()
+       WHERE order_id = @id AND routing_status = 'sent_to_shop'
+       RETURNING order_id`,
+      { id }
+    );
+    if (route) {
+      await t.exec(
+        `INSERT INTO dbo.commerza_order_routing_events
+           (order_id, actor_type, actor_id, action, from_status, to_status)
+         VALUES (@id, 'shop', @pmid, 'accepted', 'sent_to_shop', 'shop_accepted')`,
+        { id, pmid }
+      );
+    }
+  });
 
   let shiprocketBooked = false;
   let shiprocketWarning = '';
@@ -4734,10 +5210,33 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
     if (req.body?.bookShiprocket && shiprocket.isConfigured()) {
       const settings = await db.queryOne(DB, 'SELECT * FROM commerza_shop_delivery_settings WHERE pmid = @pmid', { pmid });
       const items = Array.isArray(updated.items_json) ? updated.items_json : [];
+      let warehouseSnapshot = updated.warehouse_snapshot_json || {};
+      if (typeof warehouseSnapshot === 'string') {
+        try { warehouseSnapshot = JSON.parse(warehouseSnapshot); } catch { warehouseSnapshot = {}; }
+      }
+      const pickupLocation = String(warehouseSnapshot.shiprocketPickupLocationName || '').trim();
+      if (!pickupLocation || warehouseSnapshot.shiprocketVerified !== true) {
+        shiprocketWarning = 'Configure a Shiprocket pickup location for the order warehouse before booking this shipment.';
+        orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+      } else {
+      const actualWeight = items.reduce(
+        (sum, item) => sum + Number(item.weightKg || warehouseSnapshot.defaultWeightKg || 0.5) * Number(item.qty || item.quantity || 1),
+        0
+      );
+      const volumetricWeight = items.reduce(
+        (sum, item) => sum + (
+          Number(item.lengthCm || warehouseSnapshot.defaultLengthCm || 15)
+          * Number(item.breadthCm || warehouseSnapshot.defaultBreadthCm || 15)
+          * Number(item.heightCm || warehouseSnapshot.defaultHeightCm || 10)
+          / 5000
+        ) * Number(item.qty || item.quantity || 1),
+        0
+      );
+      const chargeableWeight = Math.max(0.5, actualWeight, volumetricWeight);
       const srPayload = {
         order_id: updated.order_number,
         order_date: new Date(updated.created_at).toISOString().slice(0, 16).replace('T', ' '),
-        pickup_location: settings?.shiprocket_pickup_location || 'Primary',
+        pickup_location: pickupLocation,
         billing_customer_name: updated.customer_name || 'Customer',
         billing_last_name: '',
         billing_address: updated.delivery_address || 'NA',
@@ -4757,17 +5256,17 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
           }))
           : [{ name: 'Marketplace Order', sku: updated.order_number, units: 1, selling_price: updated.total_amount }],
         payment_method: updated.payment_status === 'paid' ? 'Prepaid' : 'COD',
-        sub_total: Number(updated.total_amount),
-        length: Number(req.body?.lengthCm || settings?.default_length_cm || 15),
-        breadth: Number(req.body?.breadthCm || settings?.default_breadth_cm || 15),
-        height: Number(req.body?.heightCm || settings?.default_height_cm || 10),
-        weight: Number(req.body?.weightKg || settings?.default_weight_kg || 0.5),
+        sub_total: Number(updated.subtotal),
+        length: Number(warehouseSnapshot.defaultLengthCm || settings?.default_length_cm || 15),
+        breadth: Number(warehouseSnapshot.defaultBreadthCm || settings?.default_breadth_cm || 15),
+        height: Number(warehouseSnapshot.defaultHeightCm || settings?.default_height_cm || 10),
+        weight: chargeableWeight,
       };
       try {
         const srRes = await shiprocket.createAdhocOrder(srPayload);
         let awbData = null;
         if (srRes.shipment_id) {
-          try { awbData = await shiprocket.assignAwb(srRes.shipment_id); } catch (_) { /* optional */ }
+          try { awbData = await shiprocket.assignAwb(srRes.shipment_id, courierId || undefined); } catch (_) { /* optional */ }
         }
         awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
         courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
@@ -4801,6 +5300,7 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
       } catch (srErr) {
         shiprocketWarning = srErr?.message || 'Approved for courier dispatch, but Shiprocket booking failed.';
         orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+      }
       }
     } else {
       if (req.body?.bookShiprocket && !shiprocket.isConfigured()) {
@@ -4838,6 +5338,7 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
+  if (!(await ensureShopOrderReleased(id, pmid, res))) return;
   const { deliveryUserId, markOutForDelivery = false } = req.body || {};
 
   if (!deliveryUserId) {
@@ -4866,8 +5367,16 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
 
-  const beforeAssign = await db.queryOne(DB, 'SELECT fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  const beforeAssign = await db.queryOne(DB, 'SELECT fulfillment_status, delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!beforeAssign) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (String(beforeAssign.delivery_method || '').toLowerCase() !== 'local') {
+    return res.status(409).json({ status: 'false', message: 'Assign a rider only after selecting Local Delivery.' });
+  }
+  const existingAwb = await db.queryOne(
+    `SELECT id FROM dbo.commerza_shipments WHERE order_id = @id AND COALESCE(awb_code, '') <> '' LIMIT 1`,
+    { id }
+  );
+  if (existingAwb) return res.status(409).json({ status: 'false', message: 'A rider cannot be assigned after an AWB has been allocated.' });
   if (String(beforeAssign.fulfillment_status || '').toLowerCase() === 'pending' && Boolean(markOutForDelivery)
     && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
 
@@ -4908,13 +5417,21 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
+  if (!(await ensureShopOrderReleased(id, pmid, res))) return;
   const method = String(req.body?.deliveryMethod || '').trim().toLowerCase();
   if (!['local', 'shiprocket'].includes(method)) {
     return res.status(400).json({ status: 'false', message: "deliveryMethod must be 'local' or 'shiprocket'" });
   }
 
-  const existingOrder = await db.queryOne(DB, 'SELECT fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  const existingOrder = await db.queryOne(DB, 'SELECT fulfillment_status, delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!existingOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (String(existingOrder.delivery_method || '').toLowerCase() !== method) {
+    return res.status(409).json({
+      status: 'false',
+      code: 'REQUOTE_REQUIRED',
+      message: 'Use the order approval dialog to refresh the live quote and resolve any prepaid price difference before switching delivery methods.',
+    });
+  }
   if (['out_for_delivery', 'delivered', 'cancelled'].includes(String(existingOrder.fulfillment_status || '').toLowerCase())) {
     return res.status(400).json({ status: 'false', message: `Cannot switch delivery method when order is ${existingOrder.fulfillment_status}` });
   }
@@ -4946,6 +5463,105 @@ router.patch('/api/partner/orders/:id/delivery-method', ...guard, requireApprove
   res.json({ status: 'true', message: `Delivery method set to ${method}`, deliveryMethod: method });
 }));
 
+router.post('/api/partner/orders/:id/requote', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const method = String(req.body?.deliveryMethod || 'auto').trim().toLowerCase();
+  const courierId = String(req.body?.courierId || '').trim();
+  if (!['auto', 'local', 'shiprocket', 'pickup'].includes(method)) {
+    return res.status(400).json({ status: 'false', message: 'deliveryMethod must be auto, local, shiprocket or pickup' });
+  }
+  const order = await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.commerza_orders WHERE id = @id AND pmid = @pmid',
+    { id, pmid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (!(await ensureShopOrderReleased(id, pmid, res))) return;
+  const items = Array.isArray(order.items_json) ? order.items_json : [];
+  const quote = await calculateStoreDeliveryQuotes({
+    items,
+    pincode: order.delivery_pincode,
+    city: String(order.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || '',
+    state: order.delivery_state,
+    latitude: order.customer_latitude,
+    longitude: order.customer_longitude,
+    deliveryMethod: method,
+    cod: String(order.payment_status || '').toLowerCase() === 'cod_pending',
+  });
+  const store = quote.stores.find((item) => Number(item.pmid) === pmid);
+  if (!store) {
+    return res.status(409).json({
+      status: 'false',
+      code: 'DELIVERY_UNAVAILABLE',
+      message: 'No delivery quote is available for this order',
+    });
+  }
+  const selectedOption = method === 'auto'
+    ? null
+    : (store.availableMethods || []).find((option) => option.method === method);
+  if (method !== 'auto' && !selectedOption) {
+    return res.status(409).json({
+      status: 'false',
+      code: 'DELIVERY_UNAVAILABLE',
+      message: store.deliveryUnavailableReason || 'No delivery quote is available for this method',
+      availableMethods: store.availableMethods || [],
+    });
+  }
+  let fee = Number((selectedOption || store).fee ?? (selectedOption || store).deliveryFee ?? 0);
+  let courier = null;
+  if (method === 'shiprocket') {
+    const couriers = store.shiprocketCouriers || [];
+    if (courierId) courier = couriers.find((candidate) => String(candidate.courierId) === courierId) || null;
+    if (courierId && !courier) {
+      return res.status(409).json({ status: 'false', code: 'COURIER_QUOTE_EXPIRED', message: 'That courier is no longer available. Request a fresh quote.' });
+    }
+    if (!courier) {
+      return res.json({
+        status: 'true',
+        available: true,
+        requiresCourierSelection: true,
+        method,
+        recommendedMethod: store.deliveryMethod,
+        availableMethods: store.availableMethods || [],
+        oldFee: Number(order.delivery_fee || 0),
+        oldTotal: Number(order.total_amount || 0),
+        couriers,
+        quoteExpiresAt: store.shiprocketQuoteExpiresAt,
+      });
+    }
+    fee = Number(courier.rate);
+  }
+  const difference = Number((fee - Number(order.delivery_fee || 0)).toFixed(2));
+  res.json({
+    status: 'true',
+    available: method === 'auto' ? (store.availableMethods || []).length > 0 : true,
+    requiresCourierSelection: false,
+    method,
+    recommendedMethod: store.deliveryMethod,
+    availableMethods: store.availableMethods || [],
+    couriers: store.shiprocketCouriers || [],
+    courier,
+    unavailableReason: store.deliveryUnavailableReason || '',
+    oldFee: Number(order.delivery_fee || 0),
+    newFee: fee,
+    difference,
+    oldTotal: Number(order.total_amount || 0),
+    newTotal: Number((Number(order.total_amount || 0) + difference).toFixed(2)),
+    distanceKm: store.distanceKm,
+    distanceSource: store.distanceSource,
+    breakdown: {
+      baseFee: store.baseFee,
+      includedDistanceKm: store.includedDistanceKm,
+      chargeableExtraKm: store.chargeableExtraKm,
+      localFee: store.localDeliveryFee,
+      courierRate: method === 'shiprocket' || (method === 'auto' && store.deliveryMethod === 'shiprocket') ? fee : null,
+      quoteExpiresAt: store.shiprocketQuoteExpiresAt,
+    },
+  });
+}));
+
 // Shop confirms it has received the money for an order (cash at pickup / delivery, UPI, bank transfer, ...).
 router.patch('/api/partner/orders/:id/payment', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
@@ -4975,6 +5591,7 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const id = parseInt(req.params.id, 10);
+  if (!(await ensureShopOrderReleased(id, pmid, res))) return;
   const status = String(req.body?.status || '').trim();
   const existing = await db.queryOne(DB, 'SELECT delivery_method, fulfillment_status FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
   if (!existing) return res.status(404).json({ status: 'false', message: 'Order not found' });
@@ -5052,101 +5669,11 @@ router.patch('/api/partner/orders/:id/return-request', ...guard, requireApproved
 }));
 
 router.post('/api/partner/orders/:id/shiprocket', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
-  const pmid = Number(req.user.pmid);
-  const id = parseInt(req.params.id, 10);
-  const order = await db.queryOne(DB, 'SELECT * FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
-  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
-  const settings = await db.queryOne(DB, 'SELECT * FROM commerza_shop_delivery_settings WHERE pmid = @pmid', { pmid });
-  const weight = Number(req.body?.weightKg || settings?.default_weight_kg || 0.5);
-  const length = Number(req.body?.lengthCm || settings?.default_length_cm || 15);
-  const breadth = Number(req.body?.breadthCm || settings?.default_breadth_cm || 15);
-  const height = Number(req.body?.heightCm || settings?.default_height_cm || 10);
-
-  if (!shiprocket.isConfigured()) {
-    return res.status(400).json({
-      status: 'false',
-      message: 'Shiprocket credentials are not configured in backend .env (SHIPROCKET_EMAIL / SHIPROCKET_PASSWORD)',
-    });
-  }
-
-  if (String(order.fulfillment_status || '').toLowerCase() === 'pending'
-    && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
-
-  const items = Array.isArray(order.items_json) ? order.items_json : [];
-  const srPayload = {
-    order_id: order.order_number,
-    order_date: new Date(order.created_at).toISOString().slice(0, 16).replace('T', ' '),
-    pickup_location: settings?.shiprocket_pickup_location || 'Primary',
-    billing_customer_name: order.customer_name || 'Customer',
-    billing_last_name: '',
-    billing_address: order.delivery_address || 'NA',
-    billing_city: String(order.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || 'City',
-    billing_pincode: order.delivery_pincode || '110001',
-    billing_state: order.delivery_state || 'State',
-    billing_country: 'India',
-    billing_email: order.customer_email || 'customer@commerzaa.com',
-    billing_phone: order.customer_phone || '9999999999',
-    shipping_is_billing: true,
-    order_items: items.length
-      ? items.map((it) => ({
-        name: it.title || 'Product',
-        sku: it.sku || `SKU-${it.sprid || 1}`,
-        units: it.qty || 1,
-        selling_price: it.price || order.total_amount,
-      }))
-      : [{ name: 'Marketplace Order', sku: order.order_number, units: 1, selling_price: order.total_amount }],
-    payment_method: order.payment_status === 'paid' ? 'Prepaid' : 'COD',
-    sub_total: Number(order.total_amount),
-    length,
-    breadth,
-    height,
-    weight,
-  };
-
-  const srRes = await shiprocket.createAdhocOrder(srPayload);
-  let awbData = null;
-  if (srRes.shipment_id) {
-    try { awbData = await shiprocket.assignAwb(srRes.shipment_id); } catch (_) { /* optional */ }
-  }
-
-  const awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
-  const courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
-
-  await db.query(
-    DB,
-    `INSERT INTO commerza_shipments (
-       order_id, pmid, provider, shiprocket_order_id, shiprocket_shipment_id,
-       awb_code, courier_name, tracking_url, status, raw_payload
-     ) VALUES (
-       @oid, @pmid, 'shiprocket', @srOid, @srSid, @awb, @courier, @trackUrl, @status, @raw::jsonb
-     )`,
-    {
-      oid: order.id,
-      pmid,
-      srOid: srRes.order_id ? String(srRes.order_id) : null,
-      srSid: srRes.shipment_id ? String(srRes.shipment_id) : null,
-      awb: awbCode,
-      courier: courierName,
-      trackUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : null,
-      status: srRes.status || 'booked',
-      raw: JSON.stringify({ order: srRes, awb: awbData }),
-    }
-  );
-
-  await db.query(
-    DB,
-    `UPDATE commerza_orders SET delivery_method = 'shiprocket', fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`,
-    { oid: order.id }
-  );
-  orderEmails.notifyOrderStatus(order.id, 'shipped', {
-    awbCode,
-    courierName,
-    trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
+  return res.status(409).json({
+    status: 'false',
+    code: 'REQUOTE_REQUIRED',
+    message: 'Refresh the delivery quote and select a courier from the shop order approval dialog before booking.',
   });
-  emitShopOrderEvent(pmid, 'order_updated', { id: order.id, fulfillmentStatus: 'shipped', deliveryMethod: 'shiprocket', awbCode });
-
-  res.json({ status: 'true', message: 'Shiprocket shipment created', awbCode, courierName, shiprocket: srRes });
 }));
 
 // ---- Coupons CRUD --------------------------------------------------------------------------

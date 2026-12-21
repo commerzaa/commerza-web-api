@@ -34,9 +34,21 @@ async function createAdhocOrder(payload) {
   return data;
 }
 
-async function assignAwb(shipmentId) {
+async function listPickupLocations() {
   const token = await getToken();
-  const { data } = await axios.post(`${BASE_URL}/courier/assign/awb`, { shipment_id: shipmentId }, {
+  const { data } = await axios.get(`${BASE_URL}/settings/company/pickup`, {
+    headers: { Authorization: `Bearer ${token}` },
+    timeout: 15000,
+  });
+  const locations = data?.data?.shipping_address || data?.data?.pickup_locations || data?.data;
+  return Array.isArray(locations) ? locations : [];
+}
+
+async function assignAwb(shipmentId, courierId) {
+  const token = await getToken();
+  const payload = { shipment_id: shipmentId };
+  if (courierId) payload.courier_id = Number(courierId);
+  const { data } = await axios.post(`${BASE_URL}/courier/assign/awb`, payload, {
     headers: { Authorization: `Bearer ${token}` },
     timeout: 20000,
   });
@@ -57,38 +69,44 @@ async function checkServiceability({ pickupPincode, deliveryPincode, weightKg = 
   const pPin = String(pickupPincode || '').trim();
   const dPin = String(deliveryPincode || '').trim();
   if (!/^\d{6}$/.test(pPin) || !/^\d{6}$/.test(dPin)) return null;
-  try {
-    const token = await getToken();
-    const { data } = await axios.get(`${BASE_URL}/courier/serviceability/`, {
-      headers: { Authorization: `Bearer ${token}` },
-      params: {
-        pickup_postcode: pPin,
-        delivery_postcode: dPin,
-        weight: Math.max(0.1, Number(weightKg) || 0.5),
-        cod: cod ? 1 : 0,
-      },
-      timeout: 3500,
-    });
-    const couriers = data?.data?.available_courier_companies;
-    if (!Array.isArray(couriers) || couriers.length === 0) return null;
-    const valid = couriers
-      .map((c) => {
-        const totalRate = Number(c?.rate ?? 0) || (Number(c?.freight_charge || 0) + (cod ? Number(c?.cod_charges || 0) : 0));
-        return { raw: c, totalRate: Number(totalRate.toFixed(2)) };
-      })
-      .filter((x) => x.totalRate > 0 && !x.raw?.blocked)
-      .sort((a, b) => a.totalRate - b.totalRate);
-    if (valid.length === 0) return null;
-    const best = valid[0];
-    return {
-      rate: best.totalRate,
-      courierName: String(best.raw?.courier_name || 'Shiprocket'),
-      etd: best.raw?.etd || null,
-      courierCount: valid.length,
-    };
-  } catch {
-    return null;
-  }
+  const token = await getToken();
+  const { data } = await axios.get(`${BASE_URL}/courier/serviceability/`, {
+    headers: { Authorization: `Bearer ${token}` },
+    params: {
+      pickup_postcode: pPin,
+      delivery_postcode: dPin,
+      weight: Math.max(0.1, Number(weightKg) || 0.5),
+      cod: cod ? 1 : 0,
+    },
+    timeout: 3500,
+  });
+  const couriers = data?.data?.available_courier_companies;
+  if (!Array.isArray(couriers) || couriers.length === 0) return null;
+  const valid = couriers
+    .map((c) => {
+      const totalRate = Number(c?.rate ?? 0) || (Number(c?.freight_charge || 0) + (cod ? Number(c?.cod_charges || 0) : 0));
+      return { raw: c, totalRate: Number(totalRate.toFixed(2)) };
+    })
+    .filter((x) => x.totalRate > 0 && !x.raw?.blocked)
+    .sort((a, b) => a.totalRate - b.totalRate);
+  if (valid.length === 0) return null;
+  const best = valid[0];
+  return {
+    rate: best.totalRate,
+    courierName: String(best.raw?.courier_name || 'Shiprocket'),
+    courierId: best.raw?.courier_company_id == null ? null : String(best.raw.courier_company_id),
+    codCharge: Number(best.raw?.cod_charges || 0),
+    etd: best.raw?.etd || null,
+    courierCount: valid.length,
+    couriers: valid.map(({ raw, totalRate }) => ({
+      courierId: raw?.courier_company_id == null ? null : String(raw.courier_company_id),
+      courierName: String(raw?.courier_name || 'Shiprocket'),
+      rate: totalRate,
+      codCharge: Number(raw?.cod_charges || 0),
+      etd: raw?.etd || null,
+      rating: Number(raw?.rating || 0) || null,
+    })),
+  };
 }
 
-module.exports = { isConfigured, getToken, createAdhocOrder, assignAwb, trackByAwb, checkServiceability };
+module.exports = { isConfigured, getToken, listPickupLocations, createAdhocOrder, assignAwb, trackByAwb, checkServiceability };
