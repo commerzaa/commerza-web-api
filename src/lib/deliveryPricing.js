@@ -16,7 +16,9 @@ function itemGst(meta, price) {
 const DB = 'shopping';
 const PINCODE_CACHE = new Map();
 const GEO_CACHE = new Map();
+const ROUTE_CACHE = new Map();
 const CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
+const OSRM_BASE_URL = String(process.env.OSRM_BASE_URL || '').trim().replace(/\/+$/, '');
 
 const NIGHT_START_HOUR = Number(process.env.NIGHT_DELIVERY_START_HOUR ?? 21); // 9:00 PM IST
 const NIGHT_END_HOUR = Number(process.env.NIGHT_DELIVERY_END_HOUR ?? 8);     // 8:00 AM IST
@@ -289,10 +291,44 @@ function toFiniteCoord(val) {
   return Number.isFinite(n) ? n : null;
 }
 
+async function roadDistanceKm(fromLat, fromLng, toLat, toLng) {
+  const cacheKey = [fromLat, fromLng, toLat, toLng].map((n) => Number(n).toFixed(5)).join(',');
+  const cached = getCached(ROUTE_CACHE, cacheKey);
+  if (cached) return cached;
+
+  if (OSRM_BASE_URL) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const url = `${OSRM_BASE_URL}/route/v1/driving/${fromLng},${fromLat};${toLng},${toLat}?overview=false`;
+      const response = await fetch(url, { signal: controller.signal, headers: { Accept: 'application/json' } });
+      clearTimeout(timer);
+      if (!response.ok) throw new Error(`OSRM returned HTTP ${response.status}`);
+      const data = await response.json();
+      const distanceKm = Number(data?.routes?.[0]?.distance) / 1000;
+      if (data?.code !== 'Ok' || !Number.isFinite(distanceKm) || distanceKm <= 0) {
+        throw new Error('OSRM did not return a usable route');
+      }
+      const result = { distanceKm: Number(distanceKm.toFixed(2)), distanceSource: 'osrm' };
+      setCached(ROUTE_CACHE, cacheKey, result);
+      return result;
+    } catch (error) {
+      console.warn(`[deliveryPricing] OSRM unavailable; using flagged straight-line fallback: ${error.message}`);
+    }
+  }
+
+  const result = {
+    distanceKm: haversineKm(fromLat, fromLng, toLat, toLng),
+    distanceSource: 'haversine_fallback',
+  };
+  setCached(ROUTE_CACHE, cacheKey, result);
+  return result;
+}
+
 /**
  * Group cart items by store (pmid), auto-route each store between Local Delivery
- * (within local_radius_km -> per-km calculation ONLY) and Shiprocket Delivery
- * (beyond local_radius_km or local disabled -> product shippingcharges ONLY),
+ * (within local_radius_km -> configured distance pricing) and Shiprocket Delivery
+ * (using a live Shiprocket quote only),
  * and compute expected delivery date/time with night-time exception for local orders.
  */
 async function calculateStoreDeliveryQuotes({
@@ -303,6 +339,7 @@ async function calculateStoreDeliveryQuotes({
   latitude = null,
   longitude = null,
   deliveryMethod = 'auto',
+  cod = false,
 } = {}) {
   const cleanPin = String(pincode || '').trim();
   const pincodeInfo = /^\d{6}$/.test(cleanPin) ? await lookupPincode(cleanPin) : null;
@@ -321,6 +358,7 @@ async function calculateStoreDeliveryQuotes({
 
   const reqMode = String(deliveryMethod || 'auto').trim().toLowerCase();
   const requestedPickup = reqMode === 'pickup';
+  const requestedLocalOnly = reqMode === 'local';
   const requestedShiprocketOnly = reqMode === 'shiprocket' || reqMode === 'standard';
 
   // Resolve product metadata (pmid, price, stock, shippingcharges, storeName) from DB. The price always comes from
@@ -336,6 +374,10 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(pm.companyname, 'Commerzaa Store') AS store_name,
               sp.sellmrp, sp.actualprice, sp.dap, sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type,
               sp.isverified, sp.isactive, sp.isoutofstock, sp.stocknet, sp.unit,
+              COALESCE(sp.weight_kg, gm.weight_kg, 0) AS weight_kg,
+              COALESCE(sp.length_cms, gm.length_cm, 0) AS length_cm,
+              COALESCE(sp.breadth_cms, gm.breadth_cm, 0) AS breadth_cm,
+              COALESCE(sp.height_cms, gm.height_cm, 0) AS height_cm,
               mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified,
               COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate
        FROM dbo.ims_subproduct sp
@@ -402,6 +444,10 @@ async function calculateStoreDeliveryQuotes({
       price,
       shippingCharges: shippingPerUnit,
       lineShippingFee: Number((shippingPerUnit * qty).toFixed(2)),
+      weightKg: Number(dbMeta.weight_kg || 0),
+      lengthCm: Number(dbMeta.length_cm || 0),
+      breadthCm: Number(dbMeta.breadth_cm || 0),
+      heightCm: Number(dbMeta.height_cm || 0),
       // GST at the time of sale, kept with the order for its tax invoice (src/lib/orderInvoice.js).
       ...itemGst(dbMeta, price),
     });
@@ -414,23 +460,42 @@ async function calculateStoreDeliveryQuotes({
       DB,
       `SELECT pm.pmid,
               pm.companyname AS store_name,
-              pm.pincode AS store_pincode,
-              pm.address AS store_address,
-              sd.city AS store_city,
-              sd.state AS store_state,
-              sd.latitude AS store_lat,
-              sd.longitude AS store_lng,
+      COALESCE(w.pincode, pm.pincode) AS store_pincode,
+      COALESCE(w.address, pm.address) AS store_address,
+      COALESCE(w.city, sd.city) AS store_city,
+      COALESCE(w.state, sd.state) AS store_state,
+      COALESCE(w.latitude, sd.latitude) AS store_lat,
+      COALESCE(w.longitude, sd.longitude) AS store_lng,
+      w.id AS warehouse_id,
+      w.warehouse_code,
+      w.name AS warehouse_name,
+      w.location_verified AS warehouse_location_verified,
+      COALESCE(w.customer_pickup_enabled, TRUE) AS customer_pickup_enabled,
+      w.shiprocket_pickup_location_id,
+      w.shiprocket_pickup_location_name,
+      w.shiprocket_verified,
+      COALESCE(w.default_weight_kg, ds.default_weight_kg, 0.5) AS warehouse_weight_kg,
+      COALESCE(w.default_length_cm, ds.default_length_cm, 15) AS warehouse_length_cm,
+      COALESCE(w.default_breadth_cm, ds.default_breadth_cm, 15) AS warehouse_breadth_cm,
+      COALESCE(w.default_height_cm, ds.default_height_cm, 10) AS warehouse_height_cm,
               COALESCE(ds.local_delivery_enabled, TRUE) AS local_delivery_enabled,
-              COALESCE(ds.local_pincodes, '') AS local_pincodes,
               COALESCE(ds.local_radius_km, 10) AS local_radius_km,
-              COALESCE(ds.local_fee, 30) AS local_fee,
-              COALESCE(ds.per_km_fee, 10) AS per_km_fee,
+      COALESCE(ds.local_fee, 20) AS local_fee,
+      COALESCE(ds.per_km_fee, 30) AS per_km_fee,
+      COALESCE(ds.included_distance_km, 2) AS included_distance_km,
               COALESCE(ds.local_eta_text, '45-60 mins') AS local_eta_text,
               COALESCE(ds.shiprocket_enabled, FALSE) AS shiprocket_enabled,
               COALESCE(ds.default_weight_kg, 0.5) AS default_weight_kg
        FROM dbo.portal_master pm
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
        LEFT JOIN dbo.commerza_shop_delivery_settings ds ON ds.pmid = pm.pmid
+       LEFT JOIN LATERAL (
+         SELECT wh.*
+         FROM dbo.commerza_warehouses wh
+         WHERE wh.pmid = pm.pmid AND wh.is_active = TRUE
+         ORDER BY wh.is_primary DESC, wh.id ASC
+         LIMIT 1
+       ) w ON TRUE
        WHERE pm.pmid = ANY(@pmids::bigint[])`,
       { pmids }
     );
@@ -447,13 +512,11 @@ async function calculateStoreDeliveryQuotes({
   for (const [pmid, group] of groupedByShop.entries()) {
     const shop = shopMap.get(pmid);
     const storeName = String(shop?.store_name || group.storeName || `Store #${pmid}`);
-    const localDeliveryEnabled = shop ? Boolean(shop.local_delivery_enabled) : true;
-    const shiprocketEnabled = Boolean(shop?.shiprocket_enabled);
+    const localDeliveryEnabled = Boolean(shop?.local_delivery_enabled && shop?.warehouse_location_verified);
+    const shiprocketEnabled = Boolean(
+      shop?.shiprocket_enabled && shop?.shiprocket_verified && shop?.shiprocket_pickup_location_id
+    );
     const localRadiusKm = Number(shop?.local_radius_km ?? 10);
-    const localPincodes = String(shop?.local_pincodes || '')
-      .split(',')
-      .map((p) => p.trim())
-      .filter(Boolean);
 
     let shopLat = toFiniteCoord(shop?.store_lat);
     let shopLng = toFiniteCoord(shop?.store_lng);
@@ -470,76 +533,102 @@ async function calculateStoreDeliveryQuotes({
     }
 
     let distanceKm = null;
+    let distanceSource = '';
     if (shopLat != null && shopLng != null && custLat != null && custLng != null) {
-      distanceKm = haversineKm(shopLat, shopLng, custLat, custLng);
+      const distance = await roadDistanceKm(shopLat, shopLng, custLat, custLng);
+      distanceKm = distance.distanceKm;
+      distanceSource = distance.distanceSource;
     }
 
-    const pinMatchedLocally =
-      Boolean(cleanPin) &&
-      (cleanPin === String(shop?.store_pincode || '').trim() || localPincodes.includes(cleanPin));
-    const withinLocalRadius =
-      distanceKm != null ? distanceKm <= localRadiusKm : pinMatchedLocally;
+    const withinLocalRadius = distanceKm != null && distanceKm <= localRadiusKm;
+    const localEligible = localDeliveryEnabled && withinLocalRadius;
+    const includedDistanceKm = Number(shop?.included_distance_km ?? 2);
+    const baseFee = Number(shop?.local_fee ?? 20);
+    const perKmFee = Number(shop?.per_km_fee ?? 30);
+    const chargeableExtraKm = distanceKm == null
+      ? null
+      : Math.ceil(Math.max(0, distanceKm - includedDistanceKm));
+    const localDeliveryFee = localEligible
+      ? Number((baseFee + Math.max(0, chargeableExtraKm || 0) * perKmFee).toFixed(2))
+      : 0;
+    const localOption = localEligible
+      ? { method: 'local', fee: localDeliveryFee, distanceKm, distanceSource }
+      : null;
 
-    // Auto-route between local, shiprocket, or pickup
-    let effectiveMethod = 'shiprocket';
-    let outOfLocalRange = false;
-
-    if (requestedPickup) {
-      effectiveMethod = 'pickup';
-    } else if (!requestedShiprocketOnly && localDeliveryEnabled && withinLocalRadius) {
-      effectiveMethod = 'local';
-    } else {
-      effectiveMethod = 'shiprocket';
-      if (localDeliveryEnabled && !withinLocalRadius && !shiprocketEnabled) {
-        outOfLocalRange = true;
+    let shiprocketQuote = null;
+    let shiprocketQuoteError = '';
+    let chargeableWeightKg = null;
+    if (!requestedPickup && shiprocketEnabled) {
+      const defaultWeight = Number(shop?.warehouse_weight_kg ?? shop?.default_weight_kg ?? 0.5);
+      const actualWeight = group.items.reduce(
+        (sum, item) => sum + Number(item.weightKg || defaultWeight) * Number(item.quantity || 1),
+        0
+      );
+      const volumetricWeight = group.items.reduce(
+        (sum, item) => sum + (
+          Number(item.lengthCm || shop?.warehouse_length_cm || 15)
+          * Number(item.breadthCm || shop?.warehouse_breadth_cm || 15)
+          * Number(item.heightCm || shop?.warehouse_height_cm || 10)
+          / 5000
+        ) * Number(item.quantity || 1),
+        0
+      );
+      chargeableWeightKg = Math.max(0.5, actualWeight, volumetricWeight);
+      try {
+        shiprocketQuote = await shiprocket.checkServiceability({
+          pickupPincode: shop?.store_pincode,
+          deliveryPincode: cleanPin,
+          weightKg: chargeableWeightKg,
+          cod: cod ? 1 : 0,
+        });
+      } catch (error) {
+        shiprocketQuoteError = error.message || 'Shiprocket serviceability request failed';
+        console.error('[delivery-pricing] Shiprocket quote failed:', shiprocketQuoteError);
       }
     }
+    const shiprocketOption = shiprocketQuote?.rate > 0
+      ? {
+        method: 'shiprocket',
+        fee: Number(shiprocketQuote.rate),
+        courierName: String(shiprocketQuote.courierName || ''),
+        courierId: shiprocketQuote.courierId || null,
+        etd: shiprocketQuote.etd || null,
+        couriers: shiprocketQuote.couriers || [],
+      }
+      : null;
+
+    let effectiveMethod = 'unavailable';
+    let outOfLocalRange = Boolean(localDeliveryEnabled && !localEligible);
+    if (requestedPickup) {
+      effectiveMethod = shop?.customer_pickup_enabled === false ? 'unavailable' : 'pickup';
+    } else if (requestedLocalOnly) {
+      if (localOption) effectiveMethod = 'local';
+    } else if (requestedShiprocketOnly) {
+      if (shiprocketOption) effectiveMethod = 'shiprocket';
+    } else if (localOption) {
+      effectiveMethod = 'local';
+    } else if (shiprocketOption) {
+      effectiveMethod = 'shiprocket';
+    }
+
+    const deliveryOptions = [
+      ...(localOption ? [localOption] : []),
+      ...(shiprocketOption ? [shiprocketOption] : []),
+      ...(shop?.customer_pickup_enabled !== false ? [{ method: 'pickup', fee: 0 }] : []),
+    ];
 
     const subtotal = Number(
       group.items.reduce((sum, it) => sum + Number(it.price || 0) * Number(it.quantity || 1), 0).toFixed(2)
     );
 
-    let baseFee = 0;
-    let perKmFee = 0;
-    let distanceFee = 0;
-    let localDeliveryFee = 0;
-    let productShippingFee = 0;
-    let shiprocketCourierFee = 0;
-    let shiprocketCourierName = '';
-
-    if (effectiveMethod !== 'pickup') {
-      productShippingFee = Number(
-        group.items.reduce((sum, it) => sum + Number(it.lineShippingFee || 0), 0).toFixed(2)
-      );
-    }
-
-    if (effectiveMethod === 'local') {
-      // Local delivery: base + per-km calculation + any product-level shipping charges
-      baseFee = Number(shop?.local_fee ?? 30);
-      perKmFee = Number(shop?.per_km_fee ?? 10);
-      distanceFee = distanceKm != null ? Number((distanceKm * perKmFee).toFixed(2)) : 0;
-      localDeliveryFee = Number((baseFee + distanceFee).toFixed(2));
-    } else if (effectiveMethod === 'shiprocket') {
-      // Shiprocket delivery: live Shiprocket rate when configured, or product shipping / distance-based courier fallback
-      const totalQty = group.items.reduce((s, it) => s + Number(it.quantity || 1), 0);
-      const totalWeight = Math.max(0.5, Number(shop?.default_weight_kg ?? 0.5) * totalQty);
-      const liveQuote = await shiprocket.checkServiceability({
-        pickupPincode: shop?.store_pincode,
-        deliveryPincode: cleanPin,
-        weightKg: totalWeight,
-        cod: 0,
-      });
-      if (liveQuote && liveQuote.rate > 0) {
-        shiprocketCourierFee = liveQuote.rate;
-        shiprocketCourierName = liveQuote.courierName;
-      } else if (productShippingFee <= 0) {
-        shiprocketCourierFee = distanceKm != null
-          ? Math.min(250, Math.max(50, Math.round(50 + distanceKm * 0.1)))
-          : 60;
-      }
-    }
-
-    const deliveryFee = Number((productShippingFee + localDeliveryFee + shiprocketCourierFee).toFixed(2));
+    const selectedOption = deliveryOptions.find((option) => option.method === effectiveMethod);
+    const distanceFee = effectiveMethod === 'local'
+      ? Number((Math.max(0, chargeableExtraKm || 0) * perKmFee).toFixed(2))
+      : 0;
+    const productShippingFee = 0;
+    const shiprocketCourierFee = Number(shiprocketOption?.fee || 0);
+    const shiprocketCourierName = String(shiprocketOption?.courierName || '');
+    const deliveryFee = Number(selectedOption?.fee || 0);
     const total = Number((subtotal + deliveryFee).toFixed(2));
 
     // Expected delivery date/time with night-time exception for local delivery
@@ -564,16 +653,53 @@ async function calculateStoreDeliveryQuotes({
       storePincode: String(shop?.store_pincode || '').trim(),
       storeAddress: String(shop?.store_address || '').trim(),
       storeCity: String(shop?.store_city || '').trim(),
+      warehouseId: shop?.warehouse_id ? Number(shop.warehouse_id) : null,
+      warehouseCode: String(shop?.warehouse_code || ''),
+      warehouseName: String(shop?.warehouse_name || ''),
+      warehouseSnapshot: shop?.warehouse_id ? {
+        id: Number(shop.warehouse_id),
+        code: String(shop.warehouse_code || ''),
+        name: String(shop.warehouse_name || ''),
+        address: String(shop.store_address || ''),
+        city: String(shop.store_city || ''),
+        state: String(shop.store_state || ''),
+        pincode: String(shop.store_pincode || ''),
+        locationVerified: Boolean(shop.warehouse_location_verified),
+        defaultWeightKg: Number(shop.warehouse_weight_kg || 0.5),
+        defaultLengthCm: Number(shop.warehouse_length_cm || 15),
+        defaultBreadthCm: Number(shop.warehouse_breadth_cm || 15),
+        defaultHeightCm: Number(shop.warehouse_height_cm || 10),
+        shiprocketPickupLocationId: String(shop.shiprocket_pickup_location_id || ''),
+        shiprocketPickupLocationName: String(shop.shiprocket_pickup_location_name || ''),
+        shiprocketVerified: Boolean(shop.shiprocket_verified),
+      } : null,
       deliveryMethod: effectiveMethod,
+      availableMethods: deliveryOptions,
+      deliveryUnavailableReason: effectiveMethod === 'unavailable'
+        ? (requestedPickup
+          ? 'Customer pickup is not enabled for this shop warehouse'
+          : requestedLocalOnly
+            ? !shop?.warehouse_location_verified
+              ? 'Verify the primary warehouse location before enabling local delivery'
+              : 'Local delivery is unavailable for this address or outside the shop radius'
+            : requestedShiprocketOnly && shop?.shiprocket_enabled && !shiprocketEnabled
+              ? 'Shiprocket is enabled but this warehouse has no verified Shiprocket pickup location'
+            : requestedShiprocketOnly && shiprocketQuoteError
+              ? `Unable to retrieve a live Shiprocket quote: ${shiprocketQuoteError}`
+            : 'No eligible local or live Shiprocket delivery quote is available')
+        : '',
       localDeliveryEnabled,
       shiprocketEnabled,
       localRadiusKm,
+      includedDistanceKm,
+      chargeableExtraKm: effectiveMethod === 'local' ? chargeableExtraKm : 0,
       outOfLocalRange,
       etaText: expectedDeliveryText || '',
       expectedDeliveryText,
       isNightOrder,
       nightDeliveryEndTime: nightEndTime,
       distanceKm,
+      distanceSource,
       baseFee,
       perKmFee,
       distanceFee,
@@ -581,6 +707,15 @@ async function calculateStoreDeliveryQuotes({
       productShippingFee,
       shiprocketCourierFee,
       shiprocketCourierName,
+      shiprocketCourierId: shiprocketQuote?.courierId || null,
+      shiprocketCodCharge: shiprocketQuote?.codCharge || 0,
+      shiprocketCouriers: shiprocketQuote?.couriers || [],
+      shiprocketQuoteEtd: shiprocketQuote?.etd || null,
+      chargeableWeightKg: shiprocketQuote ? Number(chargeableWeightKg.toFixed(3)) : null,
+      shiprocketQuoteError,
+      shiprocketQuoteExpiresAt: shiprocketOption
+        ? new Date(Date.now() + 5 * 60 * 1000).toISOString()
+        : null,
       deliveryFee,
       subtotal,
       total,
