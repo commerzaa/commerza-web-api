@@ -1,7 +1,7 @@
 'use strict';
 require('dotenv').config();
 const path = require('path');
-
+const fs = require('fs');
 const env = process.env;
 const bool = (v, d = false) => (v === undefined ? d : String(v).toLowerCase() === 'true');
 
@@ -22,6 +22,7 @@ function requireJwtSecret() {
 module.exports = {
   env: env.NODE_ENV || 'development',
   port: parseInt(env.PORT, 10) || 3001,
+  backgroundJobs: bool(env.BACKGROUND_JOBS_ENABLED, true),
   jwt: {
     secret: requireJwtSecret(),
     expiresIn: env.JWT_EXPIRES_IN || '7d',
@@ -33,7 +34,12 @@ module.exports = {
   },
   pg: {
     max: parseInt(env.PG_POOL_MAX, 10) || 20,
-    ssl: bool(env.PG_SSL) ? { rejectUnauthorized: false } : false,
+    ssl: bool(env.PG_SSL) ? {
+      rejectUnauthorized: true,
+      ...(env.PG_SSL_CA_PATH
+        ? { ca: fs.readFileSync(env.PG_SSL_CA_PATH, 'utf8') }
+        : {})
+    } : false,
     affiliate: {
       host: env.PG_AFFILIATE_HOST, port: parseInt(env.PG_AFFILIATE_PORT, 10) || 5432,
       database: env.PG_AFFILIATE_DB, user: env.PG_AFFILIATE_USER, password: env.PG_AFFILIATE_PASSWORD,

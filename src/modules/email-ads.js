@@ -455,9 +455,11 @@ async function work() {
 }
 
 const kick = () => { work().catch(() => {}); };
-// pick up queued sends after a restart, and the next day's share
-setTimeout(kick, 20 * 1000).unref();
-setInterval(kick, WAKE_MS).unref();
+if (config.backgroundJobs) {
+  // pick up queued sends after a restart, and the next day's share
+  setTimeout(kick, 20 * 1000).unref();
+  setInterval(kick, WAKE_MS).unref();
+}
 
 // ---------------------------------------------------------------- routes
 

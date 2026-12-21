@@ -5051,6 +5051,8 @@ router.get('/api/admin/cashback/report', ...guard, asyncHandler(async (req, res)
       receiptUrl: r.receipt_url || '',
       note: r.note || '',
       status: r.status || 'Pending',
+      deductedWallet: r.deducted_wallet || '',
+      deductedAccount: r.deducted_account || '',
       adminRemark: r.admin_remark || '',
       createdAt: r.created_at,
       processedAt: r.processed_at,
