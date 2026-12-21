@@ -684,6 +684,63 @@ router.patch('/api/admin/packages/:id/toggle', ...guard, asyncHandler(async (req
   res.json({ status: 'true', message: 'Package status updated' });
 }));
 
+/**
+ * Delete a package (Package Plans page). Only a package nobody has bought or asked for can be deleted: purchases,
+ * subscriptions and commissions keep pointing at their package, so a used one is hidden instead (Edit -> untick Available).
+ */
+const PACKAGE_DELETE = {
+  partner: {
+    table: 'commerza_packages',
+    uses: [
+      'SELECT COUNT(*)::int AS n FROM commerza_partner_subscriptions WHERE package_id = @id',
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_member_package_requests WHERE package_id = @id AND area = 'partner'",
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_referral_commissions WHERE package_id = @id AND source = 'partner'",
+    ],
+  },
+  town_franchise: {
+    table: 'commerza_franchise_packages',
+    uses: [
+      'SELECT COUNT(*)::int AS n FROM commerza_franchise_purchases WHERE package_id = @id',
+      'SELECT COUNT(*)::int AS n FROM commerza_franchises WHERE package_id = @id',
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_member_package_requests WHERE package_id = @id AND area = 'town_franchise'",
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_referral_commissions WHERE package_id = @id AND source = 'town_franchise'",
+    ],
+  },
+  prime_seller: {
+    table: 'commerza_prime_packages',
+    uses: [
+      'SELECT COUNT(*)::int AS n FROM commerza_partner_prime WHERE package_id = @id',
+      'SELECT COUNT(*)::int AS n FROM commerza_prime_payments WHERE package_id = @id',
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_member_package_requests WHERE package_id = @id AND area = 'prime_seller'",
+      "SELECT COUNT(*)::int AS n FROM dbo.commerza_referral_commissions WHERE package_id = @id AND source = 'prime_seller'",
+    ],
+  },
+};
+for (const [route, area] of [['packages', 'partner'], ['franchise-packages', 'town_franchise'], ['prime-packages', 'prime_seller']]) {
+  router.delete(`/api/admin/${route}/:id`, ...guard, asyncHandler(async (req, res) => {
+    await ensureCommerzaSchema();
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ status: 'false', message: 'Invalid package' });
+    const { table, uses } = PACKAGE_DELETE[area];
+    const result = await db.tx(DB, async (t) => {
+      const pkg = await t.queryOne(`SELECT id, name FROM ${table} WHERE id = @id FOR UPDATE`, { id });
+      if (!pkg) return { status: 404, message: 'Package not found' };
+      let used = 0;
+      for (const sql of uses) used += Number((await t.queryOne(sql, { id }))?.n || 0);
+      if (used > 0) {
+        return {
+          status: 409,
+          message: `"${pkg.name}" is already bought or requested by members, so it cannot be deleted. Edit it and untick "Available" to hide it instead.`,
+        };
+      }
+      await t.exec(`DELETE FROM ${table} WHERE id = @id`, { id });
+      return { status: 200, message: `"${pkg.name}" deleted.` };
+    });
+    if (result.status !== 200) return res.status(result.status).json({ status: 'false', message: result.message });
+    return res.json({ status: 'true', message: result.message });
+  }));
+}
+
 // ---- Master Settings (Company/Bank, Taxes/Commission, Logistics) ---------------------------
 router.get('/api/admin/master-settings', ...guard, asyncHandler(async (_req, res) => {
   await ensureCommerzaSchema();

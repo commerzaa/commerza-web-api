@@ -131,6 +131,17 @@ function packageOut(p, area) {
     generationCommissionValue: p.generation_commission_value == null ? null : Number(p.generation_commission_value),
     buyerCashbackType: p.buyer_cashback_type || null,
     buyerCashbackValue: p.buyer_cashback_value == null ? null : Number(p.buyer_cashback_value),
+    // Area packages (Bulk Marketers): the state / zone / district / taluk / pincodes the package covers; null for the others
+    area: p.area_level
+      ? {
+        level: String(p.area_level),
+        state: p.area_state || '',
+        zone: p.area_zone || '',
+        district: p.area_district || '',
+        taluk: p.area_taluk || '',
+        pincodes: String(p.area_pincodes || '').split(',').map((s) => s.trim()).filter(Boolean),
+      }
+      : null,
   };
 }
 
