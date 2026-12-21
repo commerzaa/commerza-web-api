@@ -13,6 +13,7 @@ const { Encryptword } = require('../utils/crypto');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { requestPasswordReset, resetPasswordWithToken } = require('../lib/partnerPasswordReset');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { normalizeImageUpload } = require('../lib/imageSpecs');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { payReferralCommission } = require('../lib/referralCommission');
@@ -248,16 +249,19 @@ async function getPartnerSubscriptionState(pmid) {
     || kycRowForState?.photoremark || sdRow?.kyc_remark || '';
   // Registered = the Shop Profile was saved once, or Register Shop already gave the shop its essentials
   // (name, mobile, address, pincode). Only an incomplete shop is asked to finish its registration.
-  const shopBasics = sdRow?.is_profile_completed ? null : await db.queryOne(
+  const shopRow = sdRow?.is_profile_completed ? null : await db.queryOne(
     DB,
-    `SELECT 1 AS ok FROM portal_master
-      WHERE pmid = @pmid
-        AND COALESCE(TRIM(companyname), '') <> '' AND COALESCE(TRIM(mobileno), '') <> ''
-        AND COALESCE(TRIM(address), '') <> '' AND COALESCE(TRIM(pincode), '') ~ '^[0-9]{6}$'
-      LIMIT 1`,
+    'SELECT companyname, mobileno, address, pincode FROM portal_master WHERE pmid = @pmid LIMIT 1',
     { pmid }
   ).catch(() => null);
-  const shopCompleted = Boolean(sdRow?.is_profile_completed || shopBasics);
+  // Fields the Shop Profile still needs (shown to the partner so they know what to fill in).
+  const shopMissingFields = sdRow?.is_profile_completed ? [] : [
+    ['Shop / Company Name', String(shopRow?.companyname || '').trim() !== ''],
+    ['Contact Phone', String(shopRow?.mobileno || '').trim() !== ''],
+    ['Shop Address', String(shopRow?.address || '').trim() !== ''],
+    ['Pincode (6 digits)', /^[0-9]{6}$/.test(String(shopRow?.pincode || '').trim())],
+  ].filter(([, ok]) => !ok).map(([name]) => name);
+  const shopCompleted = Boolean(sdRow?.is_profile_completed || (shopRow && shopMissingFields.length === 0));
 
   const shopTypeRow = await db.queryOne(
     DB,
@@ -300,6 +304,7 @@ async function getPartnerSubscriptionState(pmid) {
     kycStatus,
     kycRemark,
     shopCompleted,
+    shopMissingFields,
     businessType,
     typeAllowsProducts: typeAllows,
     planAllowsProducts: planAllows,
@@ -310,7 +315,7 @@ async function getPartnerSubscriptionState(pmid) {
     addProductsBlockedReason: productsNotInPackage
       ? productPermissionReason
       : !shopCompleted
-        ? 'Complete your Shop Registration in Shop Profile & KYC before adding products.'
+        ? `Complete your Shop Registration in Shop Profile & KYC before adding products.${shopMissingFields.length ? ` Missing: ${shopMissingFields.join(', ')}.` : ''}`
         : !kycApproved
           ? (kycStatus === 'PENDING'
             ? 'Your KYC is waiting for admin approval. You can add products once it is approved.'
@@ -2705,44 +2710,12 @@ router.get('/api/partner/categories', ...guard, asyncHandler(async (_req, res) =
 
 router.post('/api/partner/upload-image', ...guard, asyncHandler(async (req, res) => {
   const { dataUrl, fileName, purpose = 'card', cardStyle = 'normal' } = req.body || {};
-  if (!dataUrl || typeof dataUrl !== 'string') {
-    return res.status(400).json({ status: 'false', message: 'dataUrl is required' });
-  }
-  const match = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
-  if (!match) {
-    return res.status(400).json({ status: 'false', message: 'Invalid base64 image dataUrl' });
-  }
-
-  const inputBuf = Buffer.from(match[2], 'base64');
-  const sharp = require('sharp');
   const p = String(purpose || 'card').toLowerCase();
   const cs = String(cardStyle || 'normal').toLowerCase();
-
-  let pipeline = sharp(inputBuf).rotate();
-  if (p === 'web' || p === 'gallery') {
-    // High-resolution web gallery image preserving aspect ratio (max 1200x1200)
-    pipeline = pipeline.resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true });
-  } else if (p === 'long' || cs === 'long') {
-    // Long card style (3:4 portrait 800x1066)
-    pipeline = pipeline.resize({
-      width: 800,
-      height: 1066,
-      fit: 'contain',
-      background: { r: 255, g: 255, b: 255, alpha: 1 },
-    });
-  } else {
-    // Normal card style (1:1 square 800x800)
-    pipeline = pipeline.resize({
-      width: 800,
-      height: 800,
-      fit: 'contain',
-      background: { r: 255, g: 255, b: 255, alpha: 1 },
-    });
-  }
-
-  const { data: webpBuf, info } = await pipeline
-    .webp({ quality: 84, effort: 4 })
-    .toBuffer({ resolveWithObject: true });
+  // Gallery: up to 1200px, own proportions. Long card: 800x1066 (3:4). Normal card: 800x800 (1:1).
+  const specKey = p === 'web' || p === 'gallery' ? 'web' : p === 'long' || cs === 'long' ? 'long' : 'card';
+  const { buffer: webpBuf, width, height } = await normalizeImageUpload(dataUrl, specKey);
+  const info = { width, height };
 
   const dir = path.join(config.uploadDir, 'products');
   fs.mkdirSync(dir, { recursive: true });

@@ -15,6 +15,7 @@ const productOffers = require('../lib/productOffers');
 const { ADMIN_ROLES, currentAdminRole, adminAccess } = require('../lib/adminAccess');
 const { Encryptword } = require('../utils/crypto');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { normalizeImageUpload, publicImageSpecs } = require('../lib/imageSpecs');
 const orderInvoice = require('../lib/orderInvoice');
 const { ensureFileUploadSchema, fileKind } = require('../lib/productFileUploads');
 const partnerMenus = require('../lib/partnerMenus');
@@ -1580,19 +1581,30 @@ router.put('/api/admin/shops/:pmid', ...guard, asyncHandler(async (req, res) => 
 }));
 
 // ---- Group Categories, Categories & Subcategories ------------------------------------------
+router.get('/api/admin/image-specs', ...guard, (_req, res) => {
+  res.json({ status: 'true', ...publicImageSpecs() });
+});
+
 router.post('/api/admin/categories/upload-image', ...guard, asyncHandler(async (req, res) => {
   const { dataUrl, fileName } = req.body || {};
-  const match = /^data:image\/([a-z0-9+.-]+);base64,([\s\S]+)$/i.exec(String(dataUrl || '').trim());
-  if (!match) {
-    return res.status(400).json({ status: 'false', message: 'Please select a valid image file (PNG, JPG, WEBP, SVG).' });
-  }
-  const rawExt = match[1].toLowerCase();
-  const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.includes('svg') ? 'svg' : rawExt.replace(/[^a-z0-9]/gi, '') || 'png';
+  // field: web_icon | app_icon | web_image | app_image (older clients send none: treat as a card image).
+  const field = ['web_icon', 'app_icon', 'web_image', 'app_image'].includes(String(req.body?.field))
+    ? String(req.body.field)
+    : 'web_image';
+  const img = await normalizeImageUpload(dataUrl, field);
   const dir = path.join(config.uploadDir, 'categories');
   fs.mkdirSync(dir, { recursive: true });
-  const safeName = `cat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-  fs.writeFileSync(path.join(dir, safeName), Buffer.from(match[2], 'base64'));
-  res.json({ status: 'true', url: `/uploads/categories/${safeName}`, fileName: fileName || safeName });
+  const safeName = `cat_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${img.ext}`;
+  fs.writeFileSync(path.join(dir, safeName), img.buffer);
+  res.json({
+    status: 'true',
+    url: `/uploads/categories/${safeName}`,
+    fileName: fileName || safeName,
+    format: img.ext,
+    width: img.width,
+    height: img.height,
+    size: img.size,
+  });
 }));
 
 router.get('/api/admin/categories', ...guard, asyncHandler(async (req, res) => {
