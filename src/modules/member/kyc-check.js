@@ -15,12 +15,15 @@ const sessionStore = require('../../utils/sessionStore');
 const UtilityClass = require('../../lib/member/UtilityClass');
 const DataUtility = require('../../lib/member/DataUtility');
 const QuickoKYCAPI = require('../../lib/member/QuickoKYCAPI');
+const { ensureGstColumns } = require('../../lib/member/kycGst');
 
 const router = express.Router();
 const DB = 'affiliate';
 const MAX_KYC_IMAGE = 5 * 1024 * 1024;
 /** tbl_member_kyc_details.idfruntimgtype for an FSSAI licence stored in the ID-proof columns (not a tbl_idtype row). */
 const FSSAI_ID_TYPE = 99;
+/** tbl_member_kyc_details status: an approved member's changed document (and allstatus) sent to Admin for approval. */
+const KYC_UPDATE_SENT = 5;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_KYC_IMAGE, files: 2 } });
 /** multer errors (size / count) as a readable 400 instead of a 500 */
 const uploadKyc = (req, res, next) => upload.any()(req, res, (err) => {
@@ -299,14 +302,14 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   const [statusCol, imageCol, backCol] = {
     1: ['photostatus', 'photoimage', null], 2: ['idfruntimgstatus', 'fruntimg', 'backimg'], 3: ['panstatus', 'pancardimg', 'pancardbackimg'], 4: ['bankstatus', 'bankimg', 'bankbackimg'],
   }[MODE];
-  // 2 = sent to Admin / approved by Admin (both write 2), 1 = approved (KYC procedure)
-  // Admin approval sets member_master.kycstatus (and writes 2), so status 2 alone means "sent to Admin, not yet approved":
-  // the member may still edit it; usp_member_kyc_details then marks it saved and re-sends the KYC once all three are complete.
+  // Status codes: 0 not added, 4 saved (not sent), 2 sent to Admin / approved by Admin (both write 2), 3 rejected, 1 approved
+  // (KYC procedure), 5 = an approved member's change sent to Admin (KYC_UPDATE_SENT). Admin approval sets member_master.kycstatus,
+  // which decides "approved". An approved member can still change a document: it is saved (4) and sent with SendToAdmin, and the
+  // member stays approved meanwhile. While the KYC (or the change) is with Admin, nothing can be edited.
   const approvedMember = await queryOne(DB, 'SELECT 1 AS v FROM member_master WHERE regno=@plid AND kycstatus IS TRUE LIMIT 1', { plid: Plid });
-  // The FSSAI licence is optional (PAN + bank are enough for approval), so it can still be added after the KYC was
-  // approved without it; it then goes to Admin on its own.
-  const addingMissingFssai = MODE === '2' && Fssai_No !== null && !str(cur.idfruntimgno).trim();
-  if ((Number(cur[statusCol]) === 1 || approvedMember) && !addingMissingFssai) return fail('This document is already approved. Contact support to change it.');
+  if (Number(cur.allstatus) === (approvedMember ? KYC_UPDATE_SENT : 2)) {
+    return fail('Your KYC is with Admin for approval. You can edit it after Admin has reviewed it.');
+  }
   // the photo is optional for FSSAI, PAN and bank; only the profile photo section (MODE 1) is an image by itself
   if (MODE === '1' && FileUploader === null && !str(cur[imageCol]).trim()) return fail('Choose the photo to upload.');
   if (MODE === '2' && Fssai_No !== null) {
@@ -348,11 +351,6 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
   const files = FileUploader !== null ? store(FileUploader) : '';
   const filesbackid = backCol !== null && FileUploaderBack !== null ? store(FileUploaderBack) : '';
 
-  // A newly added FSSAI licence is reviewed by Admin even when the KYC was approved without one.
-  if (addingMissingFssai && Number(cur.idfruntimgstatus) === 1) {
-    await queryOne(DB, 'UPDATE tbl_member_kyc_details SET idfruntimgstatus=0 WHERE regno=@plid RETURNING regno', { plid: Plid });
-  }
-
   const TempData = {};
   // legacy "files != null" is always true, so the "Image Not Selected" branch can never run
   const result = await memberKycDetails({
@@ -384,31 +382,79 @@ router.post('/member/KYCCheck/InsertKYC{/:id}', auth, requireType('member'), upl
     if (filesbackid && (MODE === '3' || MODE === '4')) {
       await queryOne(DB, `UPDATE tbl_member_kyc_details SET ${backCol}=@img, updateddate=NOW() WHERE regno=@plid RETURNING regno`, { img: filesbackid, plid: Plid });
     }
+    // usp_member_kyc_details sends the KYC to Admin (status 2) as soon as PAN and bank are saved. The member now sends it
+    // with the "Send to Admin for approval" button (SendToAdmin below), so a save only keeps the document as saved (4).
+    if (approvedMember) {
+      // the KYC stays approved: every other document keeps the status it had before this save
+      await queryOne(DB, `UPDATE dbo.tbl_member_kyc_details
+                             SET idfruntimgstatus = @fs, panstatus = @ps, bankstatus = @bs, photostatus = @phs, allstatus = 2
+                           WHERE regno = @plid RETURNING regno`, {
+        plid: Plid,
+        fs: statusCol === 'idfruntimgstatus' ? 4 : Number(cur.idfruntimgstatus) || 0,
+        ps: statusCol === 'panstatus' ? 4 : Number(cur.panstatus) || 0,
+        bs: statusCol === 'bankstatus' ? 4 : Number(cur.bankstatus) || 0,
+        phs: statusCol === 'photostatus' ? 4 : Number(cur.photostatus) || 0,
+      });
+    } else {
+      await queryOne(DB, `UPDATE dbo.tbl_member_kyc_details
+                             SET idfruntimgstatus = CASE WHEN idfruntimgstatus = 2 THEN 4 ELSE idfruntimgstatus END,
+                                 panstatus = CASE WHEN panstatus = 2 THEN 4 ELSE panstatus END,
+                                 bankstatus = CASE WHEN bankstatus = 2 THEN 4 ELSE bankstatus END,
+                                 allstatus = CASE WHEN allstatus = 2 THEN 0 ELSE allstatus END
+                           WHERE regno = @plid RETURNING regno`, { plid: Plid });
+    }
     TempData.Success = result;
     sessionStore.set(req, 'TempData.Success', result);
   }
   return res.json({ redirect: '/member/KYCCheck/Index', TempData }); // RedirectToAction("Index", "KYCCheck")
 }));
 
-// ----- GST (optional) -----
-// Kept in its own columns and never passed to usp_member_kyc_details, so it plays no part in the KYC status or approval.
-let gstColumnsReady = null;
-function ensureGstColumns() {
-  if (!gstColumnsReady) {
-    // Altered only when a column is missing: locally this is a view (database/compat_affiliate_dbo_views.sql), which cannot be altered.
-    gstColumnsReady = exec(DB, `
-      DO $$
-      BEGIN
-        IF (SELECT COUNT(*) FROM pg_attribute WHERE attrelid = 'dbo.tbl_member_kyc_details'::regclass
-              AND attname IN ('gstno', 'gstimg') AND NOT attisdropped) < 2 THEN
-          ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstno VARCHAR(15);
-          ALTER TABLE dbo.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstimg VARCHAR(200);
-        END IF;
-      END $$;
-    `).catch((e) => { gstColumnsReady = null; throw e; });
+// auth. Sends the saved KYC (PAN + bank, and the FSSAI licence when added) to Admin for approval.
+router.post('/member/KYCCheck/SendToAdmin', auth, requireType('member'), asyncHandler(async (req, res) => {
+  const fail = (message) => res.status(400).json({ status: 'false', message });
+  const Plid = Number(req.user.plid);
+  await ensureGstColumns();
+  const cur = await queryOne(DB, 'SELECT * FROM tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid: Plid });
+  const hasGst = Boolean(cur && str(cur.gstno).trim());
+  if (await queryOne(DB, 'SELECT 1 AS v FROM member_master WHERE regno=@plid AND kycstatus IS TRUE LIMIT 1', { plid: Plid })) {
+    // approved member: send only the changed (saved) documents; the KYC stays approved while Admin reviews them
+    const cols = ['idfruntimgstatus', 'panstatus', 'bankstatus', ...(hasGst ? ['gststatus'] : [])];
+    if (!cur || Number(cur.allstatus) === KYC_UPDATE_SENT) return fail(cur ? 'Your changes are already sent to Admin.' : 'Nothing to send.');
+    if (cols.some((c) => Number(cur[c]) === 3)) return fail('Correct the rejected documents before sending them again.');
+    if (!cols.some((c) => Number(cur[c]) === 4)) return fail('There are no changes to send. Edit a document first.');
+    await queryOne(DB, `UPDATE dbo.tbl_member_kyc_details
+                           SET idfruntimgstatus = CASE WHEN idfruntimgstatus = 4 THEN @u ELSE idfruntimgstatus END,
+                               panstatus = CASE WHEN panstatus = 4 THEN @u ELSE panstatus END,
+                               bankstatus = CASE WHEN bankstatus = 4 THEN @u ELSE bankstatus END,
+                               gststatus = CASE WHEN gststatus = 4 AND TRIM(COALESCE(gstno, '')) <> '' THEN @u ELSE gststatus END,
+                               allstatus = @u,
+                               updateddate = NOW()
+                         WHERE regno = @plid RETURNING regno`, { plid: Plid, u: KYC_UPDATE_SENT });
+    return res.json({ status: 'true', message: 'Your changes are sent to Admin for approval. Your KYC stays approved meanwhile.' });
   }
-  return gstColumnsReady;
-}
+  if (!cur || !str(cur.pcidno).trim()) return fail('Save your PAN Card details first.');
+  if (!str(cur.accountno).trim() || !str(cur.ifsccode).trim()) return fail('Save your Bank details first.');
+  if (Number(cur.allstatus) === 2) return fail('Your KYC is already sent to Admin.');
+  const hasFssai = Boolean(str(cur.idfruntimgno).trim());
+  if ([cur.panstatus, cur.bankstatus, hasFssai ? cur.idfruntimgstatus : 0, hasGst ? cur.gststatus : 0].some((s) => Number(s) === 3)) {
+    return fail('Correct the rejected documents before sending your KYC again.');
+  }
+  await queryOne(DB, `UPDATE dbo.tbl_member_kyc_details
+                         SET idfruntimgstatus = CASE WHEN COALESCE(idfruntimgstatus, 0) = 1 THEN 1
+                                                     WHEN TRIM(COALESCE(idfruntimgno, '')) <> '' THEN 2
+                                                     ELSE COALESCE(idfruntimgstatus, 0) END,
+                             panstatus = CASE WHEN COALESCE(panstatus, 0) = 1 THEN 1 ELSE 2 END,
+                             bankstatus = CASE WHEN COALESCE(bankstatus, 0) = 1 THEN 1 ELSE 2 END,
+                             gststatus = CASE WHEN TRIM(COALESCE(gstno, '')) = '' THEN 0 WHEN gststatus = 1 THEN 1 ELSE 2 END,
+                             allstatus = 2,
+                             updateddate = NOW()
+                       WHERE regno = @plid RETURNING regno`, { plid: Plid });
+  return res.json({ status: 'true', message: 'Your KYC is sent to Admin for approval.' });
+}));
+
+// ----- GST (optional) -----
+// Kept in its own columns and never passed to usp_member_kyc_details. GST is not needed for approval, but once added it is
+// saved (gststatus 4) and goes to Admin with the rest of the KYC (SendToAdmin), like the FSSAI licence. See lib/member/kycGst.js.
 
 const GSTIN_RE = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const GST_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -438,6 +484,11 @@ router.post('/member/KYCCheck/SaveGST', auth, requireType('member'), uploadKyc, 
 
   await ensureGstColumns();
   await ensureKycRow(Plid);
+  const cur = await queryOne(DB, 'SELECT allstatus FROM tbl_member_kyc_details WHERE regno=@plid LIMIT 1', { plid: Plid });
+  const approvedMember = await queryOne(DB, 'SELECT 1 AS v FROM member_master WHERE regno=@plid AND kycstatus IS TRUE LIMIT 1', { plid: Plid });
+  if (Number(cur && cur.allstatus) === (approvedMember ? KYC_UPDATE_SENT : 2)) {
+    return fail('Your KYC is with Admin for approval. You can edit it after Admin has reviewed it.');
+  }
 
   let img = null;
   if (file) {
@@ -450,10 +501,16 @@ router.post('/member/KYCCheck/SaveGST', auth, requireType('member'), uploadKyc, 
     `UPDATE dbo.tbl_member_kyc_details
         SET gstno = NULLIF(@gst::text, ''),
             gstimg = CASE WHEN @gst::text = '' THEN NULL ELSE COALESCE(@img::text, gstimg) END,
+            gststatus = CASE WHEN @gst::text = '' THEN 0 ELSE 4 END,
+            gstremark = CASE WHEN @gst::text = '' THEN NULL ELSE gstremark END,
             updateddate = NOW()
       WHERE regno = @plid`,
     { gst, img, plid: Plid });
-  return res.json({ status: 'true', message: gst ? 'GST details saved.' : 'GST details removed.', gstNo: gst });
+  return res.json({
+    status: 'true',
+    message: gst ? 'GST details saved. Send them to Admin for approval.' : 'GST details removed.',
+    gstNo: gst,
+  });
 }));
 
 // auth (legacy had no session check; the PAN usage check belongs to the member KYC form)

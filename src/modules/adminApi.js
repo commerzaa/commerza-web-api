@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const { ensureGstColumns } = require('../lib/member/kycGst');
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
@@ -3096,6 +3097,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.accountholdername, k.branchname, k.photoimage, k.fruntimg, k.backimg, k.pancardimg, k.bankimg,
             to_jsonb(k) ->> 'pancardbackimg' AS pancardbackimg, to_jsonb(k) ->> 'bankbackimg' AS bankbackimg,
             to_jsonb(k) ->> 'gstno' AS gstno, to_jsonb(k) ->> 'gstimg' AS gstimg,
+            to_jsonb(k) ->> 'gststatus' AS gststatus, to_jsonb(k) ->> 'gstremark' AS gstremark,
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
@@ -3111,8 +3113,11 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
 
   const allMapped = rows.map((r) => {
     // Approved = member_master.kycstatus (set by approve below and by online-KYC auto-approval); rejected = allstatus 3
-    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review.
-    const status = r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
+    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review. allstatus 5 = an approved
+    // member sent changed documents (member/kyc-check.js SendToAdmin): waiting for review, the member stays approved.
+    const updateSent = r.kycstatus === true && Number(r.allstatus) === 5;
+    const status = updateSent ? 'PENDING'
+      : r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
     return {
       regno: Number(r.regno),
       loginid: r.loginid || r.username || `CG${r.regno}`,
@@ -3141,7 +3146,15 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
       bankbackimg: r.bankbackimg || '',
       gstno: r.gstno || '',
       gstimg: r.gstimg || '',
+      // GST is optional; when added it is reviewed with the KYC (lib/member/kycGst.js)
+      gst_status: !r.gstno ? '' : ({ 1: 'APPROVED', 3: 'REJECTED', 5: 'PENDING' }[Number(r.gststatus)]
+        || (Number(r.gststatus) === 2 ? (r.kycstatus === true ? 'APPROVED' : 'PENDING') : 'NOT SENT')),
       kyc_status: status,
+      // true when an already approved member sent changes; changed_docs lists them
+      kyc_update: updateSent,
+      changed_docs: updateSent
+        ? [['idfruntimgstatus', 'FSSAI Licence'], ['panstatus', 'PAN Card'], ['bankstatus', 'Bank'], ['gststatus', 'GST']].filter(([c]) => Number(r[c]) === 5).map(([, l]) => l)
+        : [],
       remark: r.remark || '',
       created_at: r.doc || null,
     };
@@ -3186,6 +3199,7 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
   }
 
   const approved = action === 'approve';
+  await ensureGstColumns(); // the review below writes gststatus / gstremark
   // tbl_member_kyc_details status codes (public.cmz_kyc_word, member dashboard): 0 PENDING, 1 INPROCESS, 2 APPROVED, 3 REJECTED.
   const allst = approved ? 2 : 3;
   const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
@@ -3195,6 +3209,32 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
       { regno }
     );
     if (!member) return false;
+
+    // An approved member's changes (allstatus 5): rejecting them keeps the KYC approved and marks only the changed
+    // documents rejected, so the member corrects them and sends them again.
+    const update = await t.queryOne(
+      `SELECT 1 AS v FROM dbo.tbl_member_kyc_details k JOIN dbo.member_master m ON m.regno = k.regno
+        WHERE k.regno = @regno AND k.allstatus = 5 AND m.kycstatus IS TRUE LIMIT 1`,
+      { regno }
+    );
+    if (update && !approved) {
+      await t.exec(
+        `UPDATE dbo.tbl_member_kyc_details
+         SET idfruntimgstatus = CASE WHEN idfruntimgstatus = 5 THEN 3 ELSE idfruntimgstatus END,
+             idfruntimgremark = CASE WHEN idfruntimgstatus = 5 THEN @remark ELSE idfruntimgremark END,
+             panstatus = CASE WHEN panstatus = 5 THEN 3 ELSE panstatus END,
+             panremark = CASE WHEN panstatus = 5 THEN @remark ELSE panremark END,
+             bankstatus = CASE WHEN bankstatus = 5 THEN 3 ELSE bankstatus END,
+             bankremark = CASE WHEN bankstatus = 5 THEN @remark ELSE bankremark END,
+             gststatus = CASE WHEN gststatus = 5 THEN 3 ELSE gststatus END,
+             gstremark = CASE WHEN gststatus = 5 THEN @remark ELSE gstremark END,
+             allstatus = 2,
+             updateddate = NOW()
+         WHERE regno = @regno`,
+        { remark: finalRemark, regno }
+      );
+      return 'update-rejected';
+    }
 
     await t.exec('UPDATE dbo.member_master SET kycstatus = @approved WHERE regno = @regno', { approved, regno });
     const existingKyc = await t.queryOne(
@@ -3209,6 +3249,8 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
              idfruntimgstatus = @allst,
              panstatus = @allst,
              bankstatus = @allst,
+             gststatus = CASE WHEN TRIM(COALESCE(gstno, '')) = '' THEN 0 ELSE @allst END,
+             gstremark = CASE WHEN TRIM(COALESCE(gstno, '')) = '' THEN gstremark ELSE COALESCE(NULLIF(@remark, ''), gstremark) END,
              allapproveddate = CASE WHEN @allst = 2 THEN NOW() ELSE allapproveddate END,
              photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
              idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
@@ -3240,6 +3282,9 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
     return true;
   });
   if (!updated) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  if (updated === 'update-rejected') {
+    return res.json({ status: 'true', kyc_status: 'APPROVED', message: 'The changes were rejected. The member KYC stays approved.' });
+  }
 
   res.json({
     status: 'true',

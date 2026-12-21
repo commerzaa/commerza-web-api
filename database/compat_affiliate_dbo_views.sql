@@ -25,6 +25,9 @@ BEGIN
   IF to_regclass('public.tbl_member_kyc_details') IS NOT NULL THEN
     ALTER TABLE public.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstno VARCHAR(15);
     ALTER TABLE public.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstimg VARCHAR(200);
+    -- GST review status / remark (src/lib/member/kycGst.js)
+    ALTER TABLE public.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gststatus INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE public.tbl_member_kyc_details ADD COLUMN IF NOT EXISTS gstremark VARCHAR(500);
   END IF;
 
   -- Other tables the API reads or writes as dbo.<name>. Skipped when dbo already has its own table of that name.
