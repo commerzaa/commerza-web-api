@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const { ensureGstColumns } = require('../lib/member/kycGst');
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
@@ -24,6 +25,8 @@ const { readPackageCommissions, referralCommissionUpdate, payReferralCommission 
 const { readPackageTax } = require('../lib/packageTax');
 const { readPackageArea } = require('../lib/packageArea');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
+const { emitShopOrderEvent } = require('../lib/shopEvents');
+const orderEmails = require('../lib/orderEmails');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const {
@@ -3096,6 +3099,7 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
             k.accountholdername, k.branchname, k.photoimage, k.fruntimg, k.backimg, k.pancardimg, k.bankimg,
             to_jsonb(k) ->> 'pancardbackimg' AS pancardbackimg, to_jsonb(k) ->> 'bankbackimg' AS bankbackimg,
             to_jsonb(k) ->> 'gstno' AS gstno, to_jsonb(k) ->> 'gstimg' AS gstimg,
+            to_jsonb(k) ->> 'gststatus' AS gststatus, to_jsonb(k) ->> 'gstremark' AS gstremark,
             k.photostatus, k.idfruntimgstatus, k.panstatus, k.bankstatus,
             COALESCE(k.idfruntimgremark, k.panremark, k.bankremark, '') AS remark
      FROM dbo.member_master mm
@@ -3111,8 +3115,11 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
 
   const allMapped = rows.map((r) => {
     // Approved = member_master.kycstatus (set by approve below and by online-KYC auto-approval); rejected = allstatus 3
-    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review.
-    const status = r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
+    // (set by reject below). Anything else (0 nothing sent, 1 submitted) is waiting for review. allstatus 5 = an approved
+    // member sent changed documents (member/kyc-check.js SendToAdmin): waiting for review, the member stays approved.
+    const updateSent = r.kycstatus === true && Number(r.allstatus) === 5;
+    const status = updateSent ? 'PENDING'
+      : r.kycstatus === true ? 'APPROVED' : (Number(r.allstatus) === 3 ? 'REJECTED' : 'PENDING');
     return {
       regno: Number(r.regno),
       loginid: r.loginid || r.username || `CG${r.regno}`,
@@ -3141,7 +3148,15 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
       bankbackimg: r.bankbackimg || '',
       gstno: r.gstno || '',
       gstimg: r.gstimg || '',
+      // GST is optional; when added it is reviewed with the KYC (lib/member/kycGst.js)
+      gst_status: !r.gstno ? '' : ({ 1: 'APPROVED', 3: 'REJECTED', 5: 'PENDING' }[Number(r.gststatus)]
+        || (Number(r.gststatus) === 2 ? (r.kycstatus === true ? 'APPROVED' : 'PENDING') : 'NOT SENT')),
       kyc_status: status,
+      // true when an already approved member sent changes; changed_docs lists them
+      kyc_update: updateSent,
+      changed_docs: updateSent
+        ? [['idfruntimgstatus', 'FSSAI Licence'], ['panstatus', 'PAN Card'], ['bankstatus', 'Bank'], ['gststatus', 'GST']].filter(([c]) => Number(r[c]) === 5).map(([, l]) => l)
+        : [],
       remark: r.remark || '',
       created_at: r.doc || null,
     };
@@ -3186,6 +3201,7 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
   }
 
   const approved = action === 'approve';
+  await ensureGstColumns(); // the review below writes gststatus / gstremark
   // tbl_member_kyc_details status codes (public.cmz_kyc_word, member dashboard): 0 PENDING, 1 INPROCESS, 2 APPROVED, 3 REJECTED.
   const allst = approved ? 2 : 3;
   const finalRemark = remark || (approved ? 'Approved by Admin' : 'Rejected by Admin');
@@ -3195,6 +3211,32 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
       { regno }
     );
     if (!member) return false;
+
+    // An approved member's changes (allstatus 5): rejecting them keeps the KYC approved and marks only the changed
+    // documents rejected, so the member corrects them and sends them again.
+    const update = await t.queryOne(
+      `SELECT 1 AS v FROM dbo.tbl_member_kyc_details k JOIN dbo.member_master m ON m.regno = k.regno
+        WHERE k.regno = @regno AND k.allstatus = 5 AND m.kycstatus IS TRUE LIMIT 1`,
+      { regno }
+    );
+    if (update && !approved) {
+      await t.exec(
+        `UPDATE dbo.tbl_member_kyc_details
+         SET idfruntimgstatus = CASE WHEN idfruntimgstatus = 5 THEN 3 ELSE idfruntimgstatus END,
+             idfruntimgremark = CASE WHEN idfruntimgstatus = 5 THEN @remark ELSE idfruntimgremark END,
+             panstatus = CASE WHEN panstatus = 5 THEN 3 ELSE panstatus END,
+             panremark = CASE WHEN panstatus = 5 THEN @remark ELSE panremark END,
+             bankstatus = CASE WHEN bankstatus = 5 THEN 3 ELSE bankstatus END,
+             bankremark = CASE WHEN bankstatus = 5 THEN @remark ELSE bankremark END,
+             gststatus = CASE WHEN gststatus = 5 THEN 3 ELSE gststatus END,
+             gstremark = CASE WHEN gststatus = 5 THEN @remark ELSE gstremark END,
+             allstatus = 2,
+             updateddate = NOW()
+         WHERE regno = @regno`,
+        { remark: finalRemark, regno }
+      );
+      return 'update-rejected';
+    }
 
     await t.exec('UPDATE dbo.member_master SET kycstatus = @approved WHERE regno = @regno', { approved, regno });
     const existingKyc = await t.queryOne(
@@ -3209,6 +3251,8 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
              idfruntimgstatus = @allst,
              panstatus = @allst,
              bankstatus = @allst,
+             gststatus = CASE WHEN TRIM(COALESCE(gstno, '')) = '' THEN 0 ELSE @allst END,
+             gstremark = CASE WHEN TRIM(COALESCE(gstno, '')) = '' THEN gstremark ELSE COALESCE(NULLIF(@remark, ''), gstremark) END,
              allapproveddate = CASE WHEN @allst = 2 THEN NOW() ELSE allapproveddate END,
              photoremark = COALESCE(NULLIF(@remark, ''), photoremark),
              idfruntimgremark = COALESCE(NULLIF(@remark, ''), idfruntimgremark),
@@ -3240,6 +3284,9 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
     return true;
   });
   if (!updated) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  if (updated === 'update-rejected') {
+    return res.json({ status: 'true', kyc_status: 'APPROVED', message: 'The changes were rejected. The member KYC stays approved.' });
+  }
 
   res.json({
     status: 'true',
@@ -4509,7 +4556,7 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
     params.q = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
   }
   if (franchiseOnly) {
-    conds.push('(fs.id IS NOT NULL OR tf.id IS NOT NULL)');
+    conds.push('(fs.id IS NOT NULL OR r.franchise_id IS NOT NULL OR r.routing_status = \'franchise_escalated\')');
   }
 
   const fromSql = `
@@ -4517,14 +4564,8 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
     LEFT JOIN dbo.portal_master pm ON pm.pmid = o.pmid
     LEFT JOIN dbo.commerza_franchise_shipments fs ON fs.order_id = o.id
     LEFT JOIN dbo.commerza_franchises f ON f.id = fs.franchise_id
-    LEFT JOIN LATERAL (
-      SELECT f2.id, f2.code, f2.name
-      FROM dbo.commerza_franchises f2
-      LEFT JOIN dbo.commerza_franchise_pincodes fp2 ON fp2.franchise_id = f2.id AND fp2.is_active = true
-      WHERE UPPER(f2.status) = 'ACTIVE'
-        AND (fp2.pincode = TRIM(COALESCE(pm.pincode, '')) OR f2.pincode = TRIM(COALESCE(pm.pincode, '')))
-      LIMIT 1
-    ) tf ON true
+    LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+    LEFT JOIN dbo.commerza_franchises routed_franchise ON routed_franchise.id = r.franchise_id
     WHERE ${conds.join(' AND ')}
   `;
 
@@ -4534,14 +4575,16 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
       DB,
       `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
               o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee,
+              o.delivery_distance_km, o.delivery_breakdown_json, o.warehouse_snapshot_json,
               o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
-              o.items_json, o.created_at,
+              o.items_json, o.created_at, r.routing_mode, r.routing_status, r.routed_at,
+              r.reviewed_at, r.review_note, r.sla_due_at,
               COALESCE(pm.companyname, 'Commerzaa Store') AS shop_name,
               COALESCE(pm.pincode, '') AS shop_pincode,
               fs.awb AS franchise_awb,
               fs.status AS franchise_shipment_status,
-              COALESCE(f.code, tf.code, '') AS franchise_code,
-              COALESCE(f.name, tf.name, '') AS franchise_name
+              COALESCE(f.code, routed_franchise.code, '') AS franchise_code,
+              COALESCE(f.name, routed_franchise.name, '') AS franchise_name
        ${fromSql}
        ORDER BY ${f.orderBy}, o.id DESC
        LIMIT @limit OFFSET @offset`,
@@ -4554,6 +4597,130 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
     orders,
     pagination: { page, limit, total: total || 0, totalPages: Math.max(1, Math.ceil((total || 0) / limit)) },
   });
+}));
+
+router.get('/api/admin/order-routing/exceptions', ...guard, asyncHandler(async (_req, res) => {
+  await ensureCommerzaSchema();
+  const orders = await db.query(
+    DB,
+    `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.delivery_pincode,
+            o.delivery_method, o.delivery_fee, o.total_amount, o.payment_status, o.fulfillment_status,
+            o.warehouse_snapshot_json, r.routing_mode, r.franchise_id, r.routing_status, r.routed_at,
+            r.review_note, r.sla_due_at, r.escalated_at, f.name AS franchise_name, f.code AS franchise_code,
+            pm.companyname AS shop_name
+     FROM dbo.commerza_order_routing r
+     JOIN dbo.commerza_orders o ON o.id = r.order_id
+     LEFT JOIN dbo.commerza_franchises f ON f.id = r.franchise_id
+     LEFT JOIN dbo.portal_master pm ON pm.pmid = o.pmid
+     WHERE r.routing_status IN ('franchise_rejected', 'franchise_escalated', 'expired')
+        OR (r.routing_status = 'awaiting_franchise_approval' AND r.sla_due_at <= NOW())
+     ORDER BY r.sla_due_at ASC NULLS FIRST, o.created_at ASC`
+  );
+  res.json({ status: 'true', orders });
+}));
+
+router.post('/api/admin/order-routing/:id/resolve', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  const reason = String(req.body?.reason || '').trim();
+  const franchiseId = Number(req.body?.franchiseId || 0);
+  if (!['direct_to_shop', 'assign_franchise'].includes(action)) {
+    return res.status(400).json({ status: 'false', message: 'action must be direct_to_shop or assign_franchise' });
+  }
+  if (!reason) return res.status(400).json({ status: 'false', message: 'A resolution reason is required' });
+  if (reason.length > 1000) return res.status(400).json({ status: 'false', message: 'Resolution reason cannot exceed 1000 characters' });
+
+  const adminId = Number(req.user?.adminId || req.user?.id || 0) || null;
+  const result = await db.tx(DB, async (t) => {
+    const row = await t.queryOne(
+      `SELECT r.*, o.pmid, o.delivery_method, o.warehouse_snapshot_json, o.order_number
+       FROM dbo.commerza_order_routing r
+       JOIN dbo.commerza_orders o ON o.id = r.order_id
+       WHERE r.order_id = @id FOR UPDATE`,
+      { id }
+    );
+    if (!row) return { error: 'NOT_FOUND' };
+    const isOverdue = row.routing_status === 'awaiting_franchise_approval'
+      && row.sla_due_at && new Date(row.sla_due_at).getTime() <= Date.now();
+    if (!['franchise_rejected', 'franchise_escalated', 'expired'].includes(row.routing_status) && !isOverdue) {
+      return { error: 'CONFLICT', status: row.routing_status };
+    }
+
+    let targetFranchise = null;
+    let nextStatus = 'sent_to_shop';
+    let routingMode = 'direct_to_shop';
+    if (action === 'assign_franchise') {
+      if (!Number.isInteger(franchiseId) || franchiseId <= 0) return { error: 'INVALID_FRANCHISE' };
+      const warehousePin = String(row.warehouse_snapshot_json?.pincode || '').trim();
+      targetFranchise = await t.queryOne(
+        `SELECT f.id, f.name, f.code
+         FROM dbo.commerza_franchises f
+         LEFT JOIN dbo.commerza_franchise_pincodes fp
+           ON fp.franchise_id = f.id AND fp.is_active = TRUE AND fp.pincode = @pin
+         WHERE f.id = @franchiseId AND UPPER(f.status) = 'ACTIVE'
+           AND LOWER(COALESCE(f.approval_status, 'approved')) = 'approved'
+           AND (f.expires_at IS NULL OR f.expires_at > NOW())
+           AND (f.pincode = @pin OR fp.pincode = @pin)
+         LIMIT 1`,
+        { franchiseId, pin: warehousePin }
+      );
+      if (!targetFranchise) return { error: 'INVALID_FRANCHISE' };
+      nextStatus = 'awaiting_franchise_approval';
+      routingMode = 'town_franchise';
+    }
+    const quick = String(row.delivery_method || '').toLowerCase() === 'local';
+    const slaMinutes = action === 'assign_franchise' ? (quick ? 5 : 15) : (quick ? 5 : 10);
+    const updated = await t.queryOne(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_mode = @mode, franchise_id = @franchiseId, routing_status = @status,
+           sent_to_shop_at = CASE WHEN @status = 'sent_to_shop' THEN NOW() ELSE NULL END,
+           sla_due_at = NOW() + (@minutes::int * INTERVAL '1 minute'),
+           escalated_at = NULL, updated_at = NOW()
+       WHERE order_id = @id RETURNING *`,
+      {
+        id,
+        mode: routingMode,
+        franchiseId: targetFranchise?.id || null,
+        status: nextStatus,
+        minutes: slaMinutes,
+      }
+    );
+    await t.exec(
+      `INSERT INTO dbo.commerza_order_routing_events
+         (order_id, actor_type, actor_id, action, from_status, to_status, reason, metadata)
+       VALUES (@id, 'admin', @adminId, 'resolved', @fromStatus, @toStatus, @reason, @metadata::jsonb)`,
+      {
+        id,
+        adminId,
+        fromStatus: row.routing_status,
+        toStatus: nextStatus,
+        reason,
+        metadata: JSON.stringify({ routingMode, franchiseId: targetFranchise?.id || null }),
+      }
+    );
+    return { route: updated, orderId: id, pmid: Number(row.pmid), orderNumber: row.order_number };
+  });
+  if (result.error === 'NOT_FOUND') return res.status(404).json({ status: 'false', message: 'Routing record not found' });
+  if (result.error === 'CONFLICT') return res.status(409).json({ status: 'false', message: `Order routing is ${result.status}` });
+  if (result.error === 'INVALID_FRANCHISE') {
+    return res.status(400).json({ status: 'false', message: 'Select an active approved franchise covering the order warehouse pincode' });
+  }
+  if (action === 'direct_to_shop') {
+    const order = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_orders WHERE id = @id', { id });
+    if (order) {
+      emitShopOrderEvent(result.pmid, 'new_order', {
+        id: order.id,
+        orderNumber: order.order_number,
+        customerName: order.customer_name,
+        totalAmount: Number(order.total_amount || 0),
+        deliveryMethod: order.delivery_method,
+        createdAt: order.created_at,
+      });
+      orderEmails.notifyOrderPlaced([order], { paymentMethod: order.payment_status });
+    }
+  }
+  res.json({ status: 'true', message: 'Order routing resolved', routing: result.route });
 }));
 
 router.get('/api/admin/website/customers', ...guard, asyncHandler(async (req, res) => {

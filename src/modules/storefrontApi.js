@@ -730,6 +730,7 @@ router.get('/api/storefront/pincode/:pincode', readLimiter, asyncHandler(async (
 }));
 
 router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   if (items.length === 0) {
@@ -742,7 +743,8 @@ router.post('/api/storefront/delivery-quote', asyncHandler(async (req, res) => {
     state: b.state,
     latitude: b.latitude,
     longitude: b.longitude,
-    deliveryMethod: b.deliveryMethod || 'local',
+    deliveryMethod: b.deliveryMethod || 'auto',
+    cod: String(b.paymentMethod || '').toUpperCase() === 'COD',
   });
   res.json({ status: 'true', ...quote });
 }));

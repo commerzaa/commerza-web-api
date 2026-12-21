@@ -1,6 +1,7 @@
 'use strict';
 /** Port of Controllers/MemberPanelCntrl/MyAccountController.cs (7 routes). */
 const fs = require('fs');
+const { ensureGstColumns, gstStatusWord } = require('../lib/member/kycGst');
 const path = require('path');
 const express = require('express');
 const multer = require('multer');
@@ -217,6 +218,7 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
   }
 
   let ObjKycDetatls = mapRow(await procOne('affiliate', 'usp_memberkyc_statusimg', { mode: 6, regno: Plid }), MemberKycProps);
+  await ensureGstColumns().catch(() => {});
   const kycRow = await queryOne('affiliate', 'SELECT * FROM dbo.tbl_member_kyc_details WHERE regno = @plid LIMIT 1', { plid: Plid });
   const mmRow = await queryOne('affiliate', 'SELECT kycstatus, panno, kycidtype, kycidnumber, dob FROM dbo.member_master WHERE regno = @plid LIMIT 1', { plid: Plid });
   const statusWord = (n, fallbackApproved) => {
@@ -267,9 +269,17 @@ router.post('/api/KYC', auth, asyncHandler(async (req, res) => {
     // optional GST (member/kyc-check.js SaveGST); not part of the KYC status or approval
     ObjKycDetatls.GSTNO = kycRow?.gstno || '';
     ObjKycDetatls.GSTIMG = kycRow?.gstimg || '';
+    // GST goes to Admin with the KYC (lib/member/kycGst.js): '' not added, SAVED, INPROCESS, APPROVED, REJECTED
+    ObjKycDetatls.GSTSTATUS = gstStatusWord(kycRow, mmApproved);
+    ObjKycDetatls.GSTREMARK = kycRow?.gstremark || '';
   }
   if (ObjKycDetatls && mmApproved) {
-    for (const f of ['PHOTOSTATUS', 'IDFRUNTIMGSTATUS', 'PANSTATUS', 'BANKSTATUS', 'ALLSTATUS']) ObjKycDetatls[f] = 'APPROVED';
+    // An approved member's changed documents (member/kyc-check.js): 4 saved, 5 sent to Admin, 3 change rejected by Admin.
+    // The KYC itself (ALLSTATUS) stays APPROVED meanwhile.
+    const changed = { 3: 'REJECTED', 4: 'SAVED', 5: 'INPROCESS' };
+    const cols = { PHOTOSTATUS: 'photostatus', IDFRUNTIMGSTATUS: 'idfruntimgstatus', PANSTATUS: 'panstatus', BANKSTATUS: 'bankstatus' };
+    for (const [f, c] of Object.entries(cols)) ObjKycDetatls[f] = changed[Number(kycRow?.[c])] || 'APPROVED';
+    ObjKycDetatls.ALLSTATUS = 'APPROVED';
   }
   if (ObjKycDetatls) {
     const ext = (s) => (isNull(s) ? null : path.extname(s));

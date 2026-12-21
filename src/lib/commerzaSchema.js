@@ -29,8 +29,9 @@ async function _runEnsureCommerzaSchema() {
       local_delivery_enabled BOOLEAN NOT NULL DEFAULT TRUE,
       local_pincodes TEXT NOT NULL DEFAULT '',
       local_radius_km NUMERIC(8,2) NOT NULL DEFAULT 10,
-      local_fee NUMERIC(10,2) NOT NULL DEFAULT 30,
-      per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 10,
+      local_fee NUMERIC(10,2) NOT NULL DEFAULT 20,
+      per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 30,
+      included_distance_km NUMERIC(8,2) NOT NULL DEFAULT 2,
       local_eta_text VARCHAR(100) NOT NULL DEFAULT '45-60 mins',
       local_rider_type VARCHAR(30) NOT NULL DEFAULT 'self',
       shiprocket_enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -66,6 +67,102 @@ async function _runEnsureCommerzaSchema() {
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_warehouses (
+      id SERIAL PRIMARY KEY,
+      pmid BIGINT NOT NULL,
+      warehouse_code VARCHAR(40) NOT NULL,
+      name VARCHAR(150) NOT NULL,
+      is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      contact_name VARCHAR(150) NOT NULL DEFAULT '',
+      contact_phone VARCHAR(40) NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      landmark VARCHAR(200) NOT NULL DEFAULT '',
+      city VARCHAR(100) NOT NULL DEFAULT '',
+      state VARCHAR(100) NOT NULL DEFAULT '',
+      pincode VARCHAR(10) NOT NULL DEFAULT '',
+      latitude DOUBLE PRECISION,
+      longitude DOUBLE PRECISION,
+      location_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      location_verified_at TIMESTAMP,
+      pickup_instructions TEXT NOT NULL DEFAULT '',
+      local_rider_pickup_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      customer_pickup_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      shiprocket_pickup_location_id VARCHAR(100) NOT NULL DEFAULT '',
+      shiprocket_pickup_location_name VARCHAR(120) NOT NULL DEFAULT '',
+      shiprocket_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      default_weight_kg NUMERIC(8,3) NOT NULL DEFAULT 0.5,
+      default_length_cm NUMERIC(8,2) NOT NULL DEFAULT 15,
+      default_breadth_cm NUMERIC(8,2) NOT NULL DEFAULT 15,
+      default_height_cm NUMERIC(8,2) NOT NULL DEFAULT 10,
+      return_address TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      UNIQUE (pmid, warehouse_code)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_warehouses_primary
+      ON dbo.commerza_warehouses (pmid) WHERE is_primary = TRUE AND is_active = TRUE;
+    CREATE INDEX IF NOT EXISTS ix_commerza_warehouses_shop_active
+      ON dbo.commerza_warehouses (pmid, is_active, is_primary);
+    ALTER TABLE dbo.commerza_warehouses
+      ADD COLUMN IF NOT EXISTS location_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS location_verified_at TIMESTAMP;
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_order_routing (
+      order_id INTEGER PRIMARY KEY REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+      routing_mode VARCHAR(30) NOT NULL,
+      franchise_id BIGINT,
+      warehouse_id INTEGER,
+      routing_status VARCHAR(40) NOT NULL,
+      routed_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      reviewed_by BIGINT,
+      reviewed_at TIMESTAMP,
+      review_note TEXT NOT NULL DEFAULT '',
+      sent_to_shop_at TIMESTAMP,
+      shop_responded_at TIMESTAMP,
+      sla_due_at TIMESTAMP,
+      escalated_at TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_franchise_status
+      ON dbo.commerza_order_routing (franchise_id, routing_status, sla_due_at);
+    CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_status
+      ON dbo.commerza_order_routing (routing_status, sla_due_at);
+
+    CREATE TABLE IF NOT EXISTS dbo.commerza_order_routing_events (
+      id SERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
+      actor_type VARCHAR(30) NOT NULL,
+      actor_id BIGINT,
+      action VARCHAR(50) NOT NULL,
+      from_status VARCHAR(40),
+      to_status VARCHAR(40) NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_events_order
+      ON dbo.commerza_order_routing_events (order_id, created_at, id);
+
+    ALTER TABLE dbo.commerza_orders
+      ADD COLUMN IF NOT EXISTS warehouse_id INTEGER,
+      ADD COLUMN IF NOT EXISTS warehouse_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+      ADD COLUMN IF NOT EXISTS original_delivery_method VARCHAR(30) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS distance_source VARCHAR(40) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS local_radius_km NUMERIC(8,2),
+      ADD COLUMN IF NOT EXISTS included_distance_km NUMERIC(8,2),
+      ADD COLUMN IF NOT EXISTS local_base_fee NUMERIC(10,2),
+      ADD COLUMN IF NOT EXISTS local_per_km_fee NUMERIC(10,2),
+      ADD COLUMN IF NOT EXISTS chargeable_extra_km INTEGER,
+      ADD COLUMN IF NOT EXISTS shiprocket_quote_id VARCHAR(100),
+      ADD COLUMN IF NOT EXISTS shiprocket_courier_id VARCHAR(100),
+      ADD COLUMN IF NOT EXISTS shiprocket_courier_name VARCHAR(120) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS shiprocket_quote_amount NUMERIC(10,2),
+      ADD COLUMN IF NOT EXISTS shiprocket_quote_expires_at TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS delivery_method_changed_by VARCHAR(80) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS delivery_method_changed_at TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS delivery_method_change_reason TEXT NOT NULL DEFAULT '';
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_shipments (
       id SERIAL PRIMARY KEY,
@@ -255,6 +352,11 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS delivered_emailed_at TIMESTAMP;
     ALTER TABLE dbo.commerza_shop_delivery_settings
       ADD COLUMN IF NOT EXISTS per_km_fee NUMERIC(10,2) NOT NULL DEFAULT 10;
+    ALTER TABLE dbo.commerza_shop_delivery_settings
+      ADD COLUMN IF NOT EXISTS included_distance_km NUMERIC(8,2) NOT NULL DEFAULT 2;
+    ALTER TABLE dbo.commerza_shop_delivery_settings
+      ALTER COLUMN local_fee SET DEFAULT 20,
+      ALTER COLUMN per_km_fee SET DEFAULT 30;
     ALTER TABLE dbo.product_category
       ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
     ALTER TABLE dbo.product_subcategory

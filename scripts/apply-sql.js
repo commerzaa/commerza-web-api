@@ -22,7 +22,8 @@ const env = (k) => process.env[P + k];
   const sql = fs.readFileSync(path.resolve(file), 'utf8');
   const client = new Client({
     host: env('HOST'), port: Number(env('PORT') || 5432), database: env('DB'), user: env('USER'), password: env('PASSWORD'),
-    ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    // Same SSL settings as the app (src/config): verify the server against PG_SSL_CA_PATH.
+    ssl: require('../src/config').pg.ssl,
   });
   client.on('notice', (n) => console.log(`${n.severity}: ${n.message}`));
   await client.connect();
