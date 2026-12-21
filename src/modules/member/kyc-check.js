@@ -60,7 +60,14 @@ const outCol = (rows, name) => { const f = Array.isArray(rows) ? rows[0] : rows;
 const jstr = (v) => (v === undefined || v === null ? '' : (typeof v === 'object' ? JSON.stringify(v) : String(v)));
 /** Path.GetExtension */
 const getExt = (p) => { if (p === undefined || p === null) return null; const b = String(p).split(/[\\/]/).pop(); const i = b.lastIndexOf('.'); return i < 0 || i === b.length - 1 ? '' : b.substring(i); };
-const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp'];
+const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp', '.webp'];
+const kycImageUrl = (value) => {
+  const image = str(value).trim().replace(/\\/g, '/');
+  if (/^(?:https?:\/\/|data:image\/)/i.test(image)) return image;
+  if (image.startsWith('/')) return image;
+  if (/^(?:uploads|KYC_Images)\//i.test(image)) return '/' + image;
+  return '/KYC_Images/' + image;
+};
 const urlPath = (req) => req.originalUrl.split('?')[0];
 /** SqlQuery<T>().FirstOrDefault(): the mapped row, or null when the proc returned no data columns (OUT-only row) */
 function firstMapped(row, props) {
@@ -197,29 +204,29 @@ router.all(['/member/KYCCheck/Index{/:id}', '/member/referral/kyc{/:id}'], auth,
       if (ObjKycDetatls.PHOTOIMAGE !== null) fromTxt(ObjKycDetatls.PHOTOIMAGE, 'IdProofPhoto');
     }
     if (IMG_EXT.includes(ExtIdProoPhoto)) {
-      if (ObjKycDetatls.PHOTOIMAGE !== null) ViewBag.IdProofPhoto = '/KYC_Images/' + ObjKycDetatls.PHOTOIMAGE;
+      if (ObjKycDetatls.PHOTOIMAGE !== null) ViewBag.IdProofPhoto = kycImageUrl(ObjKycDetatls.PHOTOIMAGE);
     }
     if (ExtfruntImg === '.txt' || ExtBackPhoto === '.txt') {
       if (ObjKycDetatls.FRUNTIMG !== null && ExtfruntImg === '.txt') fromTxt(ObjKycDetatls.FRUNTIMG, 'FRUNTIMG');
       if (ObjKycDetatls.BACKIMG !== null && ExtBackPhoto === '.txt') fromTxt(ObjKycDetatls.BACKIMG, 'BACKIMG');
     }
     if (IMG_EXT.includes(ExtfruntImg)) {
-      if (ObjKycDetatls.FRUNTIMG !== null) ViewBag.FRUNTIMG = '/KYC_Images/' + ObjKycDetatls.FRUNTIMG;
+      if (ObjKycDetatls.FRUNTIMG !== null) ViewBag.FRUNTIMG = kycImageUrl(ObjKycDetatls.FRUNTIMG);
     }
     if (IMG_EXT.includes(ExtBackPhoto)) {
-      if (ObjKycDetatls.BACKIMG !== null) ViewBag.BACKIMG = '/KYC_Images/' + ObjKycDetatls.BACKIMG;
+      if (ObjKycDetatls.BACKIMG !== null) ViewBag.BACKIMG = kycImageUrl(ObjKycDetatls.BACKIMG);
     }
     if (ExtPanCardImg === '.txt') {
       if (ObjKycDetatls.PANCARDIMG !== null) fromTxt(ObjKycDetatls.PANCARDIMG, 'PANCARDIMG');
     }
     if (IMG_EXT.includes(ExtPanCardImg)) {
-      if (ObjKycDetatls.PANCARDIMG !== null) ViewBag.PANCARDIMG = '/KYC_Images/' + ObjKycDetatls.PANCARDIMG;
+      if (ObjKycDetatls.PANCARDIMG !== null) ViewBag.PANCARDIMG = kycImageUrl(ObjKycDetatls.PANCARDIMG);
     }
     if (ExtBankImg === '.txt') {
       if (ObjKycDetatls.BANKIMG !== null) fromTxt(ObjKycDetatls.BANKIMG, 'BANKIMG');
     }
     if (IMG_EXT.includes(ExtBankImg)) {
-      if (ObjKycDetatls.BANKIMG !== null) ViewBag.BANKIMG = '/KYC_Images/' + ObjKycDetatls.BANKIMG;
+      if (ObjKycDetatls.BANKIMG !== null) ViewBag.BANKIMG = kycImageUrl(ObjKycDetatls.BANKIMG);
     }
   }
 

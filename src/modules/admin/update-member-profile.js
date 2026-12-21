@@ -21,7 +21,7 @@ const KYC_PROPS = ['REGNO', 'PID', 'IDFRUNTBACKIMG', 'PCID', 'BID', 'PHOTOTITLE'
   'IFSCCODE', 'BANKNAME', 'BANKIMG', 'BRANCHNAME', 'PHOTOSTATUS', 'IDFRUNTIMGSTATUS', 'PANSTATUS', 'BANKSTATUS', 'ALLSTATUS', 'PHOTOREMARK',
   'IDFRUNTIMGREMARK', 'PANREMARK', 'BANKREMARK', 'PHOTOAPPROVEDATE', 'IDFRUNTIMGAPPROVEDDATE', 'PANAPPROVEDDATE', 'BANKAPPROVEDDATE', 'KYCMODE'];
 
-const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp'];
+const IMG_EXT = ['.jpg', '.png', '.gif', '.jpeg', '.bmp', '.webp'];
 
 /** System.IO.Path.GetExtension */
 function getExtension(p) {
@@ -67,7 +67,13 @@ router.all([`/admin/${C}/Index{/:id}`, `/admin/${C}`, '/admin/V4Admin/Update-Mem
   ViewBag.Bank = await kyctitle(4);
   const kr = await db.procOne(DB, 'USP_MEMBERKYC_STATUSIMG', { MODE: 7, REGNO: Regno });
   const KYC_Details = kr ? mapRow(kr, KYC_PROPS) : null;
-  const urlOf = (f) => nz(Memberurls) + '/KYC_Images/' + f;
+  const urlOf = (f) => {
+    const image = nz(f).trim().replace(/\\/g, '/');
+    if (/^(?:https?:\/\/|data:image\/)/i.test(image)) return image;
+    if (image.startsWith('/')) return image;
+    if (/^(?:uploads|KYC_Images)\//i.test(image)) return '/' + image;
+    return nz(Memberurls).replace(/\/$/, '') + '/KYC_Images/' + image;
+  };
   if (KYC_Details !== null) {
     const ExtIdProoPhoto = getExtension(KYC_Details.PHOTOIMAGE);
     const ExtfruntImg = getExtension(KYC_Details.FRUNTIMG);
