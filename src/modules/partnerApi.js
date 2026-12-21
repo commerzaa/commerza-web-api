@@ -653,13 +653,14 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
   }
 
   const mailer = require('../lib/mailer');
-  const otp = showDevOtp() ? '1234' : String(crypto.randomInt(100000, 1000000));
+  const devOtpMode = showDevOtp();
+  const otp = devOtpMode ? '1234' : String(crypto.randomInt(100000, 1000000));
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
   storeActivationOtp(loginId, otp); // valid for this member only
 
   // Sent from the Gmail account in .env (src/lib/mailer.js)
   let emailSent = false;
-  if (mailer.isConfigured()) {
+  if (!devOtpMode && mailer.isConfigured()) {
     try {
       await mailer.sendOtpEmail({ to: targetEmail, otp, name: [m.fname, m.lname].filter(Boolean).join(' ') || loginId, purpose: 'verify', validMinutes: 10 });
       emailSent = true;
@@ -668,7 +669,7 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     }
   }
 
-  if (!emailSent && !showDevOtp()) {
+  if (!emailSent && !devOtpMode) {
     activationOtpStore.delete(loginId.toLowerCase());
     return res.status(503).json({ status: 'false', message: 'The OTP email could not be sent. Please try again in a few minutes.' });
   }
@@ -678,7 +679,7 @@ router.post('/api/partner/send-activation-otp', authLimiter, asyncHandler(async 
     email: targetEmail,
     emailSent,
     message: emailSent ? `Email OTP sent to ${targetEmail}.` : 'Email could not be sent. Use the test OTP shown here.',
-    ...(showDevOtp() ? { devOtp: otp } : {}),
+    ...(devOtpMode ? { devOtp: otp } : {}),
   });
 }));
 
