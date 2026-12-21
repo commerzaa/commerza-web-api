@@ -365,11 +365,56 @@ router.all(`/admin/${C}/DeactivateGoogleAuthenticator{/:id}`, adminAuth, asyncHa
 // auth (PORT-NOTE/security: legacy returns the member's DECRYPTED password - kept)
 router.all(`/admin/${C}/GetMemberDetail{/:id}`, adminAuth, asyncHandler(async (req, res) => {
   const regno = reqInt(req.p.regno, 'regno', 'System.Double');
-  const row = await db.procOne(DB, 'usp_GetMemberDetails', { regno });
-  if (!row) nullRef(); // AllMemberDetailsReturns.Password on null
-  const AllMemberDetailsReturns = mapRow(row, MEMBERDETAILS_PROPS);
-  AllMemberDetailsReturns.Password = await UtilityClass.Decryptword(AllMemberDetailsReturns.Password);
-  return res.json(AllMemberDetailsReturns);
+  const member = await db.queryOne(DB, `
+    SELECT m.regno, m.loginid, m.username, convert_from(l.password, 'UTF8') AS password
+    FROM dbo.member_master m
+    LEFT JOIN dbo.member_login l ON l.regno = m.regno
+    WHERE m.regno = @regno LIMIT 1`, { regno });
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member not found' });
+
+  const partnerRows = await db.query('shopping', `
+    SELECT pl.plid, pl.pmid, pl.loginid, pl.password,
+           COALESCE(NULLIF(b.business_type, ''), 'Partner') AS business_type
+    FROM dbo.portal_login pl
+    LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+    WHERE b.member_regno = @regno OR lower(pl.loginid) IN (lower(@loginid), lower(@username))
+    ORDER BY pl.plid`, { regno, loginid: member.loginid || '', username: member.username || '' });
+
+  return res.json({
+    regno: Number(member.regno),
+    loginId: member.loginid || member.username || '',
+    memberPassword: member.password ? await UtilityClass.Decryptword(member.password) : '',
+    partners: await Promise.all(partnerRows.map(async (partner) => ({
+      plid: Number(partner.plid),
+      pmid: Number(partner.pmid),
+      loginId: partner.loginid || '',
+      businessType: partner.business_type || 'Partner',
+      password: partner.password ? await UtilityClass.Decryptword(partner.password) : '',
+    }))),
+  });
+}));
+
+// Change one linked partner-shop password from the All Members list.
+router.post(`/admin/${C}/ChangePartnerPassword`, adminAuth, asyncHandler(async (req, res) => {
+  const regno = reqInt(req.p.regno, 'regno');
+  const plid = reqInt(req.p.plid, 'plid');
+  const newPassword = str(req.p.newPassword).trim();
+  if (newPassword.length < 6 || newPassword.length > 64) {
+    return res.status(400).json({ status: 'false', message: 'Partner password must contain 6 to 64 characters.' });
+  }
+  const member = await db.queryOne(DB, 'SELECT loginid, username FROM dbo.member_master WHERE regno=@regno LIMIT 1', { regno });
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  const partner = await db.queryOne('shopping', `
+    SELECT pl.plid, pl.loginid
+    FROM dbo.portal_login pl
+    LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+    WHERE pl.plid=@plid
+      AND (b.member_regno=@regno OR lower(pl.loginid) IN (lower(@loginid), lower(@username)))
+    LIMIT 1`, { plid, regno, loginid: member.loginid || '', username: member.username || '' });
+  if (!partner) return res.status(404).json({ status: 'false', message: 'Linked partner account not found' });
+  const encrypted = await UtilityClass.Encryptword(newPassword);
+  await db.exec('shopping', 'UPDATE dbo.portal_login SET password=@password WHERE plid=@plid', { password: encrypted || newPassword, plid });
+  return res.json({ status: 'true', message: `Partner password updated for ${partner.loginid}` });
 }));
 
 // ---------------------------------------------------------------- [SessionExpireCheck] JsonResult UpdateStatus(Int32 regno, string mode, string remark)
