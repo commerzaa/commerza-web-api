@@ -38,6 +38,7 @@ const companyInvoice = require('../lib/companyInvoice');
 const { DEFAULT_PACKAGE_HSN, DEFAULT_PACKAGE_GST_RATE } = require('../lib/packageTax');
 const fval = require('../lib/franchiseValidation');
 const { hashStaffPassword } = require('../lib/staffPassword');
+const { Decryptword } = require('../utils/crypto');
 const { str, checkText, firstError } = require('../lib/validators');
 const {
   findMemberByRegno, evaluateMemberEligibility, hasActivePaidPackage, memberLoginId, findPartnerAccount,
@@ -979,6 +980,19 @@ async function approveTownFranchise(t, row, m, pay, effectiveDays) {
       code = `FRN${regno}${crypto.randomInt(100, 999)}`;
     }
   }
+  const shopLogin = await t.queryOne(
+    `SELECT pl.password
+     FROM dbo.portal_login pl
+     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     WHERE b.member_regno = @regno
+        OR lower(pl.loginid) IN (lower(@loginid), lower(@username))
+     ORDER BY (b.member_regno = @regno) DESC, pl.plid ASC
+     LIMIT 1`,
+    { regno, loginid: m.loginid || '', username: m.username || '' }
+  );
+  // Town Franchise and its owning shop intentionally share the same login password.
+  // portal_login stores the legacy reversible value; the franchise table stores a one-way scrypt hash.
+  const shopPassword = shopLogin?.password ? Decryptword(shopLogin.password) : '';
   const values = {
     code,
     name: row.franchise_branch,
@@ -991,7 +1005,7 @@ async function approveTownFranchise(t, row, m, pay, effectiveDays) {
     facility: `${row.franchise_branch} Town Centre`,
     quick: Boolean(pkg?.quick_delivery_included),
     comm: Number(pkg?.commission_rate || 10),
-    pwHash: hashStaffPassword(crypto.randomBytes(12).toString('hex')),
+    pwHash: hashStaffPassword(shopPassword || crypto.randomBytes(12).toString('hex')),
     regno,
     pkgId: pkg ? Number(pkg.id) : null,
     pkgName: row.package_name,
@@ -1008,6 +1022,7 @@ async function approveTownFranchise(t, row, m, pay, effectiveDays) {
        SET name = @name, status = 'ACTIVE', owner_name = @owner, phone = @phone, email = @email,
            counter_address = @addr, place = @place, pincode = @pin, requested_pincode = @pin,
            facility_name = @facility, quick_delivery_enabled = @quick, commission_rate = @comm,
+           password_hash = @pwHash,
            package_id = @pkgId, package_name = @pkgName, package_amount = @pkgAmt, payment_status = @payStatus,
            approval_status = 'approved', bonus_days = @bonusDays, effective_days = @days, features_json = @features::jsonb,
            reject_reason = '', approved_at = NOW(), starts_at = NOW(),

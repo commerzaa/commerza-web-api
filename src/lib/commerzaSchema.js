@@ -1234,6 +1234,16 @@ async function _runEnsureCommerzaSchema() {
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE dbo.commerza_franchise_shipments
+      ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(100);
+    ALTER TABLE dbo.commerza_franchise_shipments
+      ADD COLUMN IF NOT EXISTS delivery_proof_url TEXT;
+    ALTER TABLE dbo.commerza_franchise_pickups
+      ADD COLUMN IF NOT EXISTS proof_url TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_franchise_shipments_idempotency
+      ON dbo.commerza_franchise_shipments (franchise_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+
     CREATE TABLE IF NOT EXISTS dbo.commerza_franchise_bags (
       id SERIAL PRIMARY KEY,
       bag_code VARCHAR(40) UNIQUE NOT NULL,

@@ -1,13 +1,21 @@
 'use strict';
 const express = require('express');
+const PDFDocument = require('pdfkit');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
+const config = require('../config');
+const storage = require('../lib/storage');
 const db = require('../db');
-const { signToken, auth, requireType } = require('../middleware/auth');
+const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
-const { authLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
+const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
+const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const orderEmails = require('../lib/orderEmails');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 
@@ -17,6 +25,23 @@ const { checkEmailVerifiedToken } = require('./email-otp');
 
 const router = express.Router();
 const DB = 'shopping';
+const proofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, done) => done(null, ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.mimetype)),
+});
+async function saveProof(file, scope) {
+  if (!file) throw Object.assign(new Error('Select a JPG, PNG, WEBP or PDF proof file'), { status: 400 });
+  const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf' }[file.mimetype];
+  if (!ext) throw Object.assign(new Error('Proof must be a JPG, PNG, WEBP or PDF'), { status: 400 });
+  const name = `${Date.now()}-${crypto.randomBytes(10).toString('hex')}${ext}`;
+  const relative = path.join('franchise-proofs', scope, name);
+  const target = path.join(config.uploadDir, relative);
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  await fs.promises.writeFile(target, file.buffer);
+  await storage.putFile(target).catch((error) => console.error('[franchise-proof] storage upload failed:', error.message));
+  return `/uploads/${relative.replace(/\\/g, '/')}`;
+}
 
 /**
  * A token stays valid for days, so check on every request that the franchise is still
@@ -428,27 +453,69 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
 
   const check = verifyStaffPassword(fr.password_hash, password);
   if (!check.valid) {
-    return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
+    // Package-approved Town Franchises share their owning shop's password. This fallback also
+    // synchronizes older franchises that were initially created with an unreachable random password.
+    const shopLogin = fr.member_regno ? await db.queryOne(DB, `
+      SELECT pl.password
+      FROM dbo.portal_login pl
+      LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+      WHERE b.member_regno = @regno
+      ORDER BY pl.plid ASC LIMIT 1`, { regno: Number(fr.member_regno) }) : null;
+    const shopCheck = shopLogin ? verifyStaffPassword(shopLogin.password, password) : { valid: false };
+    if (!shopCheck.valid) {
+      return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
+    }
+    await db.exec(DB, 'UPDATE dbo.commerza_franchises SET password_hash = @hash, updated_at = NOW() WHERE id = @id', {
+      hash: hashStaffPassword(password), id: fr.id,
+    });
   }
 
   // used by Email Ads to find recently active franchises
   await db.exec(DB, 'UPDATE dbo.commerza_franchises SET last_login_at = NOW() WHERE id = @id', { id: fr.id })
     .catch((e) => console.error('[franchise] could not record login time:', e.message));
 
-  const token = signToken({
+  const tokenPayload = {
     userType: 'franchise',
     franchiseId: fr.id,
     did: fr.id,
     code: fr.code,
     name: fr.name,
     email: fr.email || '',
+  };
+  const authSession = await createSession({
+    userType: 'franchise', subjectId: fr.id, subjectKey: fr.code, payload: tokenPayload,
   });
 
   res.json({
     status: 'true',
-    token,
+    token: authSession.token,
+    refreshToken: authSession.refreshToken,
+    expiresIn: authSession.expiresIn,
     franchise: sanitizeFranchise(fr),
   });
+}));
+
+router.post('/api/franchise/refresh', refreshLimiter, asyncHandler(async (req, res) => {
+  const result = await rotateSession(req.body?.refreshToken || '', 'franchise', async (t, row) => {
+    const fid = Number(row.subject_id || 0);
+    const fr = await t.queryOne(
+      `SELECT status, approval_status, expires_at,
+              (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
+       FROM dbo.commerza_franchises WHERE id = @fid`,
+      { fid }
+    );
+    if (!fr || fr.expired || String(fr.status).toUpperCase() !== 'ACTIVE' || String(fr.approval_status).toLowerCase() !== 'approved') {
+      return 'Your franchise account is no longer active.';
+    }
+    return null;
+  });
+  if (result.error) return res.status(401).json({ status: 'false', message: result.error, code: 'REFRESH_INVALID' });
+  res.json({ status: 'true', token: result.token, refreshToken: result.refreshToken, expiresIn: result.expiresIn });
+}));
+
+router.post('/api/franchise/logout', ...guard, asyncHandler(async (req, res) => {
+  await revokeSession(req.user?.sid);
+  res.json({ status: 'true', message: 'Signed out' });
 }));
 
 // ---- Forgot password (email OTP) ----
@@ -908,6 +975,8 @@ router.get('/api/franchise/shipments', ...guard, asyncHandler(async (req, res) =
   const fid = Number(req.user.franchiseId);
   const q = String(req.query.q || '').trim();
   const status = String(req.query.status || '').trim();
+  const page = Math.max(1, Math.min(100000, parseInt(req.query.page, 10) || 1));
+  const limit = Math.max(10, Math.min(100, parseInt(req.query.limit, 10) || 25));
 
   const conds = ['s.franchise_id = @fid'];
   const params = { fid };
@@ -925,23 +994,55 @@ router.get('/api/franchise/shipments', ...guard, asyncHandler(async (req, res) =
     params.q = `%${q}%`;
   }
 
-  const shipments = await db.query(
+  params.limit = limit;
+  params.offset = (page - 1) * limit;
+  const [shipments, total] = await Promise.all([db.query(
     DB,
     `SELECT s.*, a.name AS agent_name
      FROM dbo.commerza_franchise_shipments s
      LEFT JOIN dbo.commerza_franchise_agents a ON a.id = s.agent_id
      WHERE ${conds.join(' AND ')}
      ORDER BY s.created_at DESC
-     LIMIT 200`,
+     LIMIT @limit OFFSET @offset`,
     params
-  );
-  res.json({ status: 'true', shipments });
+  ), db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_franchise_shipments s WHERE ${conds.join(' AND ')}`, params)]);
+  res.json({ status: 'true', shipments, pagination: { page, limit, total, pages: Math.max(1, Math.ceil(Number(total || 0) / limit)) } });
+}));
+
+router.post('/api/franchise/bookings/quote', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const b = req.body || {};
+  const actualKg = Number(b.actualWeightKg);
+  const len = Number(b.lengthCm || 0), br = Number(b.breadthCm || 0), ht = Number(b.heightCm || 0);
+  const err = firstError([
+    checkPin(b.senderPincode, 'Sender pincode'), checkPin(b.receiverPincode, 'Receiver pincode'),
+    checkNumber(actualKg, 'Actual weight (kg)', { required: true, min: 0.1, max: 100 }),
+    checkNumber(len, 'Length (cm)', { required: false, min: 0, max: 300 }),
+    checkNumber(br, 'Breadth (cm)', { required: false, min: 0, max: 300 }),
+    checkNumber(ht, 'Height (cm)', { required: false, min: 0, max: 300 }),
+  ]);
+  if (err) return bad(res, err);
+  const fr = await db.queryOne(DB, 'SELECT commission_rate FROM dbo.commerza_franchises WHERE id = @fid', { fid });
+  const volumetricWeightKg = len && br && ht ? Number(((len * br * ht) / 5000).toFixed(3)) : 0;
+  const chargeableWeightKg = Math.max(actualKg, volumetricWeightKg);
+  const paymentMode = String(b.paymentMode || 'prepaid').toLowerCase() === 'cod' ? 'cod' : 'prepaid';
+  const freightAmount = Number((Math.max(50, chargeableWeightKg * 60) + (paymentMode === 'cod' ? 25 : 0)).toFixed(2));
+  const commissionAmount = Number((freightAmount * Number(fr?.commission_rate || 10) / 100).toFixed(2));
+  const edd = new Date(); edd.setDate(edd.getDate() + 3);
+  res.json({ status: 'true', serviceable: true, quote: { actualWeightKg: actualKg, volumetricWeightKg, chargeableWeightKg, freightAmount, commissionAmount, edd: edd.toISOString().slice(0, 10) } });
 }));
 
 router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const fid = Number(req.user.franchiseId);
   const b = req.body || {};
+  const idempotencyKey = str(req.get('Idempotency-Key'));
+  if (idempotencyKey && !/^[A-Za-z0-9._:-]{8,100}$/.test(idempotencyKey)) return bad(res, 'Invalid Idempotency-Key');
+  if (idempotencyKey) {
+    const existing = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_shipments WHERE franchise_id = @fid AND idempotency_key = @key', { fid, key: idempotencyKey });
+    if (existing) return res.json({ status: 'true', shipment: existing, message: `Booking already created (${existing.awb})`, idempotent: true });
+  }
 
   const fr = await db.queryOne(DB, 'SELECT pincode, commission_rate FROM dbo.commerza_franchises WHERE id = @fid', { fid });
 
@@ -1002,11 +1103,11 @@ router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) =
     `INSERT INTO dbo.commerza_franchise_shipments
       (awb, franchise_id, booking_source, payment_mode, sender_json, receiver_json, origin_pincode, dest_pincode,
        pieces, actual_weight_kg, volumetric_weight_kg, chargeable_weight_kg, declared_value, contents, order_ref,
-       is_fragile, freight_amount, cod_amount, paid_by, amount_collected, payment_ref, status, edd, commission_amount)
+       is_fragile, freight_amount, cod_amount, paid_by, amount_collected, payment_ref, status, edd, commission_amount, idempotency_key)
      VALUES
       (@awb, @fid, @bookingSource, @paymentMode, @sender::jsonb, @receiver::jsonb, @originPin, @destPin,
        @pieces, @actualKg, @volKg, @chargeableKg, @declaredValue, @contents, @orderRef,
-       @fragile, @freight, @codAmount, @paidBy, @collected, @payRef, 'booked', @edd, @commission)
+       @fragile, @freight, @codAmount, @paidBy, @collected, @payRef, 'booked', @edd, @commission, @idempotencyKey)
      RETURNING *`,
     {
       awb,
@@ -1032,6 +1133,7 @@ router.post('/api/franchise/bookings', ...guard, asyncHandler(async (req, res) =
       payRef: String(b.paymentRef || ''),
       edd: eddDate.toISOString().slice(0, 10),
       commission: commissionAmount,
+      idempotencyKey: idempotencyKey || null,
     }
   );
 
@@ -1097,6 +1199,17 @@ router.post('/api/franchise/shipments/:id/cod-collected', ...guard, asyncHandler
   );
   if (!updated) return bad(res, 'Only a delivered COD shipment whose cash is still with the agent can be marked as received');
   res.json({ status: 'true', message: `₹${updated.cod_amount} received from the agent for ${updated.awb}`, shipment: updated });
+}));
+
+router.post('/api/franchise/shipments/:id/proof', ...guard, proofUpload.single('proof'), asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId), id = posId(req.params.id) || 0;
+  const shipment = await db.queryOne(DB, 'SELECT id, awb, status FROM dbo.commerza_franchise_shipments WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!shipment) return res.status(404).json({ status: 'false', message: 'Shipment not found' });
+  if (!['out_for_delivery', 'delivered', 'ndr'].includes(shipment.status)) return bad(res, 'Delivery proof can only be added during or after a delivery attempt');
+  const url = await saveProof(req.file, `shipments/${id}`);
+  await db.exec(DB, 'UPDATE dbo.commerza_franchise_shipments SET delivery_proof_url = @url, updated_at = NOW() WHERE id = @id AND franchise_id = @fid', { id, fid, url });
+  res.status(201).json({ status: 'true', message: `Proof saved for ${shipment.awb}`, proofUrl: url });
 }));
 
 // ---- Pickups ----
@@ -1245,6 +1358,17 @@ router.post('/api/franchise/pickups/:id/action', ...guard, asyncHandler(async (r
   res.json({ status: 'true', message: `Pickup ${updated.pickup_code} is now ${nextStatus}`, pickup: updated });
 }));
 
+router.post('/api/franchise/pickups/:id/proof', ...guard, proofUpload.single('proof'), asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId), id = posId(req.params.id) || 0;
+  const pickup = await db.queryOne(DB, 'SELECT id, pickup_code, status FROM dbo.commerza_franchise_pickups WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!pickup) return res.status(404).json({ status: 'false', message: 'Pickup not found' });
+  if (!['IN_PROGRESS', 'COMPLETED'].includes(pickup.status)) return bad(res, 'Pickup proof can only be added after the pickup starts');
+  const url = await saveProof(req.file, `pickups/${id}`);
+  await db.exec(DB, 'UPDATE dbo.commerza_franchise_pickups SET proof_url = @url, updated_at = NOW() WHERE id = @id AND franchise_id = @fid', { id, fid, url });
+  res.status(201).json({ status: 'true', message: `Proof saved for ${pickup.pickup_code}`, proofUrl: url });
+}));
+
 // ---- Bags & Manifests ----
 /** OPEN (add/remove parcels) -> SEALED (seal no.) -> DISPATCHED (vehicle) -> RECEIVED. */
 const BAG_FLOW = { OPEN: ['SEALED'], SEALED: ['OPEN', 'DISPATCHED'], DISPATCHED: ['RECEIVED'], RECEIVED: [] };
@@ -1290,6 +1414,45 @@ router.get('/api/franchise/bags/:id', ...guard, asyncHandler(async (req, res) =>
     { id: bag.id }
   );
   res.json({ status: 'true', bag, items });
+}));
+
+router.get('/api/franchise/bags/:id/manifest', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const id = posId(req.params.id) || 0;
+  const bag = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_bags WHERE id = @id AND franchise_id = @fid', { id, fid });
+  if (!bag) return res.status(404).json({ status: 'false', message: 'Bag not found' });
+  const items = await db.query(
+    DB,
+    `SELECT s.awb, s.status, s.origin_pincode, s.dest_pincode, s.pieces,
+            s.chargeable_weight_kg, s.receiver_json
+     FROM dbo.commerza_franchise_bag_items bi
+     JOIN dbo.commerza_franchise_shipments s ON s.id = bi.shipment_id
+     WHERE bi.bag_id = @id ORDER BY bi.id`,
+    { id }
+  );
+  const safeCode = String(bag.bag_code || `bag-${id}`).replace(/[^A-Za-z0-9_-]/g, '-');
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="manifest-${safeCode}.pdf"`);
+  const pdf = new PDFDocument({ margin: 42, size: 'A4' });
+  pdf.on('error', (error) => { if (!res.headersSent) res.status(500).end(); else res.destroy(error); });
+  pdf.pipe(res);
+  pdf.fontSize(20).text('Commerzaa Franchise Manifest');
+  pdf.moveDown(0.5).fontSize(11);
+  pdf.text(`Bag: ${bag.bag_code}`);
+  pdf.text(`Direction: ${bag.direction || '-'}`);
+  pdf.text(`Route: ${bag.origin_pincode || '-'} to ${bag.dest_pincode || '-'}`);
+  pdf.text(`Status: ${bag.status}   Seal: ${bag.seal_no || '-'}   Vehicle: ${bag.vehicle_no || '-'}`);
+  pdf.text(`Generated: ${new Date().toISOString()}`);
+  pdf.moveDown().fontSize(12).text(`Parcels (${items.length})`, { underline: true });
+  items.forEach((item, index) => {
+    const receiver = typeof item.receiver_json === 'string' ? JSON.parse(item.receiver_json) : (item.receiver_json || {});
+    pdf.moveDown(0.45).fontSize(10).text(`${index + 1}. ${item.awb} | ${item.origin_pincode || '-'} -> ${item.dest_pincode || '-'} | ${item.pieces} pc | ${item.chargeable_weight_kg} kg`);
+    pdf.fontSize(9).fillColor('#555555').text(`   Receiver: ${receiver.name || '-'} ${receiver.phone ? `| ${receiver.phone}` : ''}`).fillColor('#000000');
+    if (pdf.y > 740) pdf.addPage();
+  });
+  pdf.moveDown(2).fontSize(10).text('Handover by: ____________________    Received by: ____________________');
+  pdf.end();
 }));
 
 router.post('/api/franchise/bags', ...guard, asyncHandler(async (req, res) => {

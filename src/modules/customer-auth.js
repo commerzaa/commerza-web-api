@@ -137,6 +137,24 @@ const limiter = () => (_req, _res, next) => next();
 const sendLimiter = limiter(10);
 const verifyLimiter = limiter(20);
 
+// Public signup helper. Only return the display name needed to confirm the
+// intended sponsor; do not expose private member data on the storefront.
+router.post('/api/CustomerSponsorLookup', verifyLimiter, asyncHandler(async (req, res) => {
+  const sponsorId = str(req.p.SponsorId || req.p.ReferralCode);
+  if (!/^[a-zA-Z0-9_-]{3,30}$/.test(sponsorId)) {
+    return res.json({ valid: false, message: 'Enter a valid Sponsor ID.' });
+  }
+
+  const rows = await db.proc('affiliate', 'usp_scalerdata', { Mode: 3, Identity: sponsorId });
+  const sponsor = rows && rows[0];
+  if (!sponsor) return res.json({ valid: false, message: 'Sponsor ID not found.' });
+
+  const firstName = str(sponsor.fname ?? sponsor.FNAME);
+  const lastName = str(sponsor.lname ?? sponsor.LNAME);
+  const name = `${firstName} ${lastName}`.trim() || sponsorId;
+  return res.json({ valid: true, sponsorId, name });
+}));
+
 /** Random numeric code of `length` digits that does not start with 0 and is unused in `column`. */
 async function uniqueNumber(t, column, length) {
   for (let i = 0; i < 20; i++) {
