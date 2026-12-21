@@ -119,7 +119,7 @@ async function sendEmailOtpFor(rawEmail, rawPurpose, { name = '', ip = '' } = {}
       and created_at > NOW() - make_interval(secs => @secs) limit 1`, { email, purpose, secs: RESEND_SECONDS });
   if (recent) return { ok: false, statusCode: 200, message: `Please wait ${RESEND_SECONDS} seconds before requesting another code.` };
 
-  const otp = String(crypto.randomInt(100000, 1000000));
+  const otp = (DEV && process.env.SHOW_DEV_OTP === 'true') ? '1234' : String(crypto.randomInt(100000, 1000000));
   await db.tx(DB, async (t) => {
     await t.exec('update dbo.commerza_email_otps set used_at = NOW() where email = @email and purpose = @purpose and used_at is null',
       { email, purpose });
@@ -139,9 +139,17 @@ async function sendEmailOtpFor(rawEmail, rawPurpose, { name = '', ip = '' } = {}
     try {
       await mailer.sendOtpEmail({ to: email, otp, name: str(name), purpose, validMinutes: VALID_MINUTES });
       out.emailed = true;
+      if (DEV && process.env.SHOW_DEV_OTP === 'true') {
+        out.Otp = otp;
+      }
     } catch (e) {
       console.error('[email-otp] send failed:', e.message);
-      return { ok: false, statusCode: 502, message: 'We could not send the email right now. Please try again in a minute.' };
+      if (DEV && process.env.SHOW_DEV_OTP === 'true') {
+        out.Otp = otp;
+        out.message = `Email could not be sent. Use dev OTP: ${otp}`;
+      } else {
+        return { ok: false, statusCode: 502, message: 'We could not send the email right now. Please try again in a minute.' };
+      }
     }
   } else if (DEV) {
     console.log(`[email-otp] Gmail not configured. OTP for ${email} (${purpose}): ${otp}`);
@@ -161,7 +169,8 @@ async function verifyEmailOtpFor(rawEmail, rawOtp, rawPurpose = 'verify') {
   const otp = str(rawOtp);
   if (!isEmail(email)) return { ok: false, message: 'Please enter a valid email address.' };
   if (!PURPOSES.includes(purpose)) return { ok: false, message: `Purpose must be one of: ${PURPOSES.join(', ')}.` };
-  if (!/^\d{6}$/.test(otp)) return { ok: false, message: 'Please enter the 6-digit code.' };
+  const devOtp1234 = DEV && process.env.SHOW_DEV_OTP === 'true' && otp === '1234';
+  if (!devOtp1234 && !/^\d{6}$/.test(otp)) return { ok: false, message: 'Please enter the 6-digit code.' };
   await ensureTable();
 
   const row = await db.queryOne(DB, `select id, otp_hash, attempts from dbo.commerza_email_otps
