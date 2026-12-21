@@ -81,7 +81,6 @@ const CASHBACK_SCHEMA_REQUIRED = Object.freeze({
     'admin_charge', 'tds_amount', 'self_net', 'generation_pool', 'direct_pool',
     'direct_net', 'direct_member_regno', 'direct_member_loginid',
     'unallocated_admin_pool', 'purchase_pool', 'repurchase_pool', 'admin_pool',
-    'deducted_wallet', 'deducted_account',
   ],
 });
 
@@ -98,6 +97,34 @@ async function missingCashbackSchemaColumns() {
   return tables.flatMap((table) => CASHBACK_SCHEMA_REQUIRED[table]
     .filter((column) => !existing.has(`${table}.${column}`))
     .map((column) => `${table}.${column}`));
+}
+
+let deductedColsReady = null;
+async function hasDeductedWalletColumns() {
+  if (deductedColsReady !== null) return deductedColsReady;
+  try {
+    const rows = await db.query(
+      DB,
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'dbo' AND table_name = 'commerza_qr_cashback_requests'
+         AND column_name IN ('deducted_wallet', 'deducted_account')`
+    );
+    if (rows.length === 2) {
+      deductedColsReady = true;
+      return true;
+    }
+    await db.query(
+      DB,
+      `ALTER TABLE dbo.commerza_qr_cashback_requests
+         ADD COLUMN IF NOT EXISTS deducted_wallet VARCHAR(32) NOT NULL DEFAULT '',
+         ADD COLUMN IF NOT EXISTS deducted_account VARCHAR(160) NOT NULL DEFAULT ''`
+    );
+    deductedColsReady = true;
+    return true;
+  } catch {
+    deductedColsReady = false;
+    return false;
+  }
 }
 
 let schemaReady = null;
@@ -1158,6 +1185,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
     memberDeductDone = true;
   }
 
+  const includeDeductedCols = await hasDeductedWalletColumns();
   const ok = await db.tx(DB, async (t) => {
     const locked = await t.queryOne(
       'SELECT id, status FROM dbo.commerza_qr_cashback_requests WHERE id = @id AND pmid = @pmid FOR UPDATE',
@@ -1208,8 +1236,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
            purchase_pool = @purPool,
            repurchase_pool = @repPool,
            admin_pool = @admPool,
-           deducted_wallet = @dedWallet,
-           deducted_account = @dedAccount,
+           ${includeDeductedCols ? 'deducted_wallet = @dedWallet, deducted_account = @dedAccount,' : ''}
            admin_remark = @remark,
            processed_at = NOW()
        WHERE id = @id`,
@@ -1223,8 +1250,7 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
         purPool: split.purchasePool,
         repPool: split.repurchasePool,
         admPool: split.adminPool,
-        dedWallet: deductedWalletLabel,
-        dedAccount: deductedAccountLabel,
+        ...(includeDeductedCols ? { dedWallet: deductedWalletLabel, dedAccount: deductedAccountLabel } : {}),
         remark: remark || `Approved (${deductedAccountLabel || 'Wallet'}) · Self Net ₹${split.selfNet.toFixed(2)} · Gen Pool ${split.generationPool.toFixed(2)}`,
       }
     );
