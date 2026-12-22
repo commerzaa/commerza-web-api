@@ -1021,6 +1021,26 @@ router.get('/api/partner/cashback/qr-requests', ...guard, asyncHandler(async (re
   res.json({ status: 'true', requests });
 }));
 
+router.get('/api/partner/cashback/qr-wallet-balances', ...guard, asyncHandler(async (req, res) => {
+  const pmid = Number(req.user.pmid);
+  const linkedMemberRegno = await memberRegnoForPartner(pmid);
+  const [partnerTopupRaw, partnerIncomeRaw, pendingWithdrawRaw, memberPerfRow] = await Promise.all([
+    db.scalar(DB, "SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2) FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid AND wallet_type = 'topup'", { pmid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(CASE WHEN tx_type = 'credit' THEN amount ELSE -amount END), 0)::numeric(18,2) FROM dbo.commerza_partner_wallet_tx WHERE pmid = @pmid AND COALESCE(wallet_type, 'income') = 'income'", { pmid }),
+    db.scalar(DB, "SELECT COALESCE(SUM(amount), 0)::numeric(18,2) FROM dbo.commerza_partner_withdrawals WHERE pmid = @pmid AND status = 'pending'", { pmid }),
+    linkedMemberRegno > 0
+      ? db.queryOne('affiliate', 'SELECT COALESCE(available_fund, 0) AS topup, COALESCE(availablecommissionwallet, 0) AS income FROM dbo.member_performance WHERE regno = @r LIMIT 1', { r: linkedMemberRegno })
+      : null,
+  ]);
+  const topupBalance = round2(
+    Math.max(0, Number(partnerTopupRaw || 0)) + Math.max(0, Number(memberPerfRow?.topup || 0))
+  );
+  const incomeBalance = round2(
+    Math.max(0, Number(partnerIncomeRaw || 0) - Number(pendingWithdrawRaw || 0)) + Math.max(0, Number(memberPerfRow?.income || 0))
+  );
+  res.json({ status: 'true', topupBalance, incomeBalance, memberLinked: linkedMemberRegno > 0 });
+}));
+
 router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   await ensureCashbackSchema();
   const pmid = Number(req.user.pmid);
@@ -1552,6 +1572,7 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
   await ensureCashbackSchema();
   const shopCode = normalizeShopScanCode(req.body?.shopCode || req.body?.pmid || '');
   const billAmount = Number(req.body?.billAmount || 0);
+  const requestedCashbackAmount = Number(req.body?.cashbackAmount || 0);
   const receiptUrl = String(req.body?.receiptUrl || '').trim();
   const note = String(req.body?.note || '').trim();
   const providedOrderNo = String(req.body?.orderNo || req.body?.orderNumber || '').trim().slice(0, 80);
@@ -1578,7 +1599,7 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
   if (config.receiptUploadFlag === 1 && !receiptUrl) {
     return res.status(400).json({ status: 'false', message: 'Receipt image is mandatory for this shop' });
   }
-  if (config.minPurchaseAmount > 0 && (!Number.isFinite(billAmount) || billAmount < config.minPurchaseAmount)) {
+  if (config.billAmountFlag === 1 && config.minPurchaseAmount > 0 && (!Number.isFinite(billAmount) || billAmount < config.minPurchaseAmount)) {
     return res.status(400).json({
       status: 'false',
       message: `Minimum purchase amount of ₹${config.minPurchaseAmount} is required for cashback at this shop`,
@@ -1652,9 +1673,14 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
     }
   }
 
-  const cpPoints = config.cashbackType === 'P'
-    ? round2((Math.max(0, billAmount) * config.cashbackValue) / 100)
-    : round2(config.cashbackValue);
+  const cpPoints = config.billAmountFlag === 0
+    ? round2(requestedCashbackAmount)
+    : config.cashbackType === 'P'
+      ? round2((Math.max(0, billAmount) * config.cashbackValue) / 100)
+      : round2(config.cashbackValue);
+  if (config.billAmountFlag === 0 && (!Number.isFinite(requestedCashbackAmount) || requestedCashbackAmount <= 0)) {
+    return res.status(400).json({ status: 'false', message: 'Cashback amount is required for this shop' });
+  }
   const split = calculateClusterOfferSplit(cpPoints);
   const orderNo = providedOrderNo || `${Date.now().toString().slice(-7)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
