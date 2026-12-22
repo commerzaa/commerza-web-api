@@ -48,6 +48,7 @@ const {
   ensureBusinessPackageSchema, requestOut, memberRequests,
 } = require('../lib/businessPackages');
 const coupons = require('../lib/packageCoupons');
+const { readBuyerArea, effectiveAreaSql, sameArea, areaLabel } = require('../lib/packageArea');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -136,6 +137,8 @@ function packageOut(p, area) {
     area: p.area_level
       ? {
         level: String(p.area_level),
+        // true: the member picks the state / zone / ... of this level when buying
+        choose: Boolean(p.area_choose),
         state: p.area_state || '',
         zone: p.area_zone || '',
         district: p.area_district || '',
@@ -159,9 +162,36 @@ async function areaPackageHolder(packageId, regno, { pending = true } = {}) {
   return db.queryOne(
     DB,
     `SELECT x.* FROM dbo.commerza_packages p, LATERAL (${AREA_HOLDER_SQL}) x
-     WHERE p.id = @id AND p.area_level IS NOT NULL ${pending ? '' : "AND x.status = 'approved'"} LIMIT 1`,
+     WHERE p.id = @id AND p.area_level IS NOT NULL AND NOT p.area_choose ${pending ? '' : "AND x.status = 'approved'"} LIMIT 1`,
     { id: packageId, regno: Number(regno) || 0 }
   );
+}
+
+/**
+ * Other members who hold `area` (area_level, area_state, ...) in this business type: approved and not expired, or
+ * waiting (paying / pending). Fixed-area packages and areas members chose both count. Same level only: a State
+ * marketer and a Zone marketer in that state do not clash. Returns [{ id, login, name, status, expiresAt, area }].
+ */
+async function areaHoldersFor(businessType, area, regno) {
+  if (!area?.area_level) return [];
+  const rows = await db.query(
+    DB,
+    `SELECT h.id, h.member_login, h.member_name, h.status, h.expires_at, ${effectiveAreaSql('h', 'p')}
+     FROM dbo.commerza_member_package_requests h
+     JOIN dbo.commerza_packages p ON p.id = h.package_id
+     WHERE h.area = 'partner' AND lower(h.business_type) = lower(@type) AND h.member_regno <> @regno
+       AND (h.status IN ('paying', 'pending') OR (h.status = 'approved' AND (h.expires_at IS NULL OR h.expires_at > NOW())))
+       AND COALESCE(h.area_level, p.area_level) = @level`,
+    { type: businessType, regno: Number(regno) || 0, level: area.area_level }
+  );
+  return rows.filter((h) => sameArea(area, h)).map((h) => ({
+    id: Number(h.id),
+    login: h.member_login || '',
+    name: h.member_name || '',
+    status: h.status,
+    expiresAt: h.expires_at || null,
+    area: areaLabel(h),
+  }));
 }
 
 /** regno: the member looking; area packages another member holds are left out (their own stays, for renewal). */
@@ -186,7 +216,7 @@ async function packagesForType(type, regno = 0) {
     DB,
     `SELECT p.*, ${packageOfferProjection('p')} FROM dbo.commerza_packages p
      WHERE p.is_active = true AND lower(p.package_type) = lower(@type)
-       AND NOT (p.area_level IS NOT NULL AND EXISTS (${AREA_HOLDER_SQL}))
+       AND NOT (p.area_level IS NOT NULL AND NOT p.area_choose AND EXISTS (${AREA_HOLDER_SQL}))
      ORDER BY p.sort_order, p.id`,
     { type: type.name, regno: Number(regno) || 0 }
   );
@@ -442,6 +472,33 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   if (type.area === 'partner' && pkg.area_level && await areaPackageHolder(pkg.id, regno)) {
     return conflict(res, `${pkg.name} is already taken by another member. Choose another area.`, { code: 'AREA_TAKEN' });
   }
+
+  // Area packages: the area this request covers. "Member chooses the area" packages: the member's pick (required).
+  // If another member already holds that area, the member is told who; they can pick another area, or continue and
+  // the request goes to admin with an alert (never approved automatically).
+  let chosenArea = null;
+  let areaConflict = null;
+  if (type.area === 'partner' && pkg.area_level) {
+    if (pkg.area_choose) {
+      const pick = readBuyerArea(String(pkg.area_level), b);
+      if (pick.error) return bad(res, pick.error, { code: 'AREA_REQUIRED' });
+      chosenArea = {
+        area_level: pick.level, area_state: pick.state, area_zone: pick.zone,
+        area_district: pick.district, area_taluk: pick.taluk, area_pincodes: pick.pincodes,
+      };
+    }
+    const area = chosenArea || pkg;
+    const holders = await areaHoldersFor(type.name, area, regno);
+    if (holders.length) {
+      const who = holders.map((h) => `${h.name || h.login} (${h.login})${h.status === 'approved' && h.expiresAt ? ` till ${new Date(h.expiresAt).toLocaleDateString('en-IN')}` : h.status !== 'approved' ? ' - waiting for approval' : ''}`).join('; ');
+      if (b.areaConfirm !== true) {
+        return conflict(res, `${areaLabel(area)} already has a ${type.name} member: ${who}. Choose another area, or continue and admin will decide.`, {
+          code: 'AREA_TAKEN_CONFIRM', area: areaLabel(area), holders,
+        });
+      }
+      areaConflict = `Area ${areaLabel(area)} already held by: ${who}`.slice(0, 500);
+    }
+  }
   const price = Math.round(Number(pkg.current_price || 0) * 100) / 100;
   if (!(price >= 0)) return bad(res, 'This package has no valid price. Contact Admin.');
   let amount = price;
@@ -569,6 +626,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          direct_member_regno, direct_member_loginid, hsn_code, gst_rate,
          upgrade_from_id, upgrade_credit,
          coupon_id, coupon_code, coupon_discount,
+         area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, area_conflict, area_conflict_note,
          status
        ) VALUES (
          @regno, @login, @name, @mobile, @email,
@@ -580,6 +638,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
          @directRegno, @directLogin, @hsn, @gst,
          @upgradeFrom, @upgradeCredit,
          @couponId, @couponCode, @couponDiscount,
+         @aLevel, @aState, @aZone, @aDistrict, @aTaluk, @aPincodes, @aConflict, @aConflictNote,
          @status
        ) RETURNING *`,
       {
@@ -604,6 +663,9 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
         couponId: coupon ? Number(coupon.id) : null,
         couponCode: coupon ? coupon.code : '',
         couponDiscount,
+        aLevel: chosenArea?.area_level || null, aState: chosenArea?.area_state || null, aZone: chosenArea?.area_zone || null,
+        aDistrict: chosenArea?.area_district || null, aTaluk: chosenArea?.area_taluk || null, aPincodes: chosenArea?.area_pincodes || null,
+        aConflict: Boolean(areaConflict), aConflictNote: areaConflict || '',
         status: paymentMode === 'ewallet' && amount > 0 ? 'paying' : 'pending',
       }
     );
@@ -669,7 +731,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   const freeByCoupon = couponDiscount > 0 && amount === 0;
   let autoApproved = false;
   let autoNote = '';
-  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending') {
+  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending' && !areaConflict) {
     try {
       const out = await approvePendingRequest(Number(reserved.id), freeByCoupon
         ? { by: 'Auto (100% coupon)', body: { paymentMode: 'cash', amount: 0, notes: `Nothing to pay: coupon ${couponCode}` } }
@@ -708,7 +770,8 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   res.status(201).json({
     status: 'true',
     autoApproved,
-    message: message + couponNote + upgradeNote,
+    message: message + couponNote + upgradeNote
+      + (areaConflict ? ' This area already has a member, so admin has been alerted and will decide on your request.' : ''),
     request: requestOut(reserved),
     walletBalance: await memberWalletBalance(payerRegno),
   });
@@ -909,6 +972,8 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
   const kind = String(req.query.kind || '').toLowerCase();
   if (kind === 'upgrade') where.push('r.upgrade_from_id IS NOT NULL');
   if (kind === 'new') where.push('r.upgrade_from_id IS NULL');
+  // areaConflict=1: only requests whose area already had another member (admin alert).
+  if (String(req.query.areaConflict || '') === '1') where.push('r.area_conflict');
   if (search) {
     where.push(`(r.member_login ILIKE @like OR r.member_name ILIKE @like OR r.member_mobile ILIKE @like
                  OR r.member_email ILIKE @like OR r.package_name ILIKE @like OR COALESCE(r.prime_pincode, '') ILIKE @like
@@ -917,16 +982,20 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     params.like = `%${search}%`;
   }
   const whereSql = where.join(' AND ');
-  const [rows, total, counts, upgradesPending, types] = await Promise.all([
+  const [rows, total, counts, upgradesPending, types, areaAlertsPending] = await Promise.all([
     // Upgrades also carry the package they replace (its name and current expiry).
-    db.query(DB, `SELECT r.*, o.package_name AS upgrade_from_name, o.expires_at AS upgrade_from_expires_at
+    db.query(DB, `SELECT r.*, o.package_name AS upgrade_from_name, o.expires_at AS upgrade_from_expires_at,
+                         p.area_level AS pkg_area_level, p.area_state AS pkg_area_state, p.area_zone AS pkg_area_zone,
+                         p.area_district AS pkg_area_district, p.area_taluk AS pkg_area_taluk, p.area_pincodes AS pkg_area_pincodes
                   FROM dbo.commerza_member_package_requests r
                   LEFT JOIN dbo.commerza_member_package_requests o ON o.id = r.upgrade_from_id
+                  LEFT JOIN dbo.commerza_packages p ON p.id = r.package_id AND r.area = 'partner'
                   WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests r WHERE ${whereSql}`, params),
     db.query(DB, "SELECT status, COUNT(*)::int AS n FROM dbo.commerza_member_package_requests WHERE status <> 'paying' GROUP BY status"),
     db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND upgrade_from_id IS NOT NULL"),
     sellableTypes(),
+    db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND area_conflict"),
   ]);
   const extraRegnos = [...new Set(
     rows.flatMap((r) => [Number(r.purchased_by_regno || 0), Number(r.direct_member_regno || 0)]).filter((n) => n > 0)
@@ -952,6 +1021,8 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     pagination: buildPagination(page, limit, Number(total || 0)),
     counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
     upgradesPending: Number(upgradesPending || 0),
+    // Pending requests for an area another member already holds: admin must decide.
+    areaAlertsPending: Number(areaAlertsPending || 0),
     businessTypes: types.map((t) => t.name),
     paymentModes: Object.entries(P.PAYMENT_MODES).map(([value, label]) => ({ value, label })),
   });
