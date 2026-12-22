@@ -107,7 +107,39 @@ async function _runEnsureCommerzaSchema() {
       ON dbo.commerza_warehouses (pmid, is_active, is_primary);
     ALTER TABLE dbo.commerza_warehouses
       ADD COLUMN IF NOT EXISTS location_verified BOOLEAN NOT NULL DEFAULT FALSE,
-      ADD COLUMN IF NOT EXISTS location_verified_at TIMESTAMP;
+      ADD COLUMN IF NOT EXISTS location_verified_at TIMESTAMP,
+      ADD COLUMN IF NOT EXISTS warehouse_code VARCHAR(40) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS contact_name VARCHAR(150) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS local_rider_pickup_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      ADD COLUMN IF NOT EXISTS shiprocket_pickup_location_id VARCHAR(100) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS shiprocket_pickup_location_name VARCHAR(120) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS shiprocket_verified BOOLEAN NOT NULL DEFAULT FALSE;
+
+    -- Older installations used shorter warehouse column names. Preserve their data while
+    -- exposing the canonical columns used by delivery pricing and franchise routing.
+    UPDATE dbo.commerza_warehouses
+       SET warehouse_code = 'WH-' || pmid || '-' || id
+     WHERE warehouse_code = '';
+    DO $warehouse_migration$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'code') THEN
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET warehouse_code = code WHERE COALESCE(code, '''') <> ''''';
+      END IF;
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'contact_person') THEN
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET contact_name = contact_person WHERE COALESCE(contact_name, '''') = ''''';
+      END IF;
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'local_pickup_enabled') THEN
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET local_rider_pickup_enabled = COALESCE(local_pickup_enabled, TRUE)';
+      END IF;
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'shiprocket_pickup_code') THEN
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET shiprocket_pickup_location_id = shiprocket_pickup_code WHERE COALESCE(shiprocket_pickup_location_id, '''') = ''''';
+      END IF;
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'shiprocket_sync_status') THEN
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET shiprocket_verified = TRUE WHERE lower(COALESCE(shiprocket_sync_status, '''')) IN (''verified'', ''synced'', ''active'')';
+      END IF;
+    END $warehouse_migration$;
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_commerza_warehouses_shop_code
+      ON dbo.commerza_warehouses (pmid, warehouse_code);
 
     CREATE TABLE IF NOT EXISTS dbo.commerza_order_routing (
       order_id INTEGER PRIMARY KEY REFERENCES dbo.commerza_orders(id) ON DELETE CASCADE,
@@ -125,6 +157,8 @@ async function _runEnsureCommerzaSchema() {
       escalated_at TIMESTAMP,
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE dbo.commerza_order_routing
+      ADD COLUMN IF NOT EXISTS warehouse_id INTEGER;
     CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_franchise_status
       ON dbo.commerza_order_routing (franchise_id, routing_status, sla_due_at);
     CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_status
@@ -142,6 +176,19 @@ async function _runEnsureCommerzaSchema() {
       metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
       created_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE dbo.commerza_order_routing_events
+      ADD COLUMN IF NOT EXISTS action VARCHAR(50) NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '',
+      ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+    DO $routing_events_migration$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'dbo' AND table_name = 'commerza_order_routing_events' AND column_name = 'event_type'
+      ) THEN
+        EXECUTE 'ALTER TABLE dbo.commerza_order_routing_events ALTER COLUMN event_type SET DEFAULT ''''';
+      END IF;
+    END $routing_events_migration$;
     CREATE INDEX IF NOT EXISTS ix_commerza_order_routing_events_order
       ON dbo.commerza_order_routing_events (order_id, created_at, id);
 

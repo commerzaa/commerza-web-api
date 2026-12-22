@@ -464,8 +464,8 @@ async function calculateStoreDeliveryQuotes({
       COALESCE(w.address, pm.address) AS store_address,
       COALESCE(w.city, sd.city) AS store_city,
       COALESCE(w.state, sd.state) AS store_state,
-      COALESCE(w.latitude, sd.latitude) AS store_lat,
-      COALESCE(w.longitude, sd.longitude) AS store_lng,
+      CASE WHEN w.id IS NOT NULL THEN w.latitude ELSE sd.latitude END AS store_lat,
+      CASE WHEN w.id IS NOT NULL THEN w.longitude ELSE sd.longitude END AS store_lng,
       w.id AS warehouse_id,
       w.warehouse_code,
       w.name AS warehouse_name,
@@ -686,6 +686,8 @@ async function calculateStoreDeliveryQuotes({
               ? 'Shiprocket is enabled but this warehouse has no verified Shiprocket pickup location'
             : requestedShiprocketOnly && shiprocketQuoteError
               ? `Unable to retrieve a live Shiprocket quote: ${shiprocketQuoteError}`
+            : requestedShiprocketOnly
+              ? `No Shiprocket courier is available for this route/weight (${Number((chargeableWeightKg || 0).toFixed(2))} kg)`
             : 'No eligible local or live Shiprocket delivery quote is available')
         : '',
       localDeliveryEnabled,

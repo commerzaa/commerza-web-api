@@ -20,6 +20,7 @@ const ToDataTable = require('../../lib/admin/ToDataTable');
 const GetIP = require('../../lib/admin/GetIP');
 const { adminAuth, legacyUrl, errorInsert } = require('./_shared/admin-session');
 const { signToken } = require('../../middleware/auth');
+const { hashStaffPassword } = require('../../lib/staffPassword');
 const { DB, col, str, sv, nint, reqInt, toInt32, nullRef, netFormat, netDateStr, nowStamp } = require('./_shared/batch03-common');
 const {
   MEMBERDETAILS_PROPS, ALLMEMBERLIST_PROPS, CITYNAME_PROPS, WALLETS_PROPS,
@@ -405,7 +406,7 @@ router.post(`/admin/${C}/ChangePartnerPassword`, adminAuth, asyncHandler(async (
   const member = await db.queryOne(DB, 'SELECT loginid, username FROM dbo.member_master WHERE regno=@regno LIMIT 1', { regno });
   if (!member) return res.status(404).json({ status: 'false', message: 'Member not found' });
   const partner = await db.queryOne('shopping', `
-    SELECT pl.plid, pl.loginid
+    SELECT pl.plid, pl.loginid, pl.pmid, b.member_regno, b.business_type
     FROM dbo.portal_login pl
     LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
     WHERE pl.plid=@plid
@@ -414,6 +415,19 @@ router.post(`/admin/${C}/ChangePartnerPassword`, adminAuth, asyncHandler(async (
   if (!partner) return res.status(404).json({ status: 'false', message: 'Linked partner account not found' });
   const encrypted = await UtilityClass.Encryptword(newPassword);
   await db.exec('shopping', 'UPDATE dbo.portal_login SET password=@password WHERE plid=@plid', { password: encrypted || newPassword, plid });
+  if (/town\s*franchise/i.test(String(partner.business_type || ''))) {
+    const updated = await db.exec(
+      'shopping',
+      `UPDATE dbo.commerza_franchises
+       SET password_hash = @hash, updated_at = NOW()
+       WHERE LOWER(code) = LOWER(@loginId)
+          OR (@regno > 0 AND member_regno = @regno)`,
+      { hash: hashStaffPassword(newPassword), loginId: partner.loginid || '', regno: Number(partner.member_regno || regno || 0) }
+    );
+    if (!updated) {
+      return res.status(409).json({ status: 'false', message: 'Partner password changed, but no linked Town Franchise login was found. Link the franchise account before retrying.' });
+    }
+  }
   return res.json({ status: 'true', message: `Partner password updated for ${partner.loginid}` });
 }));
 

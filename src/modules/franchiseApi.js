@@ -427,13 +427,26 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
     return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
   }
 
-  const fr = await db.queryOne(
+  let fr = await db.queryOne(
     DB,
     `SELECT *, (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired FROM dbo.commerza_franchises
      WHERE UPPER(code) = @codeUpper OR (@raw <> '' AND LOWER(email) = LOWER(@raw)) OR (@mobile <> '' AND phone IN (@raw, @mobile))
      ORDER BY id DESC LIMIT 1`,
     { codeUpper, raw: rawCode, mobile: cleanMobile(rawCode) }
   );
+  if (!fr) {
+    fr = await db.queryOne(
+      DB,
+      `SELECT f.*, (f.expires_at IS NOT NULL AND f.expires_at <= NOW()) AS expired
+       FROM dbo.portal_login pl
+       JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+       JOIN dbo.commerza_franchises f ON f.member_regno = b.member_regno
+       WHERE LOWER(pl.loginid) = LOWER(@raw)
+         AND LOWER(COALESCE(b.business_type, '')) = 'town franchise'
+       ORDER BY f.id DESC LIMIT 1`,
+      { raw: rawCode }
+    );
+  }
   if (!fr) {
     return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
   }
@@ -455,12 +468,15 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
   if (!check.valid) {
     // Package-approved Town Franchises share their owning shop's password. This fallback also
     // synchronizes older franchises that were initially created with an unreachable random password.
-    const shopLogin = fr.member_regno ? await db.queryOne(DB, `
+    const shopLogin = await db.queryOne(DB, `
       SELECT pl.password
       FROM dbo.portal_login pl
       LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
-      WHERE b.member_regno = @regno
-      ORDER BY pl.plid ASC LIMIT 1`, { regno: Number(fr.member_regno) }) : null;
+      WHERE (@regno > 0 AND b.member_regno = @regno)
+         OR LOWER(pl.loginid) = LOWER(@code)
+         OR (@email <> '' AND LOWER(pl.loginid) = LOWER(@email))
+      ORDER BY CASE WHEN LOWER(pl.loginid) = LOWER(@code) THEN 0 ELSE 1 END, pl.plid ASC
+      LIMIT 1`, { regno: Number(fr.member_regno || 0), code: fr.code, email: fr.email || '' });
     const shopCheck = shopLogin ? verifyStaffPassword(shopLogin.password, password) : { valid: false };
     if (!shopCheck.valid) {
       return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
@@ -790,8 +806,12 @@ router.get('/api/franchise/incoming-orders', ...guard, asyncHandler(async (req, 
   const fid = Number(req.user.franchiseId);
   const q = String(req.query.q || '').trim();
   const status = String(req.query.status || 'awaiting_franchise_approval').trim().toLowerCase();
-  const params = { fid, status };
-  let where = 'r.franchise_id = @fid AND r.routing_status = @status';
+  const params = { fid };
+  let where = 'r.franchise_id = @fid';
+  if (status && status !== 'all') {
+    where += ' AND r.routing_status = @status';
+    params.status = status;
+  }
   if (q) {
     where += ` AND (
       o.order_number ILIKE @q OR o.customer_name ILIKE @q OR o.delivery_pincode ILIKE @q
@@ -800,20 +820,44 @@ router.get('/api/franchise/incoming-orders', ...guard, asyncHandler(async (req, 
     )`;
     params.q = `%${q}%`;
   }
-  const orders = await db.query(
-    DB,
-    `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
-            o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.delivery_distance_km,
-            o.delivery_breakdown_json, o.warehouse_snapshot_json, o.subtotal, o.total_amount,
-            o.payment_status, o.fulfillment_status, o.items_json, o.created_at,
-            r.routing_mode, r.routing_status, r.routed_at, r.sla_due_at
-     FROM dbo.commerza_order_routing r
-     JOIN dbo.commerza_orders o ON o.id = r.order_id
-     WHERE ${where}
-     ORDER BY r.sla_due_at ASC NULLS LAST, o.created_at ASC`,
-    params
-  );
-  res.json({ status: 'true', orders });
+  const [orders, countRows] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
+              o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.delivery_distance_km,
+              o.delivery_breakdown_json, o.warehouse_snapshot_json, o.subtotal, o.total_amount,
+              o.payment_status, o.fulfillment_status, o.items_json, o.created_at,
+              r.routing_mode, r.routing_status, r.routed_at, r.sla_due_at,
+              r.reviewed_at, r.review_note, r.sent_to_shop_at, r.escalated_at
+       FROM dbo.commerza_order_routing r
+       JOIN dbo.commerza_orders o ON o.id = r.order_id
+       WHERE ${where}
+       ORDER BY r.sla_due_at ASC NULLS LAST, o.created_at DESC`,
+      params
+    ),
+    db.query(
+      DB,
+      `SELECT r.routing_status, COUNT(*)::int AS cnt
+       FROM dbo.commerza_order_routing r
+       WHERE r.franchise_id = @fid
+       GROUP BY r.routing_status`,
+      { fid }
+    ),
+  ]);
+  const counts = {
+    awaiting_franchise_approval: 0,
+    sent_to_shop: 0,
+    franchise_rejected: 0,
+    franchise_escalated: 0,
+    all: 0,
+  };
+  for (const row of countRows) {
+    const key = String(row.routing_status || '');
+    const c = Number(row.cnt || 0);
+    counts[key] = c;
+    counts.all += c;
+  }
+  res.json({ status: 'true', orders, counts });
 }));
 
 router.get('/api/franchise/incoming-orders/:id', ...guard, asyncHandler(async (req, res) => {

@@ -150,16 +150,19 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
     }
   );
 
+  const sentToShopAt = routingStatus === 'sent_to_shop' ? new Date() : null;
+  const slaDueAt = routingStatus === 'awaiting_franchise_approval'
+    ? franchiseDueAt
+    : (routingStatus === 'sent_to_shop' ? shopDueAt : null);
+  const escalatedAt = routingStatus === 'franchise_escalated' ? new Date() : null;
+
   await exec(
     `INSERT INTO dbo.commerza_order_routing (
        order_id, routing_mode, franchise_id, warehouse_id, routing_status,
        routed_at, sent_to_shop_at, sla_due_at, escalated_at
      ) VALUES (
        @orderId, @mode, @franchiseId, @warehouseId, @status,
-       NOW(), CASE WHEN @status = 'sent_to_shop' THEN NOW() ELSE NULL END,
-       CASE WHEN @status = 'awaiting_franchise_approval' THEN @franchiseDueAt
-            WHEN @status = 'sent_to_shop' THEN @shopDueAt ELSE NULL END,
-       CASE WHEN @status = 'franchise_escalated' THEN NOW() ELSE NULL END
+       NOW(), @sentToShopAt, @slaDueAt, @escalatedAt
      )
      ON CONFLICT (order_id) DO NOTHING`,
     {
@@ -168,8 +171,9 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
       franchiseId: franchise?.id || null,
       warehouseId: Number(warehouse.id),
       status: routingStatus,
-      franchiseDueAt,
-      shopDueAt,
+      sentToShopAt,
+      slaDueAt,
+      escalatedAt,
     }
   );
   await exec(
