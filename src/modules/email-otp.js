@@ -119,7 +119,7 @@ async function sendEmailOtpFor(rawEmail, rawPurpose, { name = '', ip = '' } = {}
       and created_at > NOW() - make_interval(secs => @secs) limit 1`, { email, purpose, secs: RESEND_SECONDS });
   if (recent) return { ok: false, statusCode: 200, message: `Please wait ${RESEND_SECONDS} seconds before requesting another code.` };
 
-  const otp = (DEV && process.env.SHOW_DEV_OTP === 'true') ? '1234' : String(crypto.randomInt(100000, 1000000));
+  const otp = (DEV && process.env.SHOW_DEV_OTP === 'true') ? '123456' : String(crypto.randomInt(100000, 1000000));
   await db.tx(DB, async (t) => {
     await t.exec('update dbo.commerza_email_otps set used_at = NOW() where email = @email and purpose = @purpose and used_at is null',
       { email, purpose });
@@ -169,8 +169,7 @@ async function verifyEmailOtpFor(rawEmail, rawOtp, rawPurpose = 'verify') {
   const otp = str(rawOtp);
   if (!isEmail(email)) return { ok: false, message: 'Please enter a valid email address.' };
   if (!PURPOSES.includes(purpose)) return { ok: false, message: `Purpose must be one of: ${PURPOSES.join(', ')}.` };
-  const devOtp1234 = DEV && process.env.SHOW_DEV_OTP === 'true' && otp === '1234';
-  if (!devOtp1234 && !/^\d{6}$/.test(otp)) return { ok: false, message: 'Please enter the 6-digit code.' };
+  if (!/^\d{6}$/.test(otp)) return { ok: false, message: 'Please enter the 6-digit code.' };
   await ensureTable();
 
   const row = await db.queryOne(DB, `select id, otp_hash, attempts from dbo.commerza_email_otps
