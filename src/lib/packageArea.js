@@ -34,11 +34,13 @@ function readPincodes(input) {
  */
 function readPackageArea(body) {
   const b = body || {};
-  const area = { changed: b.areaLevel !== undefined, level: null, state: null, zone: null, district: null, taluk: null, pincodes: null, error: null };
+  const area = { changed: b.areaLevel !== undefined, level: null, choose: false, state: null, zone: null, district: null, taluk: null, pincodes: null, error: null };
   const level = String(b.areaLevel ?? '').trim().toLowerCase();
   if (!level) return area;
   if (!Object.hasOwn(AREA_FIELDS, level)) return { ...area, error: 'Area type must be State, Zone, District, Taluk or Pincode' };
   area.level = level;
+  // "Member chooses the area": only the level is set here; the member picks the names when buying (readBuyerArea).
+  if (b.areaChoose === true) return { ...area, choose: true };
   for (const field of AREA_FIELDS[level]) {
     const value = String(b[`area${LABELS[field]}`] ?? '').trim();
     const error = checkText(value, LABELS[field], { required: true, min: 2, max: 100 });
@@ -53,4 +55,61 @@ function readPackageArea(body) {
   return area;
 }
 
-module.exports = { readPackageArea };
+/**
+ * The area a member picks when buying a "member chooses the area" package (area_choose) of `level`.
+ * Body: areaState / areaZone / areaDistrict / areaTaluk / areaPincode (one pincode for the Pincode level).
+ * Returns { level, state, zone, district, taluk, pincodes, error }.
+ */
+function readBuyerArea(level, body) {
+  const b = body || {};
+  const area = { level, state: null, zone: null, district: null, taluk: null, pincodes: null, error: null };
+  for (const field of AREA_FIELDS[level] || []) {
+    const value = String(b[`area${LABELS[field]}`] ?? '').trim();
+    const error = checkText(value, LABELS[field], { required: true, min: 2, max: 100 });
+    if (error) return { ...area, error: `Select the ${LABELS[field].toLowerCase()} you want: ${error}` };
+    area[field] = value;
+  }
+  if (level === 'pincode') {
+    const pin = String(b.areaPincode ?? '').trim();
+    if (!/^[1-9]\d{5}$/.test(pin)) return { ...area, error: 'Enter the 6-digit pincode you want' };
+    area.pincodes = pin;
+  }
+  return area;
+}
+
+/**
+ * SQL select list of the area a request covers, as area_level, area_state, ... : the area the member chose at purchase
+ * (request columns, set for "member chooses the area" packages), else the package's fixed area. r = request, p = package.
+ */
+function effectiveAreaSql(r = 'r', p = 'p', prefix = '') {
+  return ['level', 'state', 'zone', 'district', 'taluk', 'pincodes']
+    .map((c) => `CASE WHEN ${r}.area_level IS NOT NULL THEN ${r}.area_${c} ELSE ${p}.area_${c} END AS ${prefix}area_${c}`)
+    .join(', ');
+}
+/** SQL: the level of that area (NULL = no area). */
+const effectiveLevelSql = (r = 'r', p = 'p') => `COALESCE(${r}.area_level, ${p}.area_level)`;
+
+const sameName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+const pinList = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/** True when two areas (area_level, area_state, ... rows) of the same level are the same place (pincodes: any in common). */
+function sameArea(a, b) {
+  if (!a?.area_level || a.area_level !== b?.area_level || !sameName(a.area_state, b.area_state)) return false;
+  switch (a.area_level) {
+    case 'state': return true;
+    case 'zone': return sameName(a.area_zone, b.area_zone);
+    case 'district': return sameName(a.area_district, b.area_district);
+    case 'taluk': return sameName(a.area_district, b.area_district) && sameName(a.area_taluk, b.area_taluk);
+    case 'pincode': { const mine = pinList(a.area_pincodes); return pinList(b.area_pincodes).some((p) => mine.includes(p)); }
+    default: return false;
+  }
+}
+
+/** "Tirur, Malappuram, Kerala" / "Pincode 676552, Malappuram, Kerala" for messages. */
+function areaLabel(a) {
+  if (!a?.area_level) return 'All India';
+  const names = [a.area_taluk, a.area_zone, a.area_district, a.area_state].filter(Boolean).join(', ');
+  return a.area_level === 'pincode' ? `Pincode ${pinList(a.area_pincodes).join(', ')}, ${names}` : names;
+}
+
+module.exports = { readPackageArea, readBuyerArea, effectiveAreaSql, effectiveLevelSql, sameArea, areaLabel };

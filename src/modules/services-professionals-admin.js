@@ -20,6 +20,7 @@ const { portalMethodLimiter } = require('../lib/rateLimiters');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
+const { ImageUploadError, checkImageQuality } = require('../lib/imageSpecs');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -33,6 +34,8 @@ router.use('/api/admin/bookings', portalMethodLimiter);
 
 const BOOKING_STATUSES = ['requested', 'confirmed', 'in_progress', 'completed', 'cancelled'];
 const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+const MIN_ICON_PX = 64;
+const MIN_IMAGE_PX = 300;
 
 function slugify(value) {
   return String(value || '')
@@ -78,6 +81,34 @@ router.post('/api/admin/service-professional-media/upload', ...guard, asyncHandl
   const buf = Buffer.from(match[2], 'base64');
   if (!buf.length || buf.length > MAX_MEDIA_BYTES) {
     return res.status(400).json({ status: 'false', message: 'File size must be between 1 byte and 5 MB.' });
+  }
+
+  // Pictures (not SVG / ICO): readable, big enough, not blank, and (images only) not blurry.
+  if (['png', 'jpg', 'webp', 'gif'].includes(ext)) {
+    const isIcon = kind === 'icon';
+    const label = isIcon ? 'Icon' : 'Image';
+    const min = isIcon ? MIN_ICON_PX : MIN_IMAGE_PX;
+    let meta;
+    try {
+      meta = await require('sharp')(buf).metadata();
+    } catch {
+      return res.status(400).json({ status: 'false', message: 'This file is not a valid image or is damaged.' });
+    }
+    const rotated = Number(meta.orientation || 1) >= 5;
+    const w = (rotated ? meta.height : meta.width) || 0;
+    const h = (rotated ? meta.width : meta.pageHeight || meta.height) || 0;
+    if (w < min || h < min) {
+      return res.status(400).json({
+        status: 'false',
+        message: `${label} is too small (${w}×${h} px). It must be at least ${min}×${min} px; recommended ${isIcon ? '256×256' : '800×800'} px.`,
+      });
+    }
+    try {
+      await checkImageQuality(buf, { label, checkBlur: !isIcon });
+    } catch (e) {
+      if (e instanceof ImageUploadError) return res.status(400).json({ status: 'false', message: e.message });
+      throw e;
+    }
   }
 
   const safeScope = scope === 'professionals' ? 'professionals' : 'services';

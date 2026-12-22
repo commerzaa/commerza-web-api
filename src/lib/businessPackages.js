@@ -95,6 +95,17 @@ function ensureBusinessPackageSchema() {
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_id INTEGER;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_code VARCHAR(30) NOT NULL DEFAULT '';
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS coupon_discount NUMERIC(12,2) NOT NULL DEFAULT 0;
+      -- Area the member chose when buying a "member chooses the area" package (commerza_packages.area_choose);
+      -- NULL area_level = the package's own area applies (src/lib/packageArea.js effectiveAreaSql).
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_level VARCHAR(10);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_state VARCHAR(100);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_zone VARCHAR(100);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_pincodes TEXT;
+      -- The member continued although another member already holds that area: never auto-approved, admin decides.
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict_note VARCHAR(500) NOT NULL DEFAULT '';
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
@@ -128,10 +139,18 @@ function requestOut(row) {
     packageCode: row.package_code || '',
     packageName: row.package_name || '',
     listPrice: Number(row.list_price || 0),
-    /** Area the package is for (Package Plans, partner packages only); '' / [] when none. Set by memberRequests. */
-    areaLevel: row.pkg_area_level || '',
-    areaNames: [row.pkg_area_taluk, row.pkg_area_district, row.pkg_area_zone, row.pkg_area_state].filter(Boolean),
-    areaPincodes: String(row.pkg_area_pincodes || '').split(',').filter(Boolean),
+    /**
+     * Area the request covers (partner packages only); '' / [] when none: the area the member chose at purchase,
+     * else the package's own area (pkg_area_*, set by memberRequests).
+     */
+    areaLevel: row.area_level || row.pkg_area_level || '',
+    areaNames: (row.area_level
+      ? [row.area_taluk, row.area_district, row.area_zone, row.area_state]
+      : [row.pkg_area_taluk, row.pkg_area_district, row.pkg_area_zone, row.pkg_area_state]).filter(Boolean),
+    areaPincodes: String((row.area_level ? row.area_pincodes : row.pkg_area_pincodes) || '').split(',').filter(Boolean),
+    /** The member continued although another member already holds this area; admin decides. */
+    areaConflict: Boolean(row.area_conflict),
+    areaConflictNote: row.area_conflict_note || '',
     amount: Number(row.amount || 0),
     durationDays: Number(row.duration_days || 0),
     bonusDays: Number(row.bonus_days || 0),

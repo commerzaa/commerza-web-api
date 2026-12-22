@@ -25,6 +25,8 @@ const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOf
 const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
 const { readPackageTax } = require('../lib/packageTax');
 const { readPackageArea } = require('../lib/packageArea');
+const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
+const priceRequests = require('../lib/productPriceRequests');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 const orderEmails = require('../lib/orderEmails');
@@ -240,7 +242,7 @@ router.get('/api/admin/gst', ...guard, asyncHandler(async (req, res) => {
 }));
 
 router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
+  await Promise.all([ensureCommerzaSchema(), ensureBusinessPackageSchema()]);
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
   const search = String(req.query.search || '').trim();
   const type = String(req.query.type || '').trim();
@@ -255,7 +257,8 @@ router.get('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
     // the Member Portal hides a held area package from everyone else.
     db.query(DB, `SELECT p.*, ${packageOfferProjection('p')},
         CASE WHEN p.area_level IS NULL THEN '[]'::json ELSE COALESCE((
-          SELECT json_agg(json_build_object('id', h.id, 'login', h.member_login, 'name', h.member_name, 'status', h.status, 'expiresAt', h.expires_at) ORDER BY h.id)
+          SELECT json_agg(json_build_object('id', h.id, 'login', h.member_login, 'name', h.member_name, 'status', h.status, 'expiresAt', h.expires_at,
+            'areaConflict', h.area_conflict, 'areaNames', CASE WHEN h.area_level IS NULL THEN NULL ELSE concat_ws(', ', NULLIF(h.area_pincodes, ''), h.area_taluk, h.area_zone, h.area_district, h.area_state) END) ORDER BY h.id)
           FROM dbo.commerza_member_package_requests h
           WHERE h.package_id = p.id AND h.area = 'partner'
             AND (h.status IN ('paying', 'pending') OR (h.status = 'approved' AND (h.expires_at IS NULL OR h.expires_at > NOW())))
@@ -522,7 +525,7 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        referral_commission_type, referral_commission_value,
        generation_commission_type, generation_commission_value,
        buyer_cashback_type, buyer_cashback_value, hsn_code, gst_rate,
-       area_level, area_state, area_zone, area_district, area_taluk, area_pincodes
+       area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, area_choose
      ) VALUES (
        @code, @name, @description, @minAmt, @maxAmt, @price, @pkgType,
        @durationDays, @bonusDays, @offerPrice,
@@ -530,9 +533,10 @@ router.post('/api/admin/packages', ...guard, asyncHandler(async (req, res) => {
        CASE WHEN @offerPrice::numeric IS NULL THEN NULL ELSE NOW() + (@offerDays || ' days')::interval END,
        @maxProducts, @canAdd, @local, @sr, @features::jsonb, @active, @commType, @commValue,
        @genType, @genValue, @cbType, @cbValue, @hsn, @gst,
-       @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes
+       @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes, @areaChoose
      ) RETURNING *`,
     {
+      areaChoose: area.choose,
       areaLevel: area.level, areaState: area.state, areaZone: area.zone, areaDistrict: area.district, areaTaluk: area.taluk, areaPincodes: area.pincodes,
       code: String(code).toUpperCase().trim(),
       hsn: tax.hsnCode,
@@ -635,12 +639,14 @@ router.put('/api/admin/packages/:id', ...guard, asyncHandler(async (req, res) =>
          area_zone = CASE WHEN @areaChanged THEN @areaZone ELSE area_zone END,
          area_district = CASE WHEN @areaChanged THEN @areaDistrict ELSE area_district END,
          area_taluk = CASE WHEN @areaChanged THEN @areaTaluk ELSE area_taluk END,
-         area_pincodes = CASE WHEN @areaChanged THEN @areaPincodes ELSE area_pincodes END
+         area_pincodes = CASE WHEN @areaChanged THEN @areaPincodes ELSE area_pincodes END,
+         area_choose = CASE WHEN @areaChanged THEN @areaChoose ELSE area_choose END
      WHERE id = @id
      RETURNING *`,
     {
       id,
       areaChanged: area.changed,
+      areaChoose: area.choose,
       areaLevel: area.level, areaState: area.state, areaZone: area.zone, areaDistrict: area.district, areaTaluk: area.taluk, areaPincodes: area.pincodes,
       hsn: tax.hsnCode,
       gst: tax.gstRate,
@@ -2046,6 +2052,60 @@ router.patch('/api/admin/subsubcategories/:subcatid', ...guard, asyncHandler(asy
   res.json({ status: 'true', message: 'Sub-sub category updated' });
 }));
 
+// Delete a hierarchy item. Refused while children or products still use it,
+// so nothing on the storefront is left pointing at a removed category.
+function blockedDelete(res, what, parts) {
+  const reasons = parts.filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`);
+  if (!reasons.length) return false;
+  res.status(409).json({ status: 'false', message: `Cannot delete this ${what}: it still has ${reasons.join(', ')}. Move or delete them first.` });
+  return true;
+}
+
+router.delete('/api/admin/category-groups/:gmid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const gmid = parseInt(req.params.gmid, 10);
+  const cats = Number(await db.scalar(DB, 'SELECT COUNT(*)::int FROM product_category WHERE gmid = @gmid', { gmid }) || 0);
+  if (blockedDelete(res, 'department', [[cats, 'categories']])) return;
+  const deleted = await db.exec(DB, 'DELETE FROM tbl_categorygroupmaster WHERE gmid = @gmid', { gmid });
+  if (!deleted) return res.status(404).json({ status: 'false', message: 'Department not found' });
+  res.json({ status: 'true', message: 'Department deleted' });
+}));
+
+router.delete('/api/admin/categories/:catid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const catid = parseInt(req.params.catid, 10);
+  const [subs, subsubs, products] = await Promise.all([
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM product_subcategory WHERE catid = @catid', { catid }),
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM tbl_sub_category WHERE catid = @catid', { catid }),
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_masterproduct WHERE catid = @catid', { catid }),
+  ]);
+  if (blockedDelete(res, 'category', [[Number(subs || 0), 'subcategories'], [Number(subsubs || 0), 'sub-sub categories'], [Number(products || 0), 'products']])) return;
+  const deleted = await db.exec(DB, 'DELETE FROM product_category WHERE catid = @catid', { catid });
+  if (!deleted) return res.status(404).json({ status: 'false', message: 'Category not found' });
+  res.json({ status: 'true', message: 'Category deleted' });
+}));
+
+router.delete('/api/admin/subcategories/:scatid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const scatid = parseInt(req.params.scatid, 10);
+  const [subsubs, products] = await Promise.all([
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM tbl_sub_category WHERE maincatid = @scatid', { scatid }),
+    db.scalar(DB, 'SELECT COUNT(*)::int FROM ims_masterproduct WHERE subcategoryid = @scatid', { scatid }),
+  ]);
+  if (blockedDelete(res, 'subcategory', [[Number(subsubs || 0), 'sub-sub categories'], [Number(products || 0), 'products']])) return;
+  const deleted = await db.exec(DB, 'DELETE FROM product_subcategory WHERE scatid = @scatid', { scatid });
+  if (!deleted) return res.status(404).json({ status: 'false', message: 'Subcategory not found' });
+  res.json({ status: 'true', message: 'Subcategory deleted' });
+}));
+
+router.delete('/api/admin/subsubcategories/:subcatid', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const subcatid = parseInt(req.params.subcatid, 10);
+  const deleted = await db.exec(DB, 'DELETE FROM tbl_sub_category WHERE subcatid = @subcatid', { subcatid });
+  if (!deleted) return res.status(404).json({ status: 'false', message: 'Sub-sub category not found' });
+  res.json({ status: 'true', message: 'Sub-sub category deleted' });
+}));
+
 router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { sprids, pmid, catid, action, remark = '' } = req.body || {};
@@ -2079,7 +2139,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
 
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, modifydate = NOW() WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
     { isverified, isactive, ids: targetIds }
   );
   await db.query(
@@ -2107,7 +2167,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   const isactive = action === 'approve';
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, modifydate = NOW() WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
     { sprid, isverified, isactive }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -2119,6 +2179,72 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   );
 
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
+}));
+
+// ---- Price / offer changes of live products (lib/productPriceRequests.js) ------------------
+// A seller's new price or offer on an approved variant waits here; the live price stays until approved.
+router.get('/api/admin/product-price-requests', ...guard, asyncHandler(async (req, res) => {
+  await Promise.all([ensureCommerzaSchema(), priceRequests.ensurePriceRequestSchema()]);
+  const { page, limit, offset } = parsePagination(req.query, 25, 100);
+  const status = ['pending', 'approved', 'rejected'].includes(String(req.query.status)) ? String(req.query.status) : 'pending';
+  const search = String(req.query.search || '').trim();
+  const params = { status, limit, offset, like: `%${search}%` };
+  const where = `r.status = @status${search ? ' AND (mp.producttitle ILIKE @like OR pm.companyname ILIKE @like OR sp.prskucode ILIKE @like)' : ''}`;
+  const from = `FROM dbo.commerza_product_price_requests r
+    JOIN ims_subproduct sp ON sp.sprid = r.sprid
+    JOIN ims_masterproduct mp ON mp.mprid = r.mprid
+    LEFT JOIN portal_master pm ON pm.pmid = r.pmid`;
+  const [rows, total, pendingCount] = await Promise.all([
+    db.query(DB, `SELECT r.*, mp.producttitle, sp.color, sp.size, sp.unit, sp.prskucode, sp.productimages,
+                         sp.sellmrp AS live_mrp, sp.actualprice AS live_price, sp.dap AS live_dap,
+                         sp.offer_type AS live_offer_type, sp.offer_value AS live_offer_value, sp.offer_end_at AS live_offer_end_at,
+                         pm.companyname AS shop_name
+                  ${from} WHERE ${where} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
+    db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${where}`, params),
+    db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_product_price_requests WHERE status = 'pending'"),
+  ]);
+  res.json({
+    status: 'true',
+    requests: rows.map((r) => ({
+      ...r,
+      thumbnail: String(r.productimages || '').split(/[\^,|]+/).map((x) => x.trim()).filter(Boolean)[0] || '',
+    })),
+    pendingCount: Number(pendingCount || 0),
+    pagination: buildPagination(page, limit, Number(total || 0)),
+  });
+}));
+
+router.post('/api/admin/product-price-requests/:id/approve', ...guard, asyncHandler(async (req, res) => {
+  await priceRequests.ensurePriceRequestSchema();
+  const id = parseInt(req.params.id, 10) || 0;
+  const by = String(req.user.userName || 'admin').slice(0, 120);
+  const out = await db.tx(DB, async (t) => {
+    const r = await t.queryOne("SELECT * FROM dbo.commerza_product_price_requests WHERE id = @id AND status = 'pending' FOR UPDATE", { id });
+    if (!r) return { code: 404, message: 'This request is no longer waiting (already reviewed or replaced by a newer one).' };
+    if (r.kind === 'price') {
+      await priceRequests.applyPrice(t, r);
+    } else {
+      const done = await priceRequests.applyOfferRequest(t, r);
+      if (done.error) return { code: 400, message: done.error };
+    }
+    await t.exec("UPDATE dbo.commerza_product_price_requests SET status = 'approved', reviewed_by = @by, reviewed_at = NOW() WHERE id = @id", { id, by });
+    return { kind: r.kind };
+  });
+  if (out.code) return res.status(out.code).json({ status: 'false', message: out.message });
+  res.json({ status: 'true', message: out.kind === 'price' ? 'Price change approved: the new price is live.' : 'Offer approved: it runs on its dates.' });
+}));
+
+router.post('/api/admin/product-price-requests/:id/reject', ...guard, asyncHandler(async (req, res) => {
+  await priceRequests.ensurePriceRequestSchema();
+  const reason = String(req.body?.reason || '').trim().slice(0, 300);
+  if (reason.length < 3) return res.status(400).json({ status: 'false', message: 'Enter the reason for rejecting (the seller sees it).' });
+  const n = await db.exec(
+    DB,
+    "UPDATE dbo.commerza_product_price_requests SET status = 'rejected', reject_reason = @reason, reviewed_by = @by, reviewed_at = NOW() WHERE id = @id AND status = 'pending'",
+    { id: parseInt(req.params.id, 10) || 0, reason, by: String(req.user.userName || 'admin').slice(0, 120) }
+  );
+  if (!n) return res.status(404).json({ status: 'false', message: 'This request is no longer waiting.' });
+  res.json({ status: 'true', message: 'Rejected: the product keeps its current price.' });
 }));
 
 // ---- Order list filters (Overall Order and Website Orders pages) ---------------------------

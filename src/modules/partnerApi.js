@@ -49,6 +49,7 @@ const sharePoints = require('../lib/sharePoints');
 const gstRates = require('../lib/gstRates');
 const { suggestHsn } = require('../lib/hsnSuggest');
 const productOffers = require('../lib/productOffers');
+const priceRequests = require('../lib/productPriceRequests');
 const orderInvoice = require('../lib/orderInvoice');
 const router = express.Router();
 const DB = 'shopping';
@@ -3095,6 +3096,14 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
     { pmid }
   );
 
+  // Price / offer changes still waiting for admin (the live price stays until then).
+  const pending = await priceRequests.pendingBySprid(enriched.map((p) => Number(p.sprid))).catch(() => new Map());
+  for (const p of enriched) {
+    const w = pending.get(Number(p.sprid));
+    p.pending_price_change = w?.price || null;
+    p.pending_offer_change = w?.offer || null;
+  }
+
   res.json({
     status: 'true',
     products: enriched,
@@ -3286,6 +3295,26 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
 
   const variantsInput = Array.isArray(b.variants) && b.variants.length > 0 ? b.variants : [b];
 
+  // Saving the Add Product form twice (double click, or Submit again after it was saved) made the same product twice.
+  const sameTitle = String(b.productTitle || '').trim();
+  if (sameTitle && b.allowDuplicate !== true) {
+    const twin = await db.queryOne(
+      DB,
+      `SELECT mp.mprid FROM ims_masterproduct mp
+       WHERE mp.companyid = @pmid AND lower(trim(mp.producttitle)) = lower(@title)
+         AND mp.createddate > NOW() - INTERVAL '10 minutes'
+         AND EXISTS (SELECT 1 FROM ims_subproduct sp WHERE sp.mprid = mp.mprid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED})
+       LIMIT 1`,
+      { pmid, title: sameTitle }
+    );
+    if (twin) {
+      return res.status(409).json({
+        status: 'false', code: 'DUPLICATE_PRODUCT', mprid: Number(twin.mprid),
+        message: `"${sameTitle}" was already added a few minutes ago. Open it from Product List to change it, or add a new variant there.`,
+      });
+    }
+  }
+
   if (req.subscriptionState.usedProducts + variantsInput.length > req.subscriptionState.maxProducts) {
     return res.status(403).json({
       status: 'false',
@@ -3323,6 +3352,16 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
     if (read.error) return res.status(400).json({ status: 'false', message: `Offer: ${read.error}` });
     if (read.values.type === 'fixed') return res.status(400).json({ status: 'false', message: 'Offer: choose percentage or amount' });
     offer = read.values;
+  }
+  // A variant can have its own offer (variants[i].offer); it replaces the product offer for that variant.
+  const variantOffers = [];
+  for (let i = 0; i < variantsInput.length; i++) {
+    const own = variantsInput[i]?.offer;
+    if (!own) { variantOffers.push(null); continue; }
+    const read = productOffers.readOffer(own);
+    if (read.error) return res.status(400).json({ status: 'false', message: `Variant ${i + 1} offer: ${read.error}` });
+    if (read.values.type === 'fixed') return res.status(400).json({ status: 'false', message: `Variant ${i + 1} offer: choose percentage or amount` });
+    variantOffers.push(read.values);
   }
 
   // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
@@ -3372,7 +3411,11 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
       bulkListingId = Number((await insertListing(values, { pmid, regno: bulkRegno }, t)).id);
     }
 
-    if (offer) await productOffers.applyOffer(t, sprids, offer);
+    const productWide = sprids.filter((_, i) => !variantOffers[i]);
+    if (offer && productWide.length) await productOffers.applyOffer(t, productWide, offer);
+    for (let i = 0; i < sprids.length; i++) {
+      if (variantOffers[i]) await productOffers.applyOffer(t, [sprids[i]], variantOffers[i]);
+    }
 
     return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId };
   });
@@ -3837,14 +3880,14 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
 }));
 
 router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
+  await Promise.all([ensureCommerzaSchema(), priceRequests.ensurePriceRequestSchema()]);
   const pmid = Number(req.user.pmid);
   const sprid = parseInt(req.params.sprid, 10);
   const b = req.body || {};
 
   const existing = await db.queryOne(
     DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, COALESCE(sp.isverified, 0) AS isverified, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
+    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, sp.actualprice, COALESCE(sp.isverified, 0) AS isverified, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN commerza_product_meta m ON m.sprid = sp.sprid
@@ -3881,6 +3924,20 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
   const validUnit = b.unit !== undefined ? await resolveValidUnit(b.catid ?? existing.catid, b.unit) : null;
   const validSize = b.size !== undefined ? await resolveValidSize(b.catid ?? existing.catid, b.size) : null;
+
+  // A live (approved) variant keeps its price while a new MRP / selling price waits for admin (lib/productPriceRequests).
+  // Everything else saves now. Not approved yet: the price is saved directly (admin sees it with the product).
+  const wasApproved = Number(existing.isverified) === 1;
+  const oldMrp = Number(existing.sellmrp || 0);
+  const oldPrice = Number(Number(existing.actualprice) > 0 ? existing.actualprice : (existing.dap || existing.sellmrp || 0));
+  const newMrp = b.sellMrp !== undefined && b.sellMrp !== null && b.sellMrp !== '' ? Number(b.sellMrp) : oldMrp;
+  const newPrice = b.sellingPrice !== undefined && b.sellingPrice !== null && b.sellingPrice !== '' ? Number(b.sellingPrice) : oldPrice;
+  const differs = (a, c) => Math.abs(Number(a) - Number(c)) >= 0.005;
+  const priceChanged = differs(newMrp, oldMrp) || differs(newPrice, oldPrice);
+  if (priceChanged && (!(newMrp > 0) || !(newPrice > 0) || newPrice > newMrp)) {
+    return res.status(400).json({ status: 'false', message: 'Selling price must be more than 0 and not above the MRP' });
+  }
+  const holdPrice = wasApproved && priceChanged;
 
   await db.tx(DB, async (t) => {
     await t.query(
@@ -3949,8 +4006,9 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
        WHERE sprid = @sprid`,
       {
         sprid,
-        sellMrp: b.sellMrp !== undefined ? Number(b.sellMrp) : null,
-        sellingPrice: b.sellingPrice !== undefined ? Number(b.sellingPrice) : null,
+        // Held for admin: the live price stays as it is.
+        sellMrp: !holdPrice && b.sellMrp !== undefined ? Number(b.sellMrp) : null,
+        sellingPrice: !holdPrice && b.sellingPrice !== undefined ? Number(b.sellingPrice) : null,
         allowCoupon: b.isAllowCoupon !== undefined ? Boolean(b.isAllowCoupon) : null,
         unit: validUnit,
         color: b.color ?? null,
@@ -4034,12 +4092,21 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         cashbackPoints,
       }
     );
+
+    if (holdPrice) {
+      await priceRequests.submitPrice(t, { sprid, mprid: Number(existing.mprid), pmid, oldMrp, oldPrice, newMrp, newPrice });
+    } else if (wasApproved) {
+      // Back to the live price: a waiting price change is no longer wanted.
+      await priceRequests.cancelPending(t, [sprid], 'price');
+    }
   });
 
-  const wasApproved = Number(existing.isverified) === 1;
   res.json({
     status: 'true',
-    message: wasApproved ? 'Product updated successfully' : 'Product updated and submitted for approval',
+    priceChangePending: holdPrice,
+    message: holdPrice
+      ? `Product updated. The price change (MRP ₹${newMrp}, selling price ₹${newPrice}) is sent to admin; the current price stays live until admin approves it.`
+      : wasApproved ? 'Product updated successfully' : 'Product updated and submitted for approval',
   });
 }));
 
@@ -4411,6 +4478,12 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
       offerStatus: state === 'live' ? 'active' : state,
     };
   });
+  // An offer waiting for admin approval (live variants), shown as "Waiting for admin".
+  const waiting = await priceRequests.pendingBySprid(variants.map((v) => Number(v.sprid))).catch(() => new Map());
+  for (const v of variants) {
+    v.pendingOffer = waiting.get(Number(v.sprid))?.offer || null;
+    v.pendingPrice = waiting.get(Number(v.sprid))?.price || null;
+  }
 
   const byProduct = new Map();
   for (const v of variants) {
@@ -4436,7 +4509,7 @@ router.get('/api/partner/offer-products', ...guard, asyncHandler(async (req, res
 }));
 
 router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
-  await ensureCommerzaSchema();
+  await Promise.all([ensureCommerzaSchema(), priceRequests.ensurePriceRequestSchema()]);
   const pmid = Number(req.user.pmid);
   // { scope, mprid | sprid, offerType: percent|amount|fixed, offerValue, startDate, days, dailyStart?, dailyEnd? }
   const b = req.body || {};
@@ -4455,18 +4528,18 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
   const targetRows = scope === 'product'
     ? await db.query(
       DB,
-      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      `SELECT sp.sprid, sp.mprid, sp.actualprice, sp.sellmrp, COALESCE(sp.isverified, 0) AS isverified
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
-         WHERE mp.mprid = @mprid AND mp.companyid = @pmid`,
+         WHERE mp.mprid = @mprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
       { mprid: parseInt(mprid, 10) || 0, pmid }
     )
     : await db.query(
       DB,
-      `SELECT sp.sprid, sp.actualprice, sp.sellmrp
+      `SELECT sp.sprid, sp.mprid, sp.actualprice, sp.sellmrp, COALESCE(sp.isverified, 0) AS isverified
          FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
-         WHERE sp.sprid = @sprid AND mp.companyid = @pmid`,
+         WHERE sp.sprid = @sprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
       { sprid: parseInt(sprid, 10) || 0, pmid }
     );
 
@@ -4475,12 +4548,20 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
   }
 
   const o = read.values;
-  const n = await productOffers.applyOffer(null, targetRows.map((r) => Number(r.sprid)), o);
+  // Live (approved) variants: the offer waits for admin and the current price stays. Others: applied now.
+  const live = targetRows.filter((r) => Number(r.isverified) === 1);
+  const notLive = targetRows.filter((r) => Number(r.isverified) !== 1);
+  if (live.length) await priceRequests.submitOffer(null, live, o, pmid);
+  const n = notLive.length ? await productOffers.applyOffer(null, notLive.map((r) => Number(r.sprid)), o) : 0;
   const window = o.dailyStart ? `, ${productOffers.timeLabel(o.dailyStart)} to ${productOffers.timeLabel(o.dailyEnd)} each day` : ', all day';
+  const parts = [];
+  if (live.length) parts.push(`Offer sent to admin for approval for ${live.length} live variant(s); it starts once admin approves it (the current price stays until then).`);
+  if (n) parts.push(`Offer saved on ${n} variant(s) waiting for product approval.`);
   res.json({
     status: 'true',
     updatedCount: n,
-    message: `Offer applied to ${n} variant(s) for ${o.days} day${o.days === 1 ? '' : 's'} from ${o.startDate}${window}. The normal price comes back automatically when it ends.`,
+    pendingCount: live.length,
+    message: `${parts.join(' ')} Runs ${o.days} day${o.days === 1 ? '' : 's'} from ${o.startDate}${window}; the normal price comes back automatically when it ends.`,
   });
 }));
 
@@ -4509,6 +4590,12 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
     );
 
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product or variant not found' });
+  // An offer still waiting for admin is dropped too.
+  await priceRequests.ensurePriceRequestSchema();
+  const ids = scope === 'product'
+    ? (await db.query(DB, 'SELECT sp.sprid FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid WHERE mp.mprid = @mprid AND mp.companyid = @pmid', { mprid: parseInt(mprid, 10) || 0, pmid })).map((r) => Number(r.sprid))
+    : [parseInt(sprid, 10) || 0];
+  await priceRequests.cancelPending(null, ids, 'offer');
   res.json({ status: 'true', message: 'Special offer removed' });
 }));
 

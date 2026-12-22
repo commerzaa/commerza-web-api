@@ -11,7 +11,7 @@
  * shops: those whose pincode is in the same taluk (a 676307 shop sees a 676101 listing, marked nearby). The districts of a zone come from lib/locationDirectory.js.
  */
 const db = require('../db');
-const { readPackageArea } = require('./packageArea');
+const { readPackageArea, effectiveAreaSql } = require('./packageArea');
 const { lookupPincode } = require('./deliveryPricing');
 const { zonesOf, districtName, sameName } = require('./locationDirectory');
 
@@ -103,10 +103,10 @@ async function bulkViewer(pmid, requestIds) {
   const [areas, shop, listings] = await Promise.all([
     db.query(
       DB,
-      `SELECT p.area_level, p.area_state, p.area_zone, p.area_district, p.area_taluk, p.area_pincodes
+      `SELECT ${effectiveAreaSql()}
        FROM dbo.commerza_member_package_requests r
        JOIN dbo.commerza_packages p ON p.id = r.package_id
-       WHERE r.id = ANY(@ids::bigint[]) AND r.area = 'partner' AND p.area_level IS NOT NULL`,
+       WHERE r.id = ANY(@ids::bigint[]) AND r.area = 'partner' AND COALESCE(r.area_level, p.area_level) IS NOT NULL`,
       { ids: requestIds }
     ),
     db.queryOne(

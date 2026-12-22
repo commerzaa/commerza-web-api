@@ -32,6 +32,10 @@ const ROUTE_ROLES = {
   'PATCH /api/admin/shops/:pmid/verify': ['moderator'],
   'GET /api/admin/products': ['moderator', 'support'],
   'PATCH /api/admin/products/:sprid/review': ['moderator'],
+  // Price / offer changes of live products (same reviewers as products)
+  'GET /api/admin/product-price-requests': ['moderator', 'support'],
+  'POST /api/admin/product-price-requests/:id/approve': ['moderator'],
+  'POST /api/admin/product-price-requests/:id/reject': ['moderator'],
   'PATCH /api/admin/products/:sprid/toggle-active': ['moderator'],
   // Product File Uploads: files sellers imported through File Upload Product (read only)
   'GET /api/admin/product-file-uploads': ['moderator', 'support'],

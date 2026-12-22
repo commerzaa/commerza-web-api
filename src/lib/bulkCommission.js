@@ -26,6 +26,7 @@
  */
 const crypto = require('crypto');
 const db = require('../db');
+const { effectiveAreaSql } = require('./packageArea');
 const { lookupPincode } = require('./deliveryPricing');
 const { zonesOf, districtName, sameName } = require('./locationDirectory');
 const { taluksOfPlace, taluksOfPincodes } = require('./bulkDeliveryArea');
@@ -142,11 +143,11 @@ async function holdersFor(o) {
     db.query(
       DB,
       `SELECT r.pmid, r.member_regno, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name,
-              p.area_level, p.area_state, p.area_zone, p.area_district, p.area_taluk, p.area_pincodes
+              ${effectiveAreaSql()}
        FROM dbo.commerza_member_package_requests r
        JOIN dbo.commerza_packages p ON p.id = r.package_id
        JOIN portal_master pm ON pm.pmid = r.pmid AND pm.active = true
-       WHERE ${EARNING_PACKAGE_SQL} AND p.area_level IS NOT NULL
+       WHERE ${EARNING_PACKAGE_SQL} AND COALESCE(r.area_level, p.area_level) IS NOT NULL
        ORDER BY r.id`
     ),
     db.queryOne(DB, 'SELECT member_regno FROM dbo.commerza_bulk_listings WHERE id = @id', { id: o.listing_id }),
@@ -199,7 +200,7 @@ async function marketersFor(listingId) {
     db.query(
       DB,
       `SELECT r.pmid, r.member_regno, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name, pm.pincode::text AS shop_pincode,
-              p.area_level, p.area_state, p.area_zone, p.area_district, p.area_taluk, p.area_pincodes
+              ${effectiveAreaSql()}
        FROM dbo.commerza_member_package_requests r
        JOIN dbo.commerza_packages p ON p.id = r.package_id
        JOIN portal_master pm ON pm.pmid = r.pmid AND pm.active = true

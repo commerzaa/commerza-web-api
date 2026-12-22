@@ -9,6 +9,7 @@ const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { adminAccess } = require('../lib/adminAccess');
 const { portalMethodLimiter } = require('../lib/rateLimiters');
+const { BANNER_RULES, ImageUploadError, checkBannerImage } = require('../lib/imageSpecs');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -28,8 +29,41 @@ const bannerUpload = multer({
       cb(null, `bnr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`);
     },
   }),
-  limits: { fileSize: 8 * 1024 * 1024 },
+  limits: { fileSize: BANNER_RULES.maxBytes },
+  fileFilter: (_req, file, cb) => {
+    if (['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype)) return cb(null, true);
+    cb(new ImageUploadError(`"${file.originalname}" is not allowed. Please upload a PNG, JPG or WEBP image.`));
+  },
 });
+
+/** Remove this request's uploaded banner files (after a rejected save). */
+function discardUploads(req) {
+  for (const f of [req.files?.desktopImage?.[0], req.files?.mobileImage?.[0]]) {
+    if (f?.path) fs.promises.unlink(f.path).catch(() => {});
+  }
+}
+
+/**
+ * Checks the uploaded laptop/mobile pictures against the banner type's recommended sizes and the quality rules.
+ * Returns an error message, or '' when both are fine (rejected files are deleted).
+ */
+async function checkBannerUploads(req, bannerTypeId) {
+  const desktopFile = req.files?.desktopImage?.[0];
+  const mobileFile = req.files?.mobileImage?.[0];
+  if (!desktopFile && !mobileFile) return '';
+  const bt = bannerTypeId
+    ? await db.queryOne(DB, 'SELECT recommended_desktop_size, recommended_mobile_size FROM dbo.commerza_banner_types WHERE id = @id LIMIT 1', { id: bannerTypeId })
+    : null;
+  try {
+    if (desktopFile) await checkBannerImage(fs.readFileSync(desktopFile.path), bt?.recommended_desktop_size, 'Laptop / desktop image');
+    if (mobileFile) await checkBannerImage(fs.readFileSync(mobileFile.path), bt?.recommended_mobile_size, 'Mobile image');
+  } catch (e) {
+    discardUploads(req);
+    if (e instanceof ImageUploadError) return e.message;
+    throw e;
+  }
+  return '';
+}
 
 let schemaReady = null;
 function ensureBannerSchema() {
@@ -506,16 +540,31 @@ router.get('/api/admin/banners/:id', ...guard, asyncHandler(async (req, res) => 
   res.json({ status: 'true', banner: formatBannerRow(row) });
 }));
 
-const uploadFields = bannerUpload.fields([
+const multerFields = bannerUpload.fields([
   { name: 'desktopImage', maxCount: 1 },
   { name: 'mobileImage', maxCount: 1 },
 ]);
+/** multer errors (wrong type, too big) as a readable 400 instead of a 500. */
+const uploadFields = (req, res, next) => multerFields(req, res, (err) => {
+  if (!err) return next();
+  if (err instanceof ImageUploadError) return res.status(400).json({ status: 'false', message: err.message });
+  if (err instanceof multer.MulterError) {
+    const message = err.code === 'LIMIT_FILE_SIZE'
+      ? `Banner image is too large. The maximum is ${BANNER_RULES.maxBytes / 1024 / 1024} MB.`
+      : err.message;
+    return res.status(400).json({ status: 'false', message });
+  }
+  return next(err);
+});
 
 router.post('/api/admin/banners', ...guard, uploadFields, asyncHandler(async (req, res) => {
   await ensureBannerSchema();
   const b = req.body || {};
   const title = String(b.title || '').trim();
-  if (!title) return res.status(400).json({ status: 'false', message: 'Banner title is required' });
+  if (!title) {
+    discardUploads(req);
+    return res.status(400).json({ status: 'false', message: 'Banner title is required' });
+  }
 
   const bannerTypeId = parseInt(b.bannerTypeId || 0, 10) || null;
   let placement = String(b.placement || 'hero').trim();
@@ -523,6 +572,8 @@ router.post('/api/admin/banners', ...guard, uploadFields, asyncHandler(async (re
     const bt = await db.queryOne(DB, 'SELECT code FROM dbo.commerza_banner_types WHERE id = @id LIMIT 1', { id: bannerTypeId });
     if (bt) placement = bt.code;
   }
+  const imageProblem = await checkBannerUploads(req, bannerTypeId);
+  if (imageProblem) return res.status(400).json({ status: 'false', message: imageProblem });
 
   const desktopFile = req.files?.desktopImage?.[0];
   const mobileFile = req.files?.mobileImage?.[0];
@@ -580,7 +631,10 @@ router.put('/api/admin/banners/:id', ...guard, uploadFields, asyncHandler(async 
   await ensureBannerSchema();
   const id = parseInt(req.params.id, 10);
   const existing = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_web_banners WHERE id = @id LIMIT 1', { id });
-  if (!existing) return res.status(404).json({ status: 'false', message: 'Banner not found' });
+  if (!existing) {
+    discardUploads(req);
+    return res.status(404).json({ status: 'false', message: 'Banner not found' });
+  }
 
   const b = req.body || {};
   const title = String(b.title || existing.title).trim();
@@ -590,6 +644,8 @@ router.put('/api/admin/banners/:id', ...guard, uploadFields, asyncHandler(async 
     const bt = await db.queryOne(DB, 'SELECT code FROM dbo.commerza_banner_types WHERE id = @id LIMIT 1', { id: bannerTypeId });
     if (bt) placement = bt.code;
   }
+  const imageProblem = await checkBannerUploads(req, bannerTypeId);
+  if (imageProblem) return res.status(400).json({ status: 'false', message: imageProblem });
 
   const desktopFile = req.files?.desktopImage?.[0];
   const mobileFile = req.files?.mobileImage?.[0];

@@ -628,6 +628,8 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
     ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_pincodes TEXT; -- comma separated, level pincode only
+    -- true = only area_level is set: the member picks the state / zone / ... when buying (stored on the request)
+    ALTER TABLE dbo.commerza_packages ADD COLUMN IF NOT EXISTS area_choose BOOLEAN NOT NULL DEFAULT false;
 
     -- One row per package purchase: the referral commission paid for it (src/lib/referralCommission.js).
     CREATE TABLE IF NOT EXISTS dbo.commerza_referral_commissions (

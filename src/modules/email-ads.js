@@ -42,6 +42,7 @@ const { auth, requireType } = require('../middleware/auth');
 const { adminAccess } = require('../lib/adminAccess');
 const asyncHandler = require('../middleware/asyncHandler');
 const mailer = require('../lib/mailer');
+const { checkImageQuality } = require('../lib/imageSpecs');
 
 const router = express.Router();
 const guard = [auth, requireType('admin'), adminAccess];
@@ -49,6 +50,9 @@ const DB = 'shopping';
 const IMAGE_DIR = path.join(config.uploadDir, 'email-ads');
 const IMAGE_CID = 'ad-image';
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+/** Email ads show the picture up to 600 px wide: smaller pictures look blurry. */
+const MIN_IMAGE_WIDTH = 300;
+const MIN_IMAGE_HEIGHT = 100;
 const DAILY_LIMIT = parseInt(process.env.MAIL_DAILY_LIMIT, 10) || 450;
 const SEND_GAP_MS = 400; // between mails, to stay well inside Gmail's sending rate
 const GROUPS = {
@@ -132,13 +136,26 @@ const adminName = (req) => str(req.user && (req.user.userName || req.user.email 
 
 const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 
-/** "data:image/png;base64,..." -> saved file name. Throws with a readable message. */
-function saveImage(dataUrl) {
+/** "data:image/png;base64,..." -> saved file name. Checks size and quality; throws with a readable message. */
+async function saveImage(dataUrl) {
   const m = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
   if (!m) throw new Error('The image must be a PNG, JPG, GIF or WebP file.');
   const buf = Buffer.from(m[2], 'base64');
   if (!buf.length) throw new Error('The image file is empty.');
   if (buf.length > MAX_IMAGE_BYTES) throw new Error('The image must be 2 MB or smaller.');
+  let meta;
+  try {
+    meta = await require('sharp')(buf).metadata();
+  } catch {
+    throw new Error('The image is not a valid picture or is damaged.');
+  }
+  const rotated = Number(meta.orientation || 1) >= 5;
+  const w = (rotated ? meta.height : meta.width) || 0;
+  const h = (rotated ? meta.width : meta.pageHeight || meta.height) || 0;
+  if (w < MIN_IMAGE_WIDTH || h < MIN_IMAGE_HEIGHT) {
+    throw new Error(`The image is too small (${w}×${h} px). It must be at least ${MIN_IMAGE_WIDTH}×${MIN_IMAGE_HEIGHT} px; recommended 600 px wide.`);
+  }
+  await checkImageQuality(buf, { label: 'The image' });
   fs.mkdirSync(IMAGE_DIR, { recursive: true });
   const name = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${IMAGE_TYPES[m[1]]}`;
   fs.writeFileSync(path.join(IMAGE_DIR, name), buf);
@@ -509,7 +526,7 @@ router.post('/api/admin/email-ads', ...guard, asyncHandler(async (req, res) => {
   if (error) return fail(res, error);
   let imageFile = '';
   try {
-    if (str(req.body.imageData)) imageFile = saveImage(str(req.body.imageData));
+    if (str(req.body.imageData)) imageFile = await saveImage(str(req.body.imageData));
   } catch (e) { return fail(res, e.message); }
   const row = await db.queryOne(DB, `INSERT INTO dbo.commerza_email_ads (title, subject, heading, body, image_file, image_url, cta_text, cta_url, created_by)
       VALUES (@title, @subject, @heading, @body, @image_file, @image_url, @cta_text, @cta_url, @by) RETURNING *`,
@@ -526,7 +543,7 @@ router.put('/api/admin/email-ads/:id', ...guard, asyncHandler(async (req, res) =
   let imageFile = current.image_file;
   const data = req.body.imageData;
   try {
-    if (typeof data === 'string' && data.startsWith('data:')) imageFile = saveImage(data);
+    if (typeof data === 'string' && data.startsWith('data:')) imageFile = await saveImage(data);
     else if (data === '' || ad.image_url) imageFile = '';
   } catch (e) { return fail(res, e.message); }
   const row = await db.queryOne(DB, `UPDATE dbo.commerza_email_ads SET title = @title, subject = @subject, heading = @heading, body = @body,

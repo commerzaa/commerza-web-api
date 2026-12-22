@@ -427,7 +427,8 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     params.brandid = brandid;
   }
 
-  let orderBy = 'sp.sprid DESC';
+  // Default: latest activity first: newly added, approved, or edited by the seller (edits and approval set modifydate).
+  let orderBy = 'GREATEST(sp.createddate, sp.modifydate, mp.modifydate) DESC NULLS LAST, sp.sprid DESC';
   if (sortBy === 'price_asc' || sortBy === 'price-low') orderBy = 'COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) ASC, sp.sprid DESC';
   else if (sortBy === 'price_desc' || sortBy === 'price-high') orderBy = 'COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) DESC, sp.sprid DESC';
   else if (sortBy === 'discount') orderBy = 'COALESCE(sp.discountpercentage, 0) DESC, sp.sprid DESC';
