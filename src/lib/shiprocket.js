@@ -44,6 +44,115 @@ async function listPickupLocations() {
   return Array.isArray(locations) ? locations : [];
 }
 
+async function addPickupLocation({
+  pickupLocation,
+  name,
+  email,
+  phone,
+  address,
+  address2 = '',
+  city = '',
+  state = '',
+  country = 'India',
+  pinCode,
+  lat = null,
+  lng = null,
+} = {}) {
+  const token = await getToken();
+  const cleanPin = String(pinCode || '').replace(/\D/g, '').slice(0, 6);
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+  const label = String(pickupLocation || '').replace(/[^a-zA-Z0-9 _-]/g, '').trim().slice(0, 36);
+  let fullAddress = String(address || '').trim();
+  if (fullAddress.length < 10) {
+    fullAddress = [fullAddress, city, state, cleanPin].filter(Boolean).join(', ');
+  }
+  const payload = {
+    pickup_location: label,
+    name: String(name || label || 'Warehouse').trim().slice(0, 100),
+    email: String(email || config.app.ShipRocketEmail || '').trim(),
+    phone: cleanPhone,
+    address: fullAddress.slice(0, 200),
+    address_2: String(address2 || '').trim().slice(0, 200),
+    city: String(city || '').trim().slice(0, 60),
+    state: String(state || '').trim().slice(0, 60),
+    country: String(country || 'India').trim(),
+    pin_code: cleanPin,
+  };
+  if (Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) && lat !== null && lng !== null) {
+    payload.lat = Number(lat);
+    payload.long = Number(lng);
+  }
+  const { data } = await axios.post(`${BASE_URL}/settings/company/addpickup`, payload, {
+    headers: { Authorization: `Bearer ${token}` },
+    timeout: 15000,
+  });
+  const addr = data?.address || data?.data?.address || data?.data || data;
+  const id = String(addr?.id ?? addr?.pickup_location_id ?? data?.pickup_id ?? '').trim();
+  const returnedName = String(addr?.pickup_location ?? label).trim();
+  return { id, name: returnedName, raw: data };
+}
+
+async function ensurePickupLocationForWarehouse({ warehouse, shop } = {}) {
+  if (!isConfigured() || !warehouse) return null;
+  const cleanPin = String(warehouse.pincode || '').replace(/\D/g, '').slice(0, 6);
+  if (!/^\d{6}$/.test(cleanPin)) return null;
+
+  const baseCode = String(warehouse.warehouse_code || `WH-${warehouse.pmid}-${warehouse.id}`)
+    .replace(/[^a-zA-Z0-9 _-]/g, '')
+    .trim()
+    .slice(0, 36);
+
+  const existing = await listPickupLocations();
+  const match = existing.find((loc) => {
+    const locPin = String(loc.pin_code ?? loc.pincode ?? '').replace(/\D/g, '');
+    const locName = String(loc.pickup_location ?? loc.pickup_location_name ?? loc.name ?? '').trim();
+    return locPin === cleanPin && locName.toLowerCase() === baseCode.toLowerCase();
+  });
+  if (match) {
+    return {
+      id: String(match.pickup_location_id ?? match.id ?? ''),
+      name: String(match.pickup_location ?? match.pickup_location_name ?? match.name ?? baseCode),
+      created: false,
+    };
+  }
+
+  try {
+    const created = await addPickupLocation({
+      pickupLocation: baseCode,
+      name: warehouse.contact_name || warehouse.contact_person || shop?.companyname || warehouse.name,
+      email: shop?.comemailid || config.app.ShipRocketEmail,
+      phone: warehouse.contact_phone || shop?.seller_contactno || shop?.mobileno,
+      address: warehouse.address,
+      address2: warehouse.landmark || '',
+      city: warehouse.city,
+      state: warehouse.state,
+      pinCode: cleanPin,
+      lat: warehouse.latitude,
+      lng: warehouse.longitude,
+    });
+    if (created?.id) return { ...created, created: true };
+  } catch (err) {
+    const msg = err?.response?.data?.message || err?.response?.data?.errors || err.message;
+    console.warn('[shiprocket] addPickupLocation failed:', JSON.stringify(msg));
+  }
+
+  // Re-check in case Shiprocket created it or it already existed under that label
+  const refreshed = await listPickupLocations();
+  const after = refreshed.find((loc) => {
+    const locPin = String(loc.pin_code ?? loc.pincode ?? '').replace(/\D/g, '');
+    const locName = String(loc.pickup_location ?? loc.pickup_location_name ?? loc.name ?? '').trim();
+    return locPin === cleanPin && locName.toLowerCase() === baseCode.toLowerCase();
+  });
+  if (after) {
+    return {
+      id: String(after.pickup_location_id ?? after.id ?? ''),
+      name: String(after.pickup_location ?? after.pickup_location_name ?? after.name ?? baseCode),
+      created: false,
+    };
+  }
+  return null;
+}
+
 async function assignAwb(shipmentId, courierId) {
   const token = await getToken();
   const payload = { shipment_id: shipmentId };
@@ -109,4 +218,4 @@ async function checkServiceability({ pickupPincode, deliveryPincode, weightKg = 
   };
 }
 
-module.exports = { isConfigured, getToken, listPickupLocations, createAdhocOrder, assignAwb, trackByAwb, checkServiceability };
+module.exports = { isConfigured, getToken, listPickupLocations, addPickupLocation, ensurePickupLocationForWarehouse, createAdhocOrder, assignAwb, trackByAwb, checkServiceability };

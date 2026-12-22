@@ -2443,7 +2443,46 @@ router.post('/api/partner/warehouses', ...guard, requireApprovedSubscription, as
       }
     );
   });
-  res.status(201).json({ status: 'true', warehouse });
+  let finalWarehouse = warehouse;
+  if (shiprocket.isConfigured()) {
+    try {
+      const shopInfo = await db.queryOne(
+        DB,
+        'SELECT pmid, companyname, comemailid, mobileno, seller_contactno FROM dbo.portal_master WHERE pmid = @pmid',
+        { pmid }
+      );
+      const srLocation = await shiprocket.ensurePickupLocationForWarehouse({
+        warehouse: finalWarehouse,
+        shop: shopInfo,
+      });
+      if (srLocation?.id) {
+        finalWarehouse = await db.queryOne(
+          DB,
+          `UPDATE dbo.commerza_warehouses
+           SET shiprocket_pickup_location_id = @srId,
+               shiprocket_pickup_location_name = @srName,
+               shiprocket_verified = TRUE,
+               updated_at = NOW()
+           WHERE id = @id AND pmid = @pmid
+           RETURNING *`,
+          { id: finalWarehouse.id, pmid, srId: srLocation.id, srName: srLocation.name }
+        );
+        await db.query(
+          DB,
+          `INSERT INTO dbo.commerza_shop_delivery_settings (pmid, shiprocket_enabled, shiprocket_pickup_location, updated_at)
+           VALUES (@pmid, TRUE, @srName, NOW())
+           ON CONFLICT (pmid) DO UPDATE SET
+             shiprocket_enabled = TRUE,
+             shiprocket_pickup_location = EXCLUDED.shiprocket_pickup_location,
+             updated_at = NOW()`,
+          { pmid, srName: srLocation.name }
+        );
+      }
+    } catch (err) {
+      console.warn('[partnerApi] Auto Shiprocket pickup setup skipped:', err.message);
+    }
+  }
+  res.status(201).json({ status: 'true', warehouse: finalWarehouse });
 }));
 
 router.put('/api/partner/warehouses/:id', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
@@ -2590,6 +2629,7 @@ router.post('/api/partner/warehouses/:id/sync-shiprocket', ...guard, requireAppr
     });
   }
   const updated = await db.queryOne(
+    DB,
     `UPDATE dbo.commerza_warehouses
      SET shiprocket_pickup_location_id = @pickupLocationId,
          shiprocket_pickup_location_name = @pickupLocationName,
