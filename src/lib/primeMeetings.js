@@ -530,7 +530,7 @@ function slotTakenMessage(holder, categoryName, pincode) {
     : `A ${categoryName} Prime Seller application for pincode ${pincode} is already waiting for approval. Choose another category.`;
 }
 
-/** Reads a state and a city (city code = city.ctid_col) from the affiliate location master and checks they belong together. */
+/** Reads a state and a city (city code = city.city_id) from the affiliate location master and checks they belong together. */
 async function resolveLocation(stateId, cityId) {
   const sid = Number(stateId);
   const ctid = Number(cityId);
@@ -538,13 +538,13 @@ async function resolveLocation(stateId, cityId) {
   if (!Number.isInteger(ctid) || ctid <= 0) return { error: 'City is required' };
   const row = await db.queryOne(
     'affiliate',
-    `SELECT s.sid, s.statename, c.ctid_col, c.cityname
+    `SELECT s.sid, s.statename, c.city_id, c.cityname
      FROM city c JOIN state s ON s.sid = c.sid
-     WHERE c.ctid_col = @ctid AND c.sid = @sid LIMIT 1`,
+     WHERE c.city_id = @ctid AND c.sid = @sid LIMIT 1`,
     { ctid, sid }
   );
   if (!row) return { error: 'Select a valid city for the selected state' };
-  return { stateId: Number(row.sid), stateName: row.statename || '', cityId: Number(row.ctid_col), cityName: row.cityname || '' };
+  return { stateId: Number(row.sid), stateName: row.statename || '', cityId: Number(row.city_id), cityName: row.cityname || '' };
 }
 
 /**
