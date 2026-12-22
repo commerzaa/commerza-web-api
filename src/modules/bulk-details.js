@@ -21,7 +21,7 @@
  *   GET    /api/partner/bulk/catalogue         the Bulk Product List (same list as Admin → Bulk Products), no commission,
  *                                               ?search=&category=&sort=newest|price_asc|price_desc|min_qty_asc|
  *                                               min_value_asc|savings_desc|name_asc&id=&page=&limit=
- *                                               &delivery=area|nearby|india&seller=&minPrice=&maxPrice=&maxOrderValue=
+ *                                               &delivery=area|nearby|india|pincode|taluk|district|zone|state&seller=&minPrice=&maxPrice=&maxOrderValue=
  *                                               &inStock=1&discount=1; also returns sellers [{ pmid, name, count }] and
  *                                               categories [{ name, count }]. Active Bulk Sellers package: all sellers' approved listings
  *                                               that deliver to the shop's area (lib/bulkDeliveryArea.js);
@@ -47,7 +47,7 @@ const { featureOfType } = require('../lib/partnerMenus');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const {
   STATUSES, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing, posId, text,
-  bulkItems, bulkItemOut, bulkCategories, bulkSellers, readBulkFilters, readSplit,
+  bulkItems, bulkItemOut, bulkCategories, bulkAreaCounts, bulkSellers, readBulkFilters, readSplit,
 } = require('../lib/bulkListings');
 const { memberRegnoForPartner } = require('../lib/memberAccount');
 const { bulkViewer, viewerAreaText, deliveryAreaOut } = require('../lib/bulkDeliveryArea');
@@ -203,15 +203,21 @@ router.get('/api/partner/bulk/catalogue', ...partnerGuard, bulkScope, asyncHandl
   const sort = String(req.query.sort || 'newest');
   const id = Math.max(0, Math.trunc(Number(req.query.id) || 0)); // one product, e.g. "Take order" past the first page
   const filters = readBulkFilters(req.query);
-  const [{ rows, total }, categories, sellers] = await Promise.all([
+  const [{ rows, total }, categories, sellers, areaCounts] = await Promise.all([
     bulkItems({ search, category, sort, limit, offset, pmid, id, viewer: req.bulkViewer, filters }),
     bulkCategories({ search, pmid, viewer: req.bulkViewer, filters }),
     req.bulkViewer ? bulkSellers({ viewer: req.bulkViewer }) : [],
+    bulkAreaCounts({ search, pmid, category, viewer: req.bulkViewer, filters }),
   ]);
+  // Names for the delivery tabs ("All Kerala", "Malappuram district"), from the viewer's first area.
+  const first = req.bulkViewer?.areas?.[0] || {};
+  const viewerPlace = { state: first.area_state || '', zone: first.area_zone || '', district: first.area_district || '', taluk: first.area_taluk || first.taluks?.[0] || '' };
   res.json({
     status: 'true',
     scope: req.bulkScope,
     viewerArea: req.bulkViewer ? viewerAreaText(req.bulkViewer) : '', // the shop's area; other areas' products are left out
+    viewerPlace,
+    areaCounts, // { india, state, zone, district, taluk, pincode, nearby }: products per delivery level
     listings: rows.map(bulkItemOut),
     categories,
     sellers,
@@ -279,6 +285,9 @@ router.post('/api/admin/bulk-listings/:id/approve', ...adminGuard, asyncHandler(
   await ensureBulkSchema();
   const { error, params } = readAdminSplit(req);
   if (error) return bad(res, error);
+  if (!Object.entries(JSON.parse(params.split)).some(([level, v]) => level !== 'commerzaa' && Number(v) > 0)) {
+    return bad(res, 'Enter the commission split: give at least one level a share before approving.');
+  }
   const row = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_bulk_listings

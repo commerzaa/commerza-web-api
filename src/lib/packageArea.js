@@ -11,7 +11,8 @@ const AREA_FIELDS = {
   zone: ['state', 'zone'],
   district: ['state', 'district'],
   taluk: ['state', 'district', 'taluk'],
-  pincode: ['state', 'district'], // plus one or more pincodes (areaPincodes)
+  // plus one or more pincodes (areaPincodes); the district is optional, taken from the pincodes (lib/pincodeArea.js)
+  pincode: ['state'],
 };
 const MAX_PINCODES = 500;
 const LABELS = { state: 'State', zone: 'Zone', district: 'District', taluk: 'Taluk' };
@@ -48,6 +49,7 @@ function readPackageArea(body) {
     area[field] = value;
   }
   if (level === 'pincode') {
+    area.district = String(b.areaDistrict ?? '').trim().slice(0, 100) || null;
     const { pincodes, error } = readPincodes(b.areaPincodes);
     if (error) return { ...area, error };
     area.pincodes = pincodes.join(',');
@@ -57,8 +59,9 @@ function readPackageArea(body) {
 
 /**
  * The area a member picks when buying a "member chooses the area" package (area_choose) of `level`.
- * Body: areaState / areaZone / areaDistrict / areaTaluk / areaPincode (one pincode for the Pincode level).
- * Returns { level, state, zone, district, taluk, pincodes, error }.
+ * Body: areaState / areaZone / areaDistrict / areaTaluk / areaPincodes (Pincode level: one or more, a list or comma
+ * separated text; areaPincode, a single pincode, is still read). Returns { level, state, zone, district, taluk,
+ * pincodes, error }; pincodes is comma separated text, as stored.
  */
 function readBuyerArea(level, body) {
   const b = body || {};
@@ -70,9 +73,11 @@ function readBuyerArea(level, body) {
     area[field] = value;
   }
   if (level === 'pincode') {
-    const pin = String(b.areaPincode ?? '').trim();
-    if (!/^[1-9]\d{5}$/.test(pin)) return { ...area, error: 'Enter the 6-digit pincode you want' };
-    area.pincodes = pin;
+    area.district = String(b.areaDistrict ?? '').trim().slice(0, 100) || null;
+    const given = b.areaPincodes ?? b.areaPincode;
+    const { pincodes, error } = readPincodes(given ?? '');
+    if (error) return { ...area, error: error === 'Enter at least one pincode' ? 'Enter the pincode(s) you want' : error };
+    area.pincodes = pincodes.join(',');
   }
   return area;
 }

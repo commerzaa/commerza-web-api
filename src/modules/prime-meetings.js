@@ -50,6 +50,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const db = require('../db');
 const locations = require('../lib/locationDirectory');
+const { checkPincode } = require('../lib/pincodeArea');
 const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { adminAccess } = require('../lib/adminAccess');
@@ -182,6 +183,13 @@ router.get('/api/locations/taluks', asyncHandler(async (req, res) => {
   const did = optId(req.query.districtId);
   if (!did) return res.json({ status: 'true', taluks: [] });
   res.json({ status: 'true', taluks: await locations.taluksOf(did) });
+}));
+
+// A pincode of a "Pincode" area: does it exist (India Post) and is it in the chosen state? Gives its district and place.
+router.get('/api/locations/pincode-check', asyncHandler(async (req, res) => {
+  const pincode = String(req.query.pincode || '').trim();
+  const state = String(req.query.state || '').trim().slice(0, 100);
+  res.json({ status: 'true', ...(await checkPincode(pincode, state)) });
 }));
 
 router.get('/api/locations/zones', asyncHandler(async (req, res) => {

@@ -8,6 +8,7 @@ const { ensureCommerzaSchema } = require('./commerzaSchema');
 const { memberRegnoForPartner } = require('./memberAccount');
 const { memberRequests } = require('./businessPackages');
 const { readDeliveryArea, deliveryAreaOut, areaText, deliversTo } = require('./bulkDeliveryArea');
+const { completePincodeArea } = require('./pincodeArea');
 
 const DB = 'shopping';
 const STATUSES = ['pending', 'approved', 'rejected'];
@@ -166,6 +167,13 @@ async function readListing(body, pmid, runner = null) {
 
   const area = readDeliveryArea(b.deliveryArea);
   if (area.error) return { error: area.error };
+  // Pincode area: every pincode must exist and be in the state; the district comes from them (one district).
+  if (area.values.areaLevel === 'pincode') {
+    const pin = { level: 'pincode', state: area.values.areaState, district: area.values.areaDistrict, pincodes: area.values.areaPincodes };
+    const pinError = await completePincodeArea(pin, { oneDistrict: true });
+    if (pinError) return { error: `Delivery area: ${pinError}` };
+    area.values.areaDistrict = pin.district;
+  }
 
   const unit = await db.queryOne(DB, 'SELECT code, name FROM commerza_units WHERE lower(code) = @code AND is_active = true', { code: unitCode });
   if (!unit) return { error: 'Unknown unit' };
@@ -254,11 +262,17 @@ const BULK_SORTS = {
 /** SQL: the listing is open to the viewer only because its pincode is near (same taluk), not in the viewer's own area. */
 const nearbySql = (viewer, params) => `(${deliversTo(viewer, params, { nearby: false })}) IS NOT TRUE`;
 
-/** Bulk Product List filters of a request (?delivery=area|nearby|india&seller=&minPrice=&maxPrice=&maxOrderValue=&inStock=1&discount=1). */
+/** Delivery filters: area = the viewer's own area, or one delivery-area level of the listing. */
+const DELIVERY_FILTERS = ['area', 'nearby', 'india', 'pincode', 'taluk', 'district', 'zone', 'state'];
+
+/** SQL key of a listing's delivery level for the Bulk Product List tabs: india | state | zone | district | taluk | pincode | nearby. */
+const areaKeySql = (nearby) => `CASE WHEN i.area_level IS NULL THEN 'india' WHEN i.area_level = 'pincode' AND ${nearby} THEN 'nearby' ELSE i.area_level END`;
+
+/** Bulk Product List filters of a request (?delivery=area|nearby|india|pincode|taluk|district|zone|state&seller=&minPrice=&maxPrice=&maxOrderValue=&inStock=1&discount=1). */
 function readBulkFilters(q) {
   const money = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(n, 1e15) : 0; };
   return {
-    delivery: ['area', 'nearby', 'india'].includes(q.delivery) ? q.delivery : '',
+    delivery: DELIVERY_FILTERS.includes(q.delivery) ? q.delivery : '',
     seller: posId(q.seller),
     minPrice: money(q.minPrice),
     maxPrice: money(q.maxPrice),
@@ -275,7 +289,9 @@ function bulkWhere({ search = '', pmid = 0, category = '', id = 0, viewer = null
   const f = filters;
   if (f.delivery === 'india') conds.push('i.area_level IS NULL');
   if (viewer && f.delivery === 'area') conds.push(`i.area_level IS NOT NULL AND ${deliversTo(viewer, params, { nearby: false })}`);
-  if (viewer && f.delivery === 'nearby') conds.push(nearbySql(viewer, params));
+  if (viewer && f.delivery === 'nearby') conds.push(`i.area_level = 'pincode' AND ${nearbySql(viewer, params)}`);
+  if (f.delivery === 'pincode') conds.push(`i.area_level = 'pincode'${viewer ? ` AND NOT ${nearbySql(viewer, params)}` : ''}`);
+  if (['taluk', 'district', 'zone', 'state'].includes(f.delivery)) { conds.push('i.area_level = @deliveryLevel'); params.deliveryLevel = f.delivery; }
   if (f.seller) { conds.push('i.pmid = @seller'); params.seller = f.seller; }
   if (f.minPrice) { conds.push('i.price >= @minPrice'); params.minPrice = f.minPrice; }
   if (f.maxPrice) { conds.push('i.price <= @maxPrice'); params.maxPrice = f.maxPrice; }
@@ -297,7 +313,7 @@ async function bulkItems({ search = '', limit = 1000, offset = 0, pmid = 0, cate
   await ensureBulkSchema();
   const params = { limit, offset };
   const where = bulkWhere({ search, pmid, category, id, viewer, filters }, params);
-  const nearby = viewer ? nearbySql(viewer, params) : 'FALSE';
+  const nearby = viewer ? `(i.area_level = 'pincode' AND ${nearbySql(viewer, params)})` : 'FALSE';
   const orderBy = BULK_SORTS[sort] || BULK_SORTS.newest;
   const [rows, total] = await Promise.all([
     db.query(DB, `SELECT i.*, ${nearby} AS nearby FROM (${BULK_ITEMS_SQL}) i ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, params),
@@ -319,6 +335,23 @@ async function bulkCategories({ search = '', pmid = 0, viewer = null, filters = 
     params
   );
   return rows.map((r) => ({ name: r.name, count: Number(r.n) }));
+}
+
+/**
+ * Counts per delivery level for the Bulk Product List tabs (scope + search + category + filters, ignoring the chosen
+ * delivery tab): { india, state, zone, district, taluk, pincode, nearby }.
+ */
+async function bulkAreaCounts({ search = '', pmid = 0, category = '', viewer = null, filters = {} } = {}) {
+  await ensureBulkSchema();
+  const params = {};
+  const where = bulkWhere({ search, pmid, category, viewer, filters: { ...filters, delivery: '' } }, params);
+  const nearby = viewer ? nearbySql(viewer, params) : 'FALSE';
+  const rows = await db.query(
+    DB,
+    `SELECT ${areaKeySql(nearby)} AS k, COUNT(*)::int AS n FROM (${BULK_ITEMS_SQL}) i ${where} GROUP BY 1`,
+    params
+  );
+  return Object.fromEntries(rows.map((r) => [r.k, Number(r.n)]));
 }
 
 /** Sellers in the viewer's Bulk Product List, for the seller filter. */
@@ -367,5 +400,5 @@ function bulkItemOut(r) {
 
 module.exports = {
   STATUSES, SPLIT_LEVELS, readSplit, splitOut, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing,
-  posId, text, bulkItems, bulkItemOut, bulkCategories, bulkSellers, readBulkFilters, BULK_SORTS,
+  posId, text, bulkItems, bulkItemOut, bulkCategories, bulkAreaCounts, bulkSellers, readBulkFilters, BULK_SORTS,
 };

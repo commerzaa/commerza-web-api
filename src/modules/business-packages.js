@@ -49,6 +49,7 @@ const {
 } = require('../lib/businessPackages');
 const coupons = require('../lib/packageCoupons');
 const { readBuyerArea, effectiveAreaSql, sameArea, areaLabel } = require('../lib/packageArea');
+const { completePincodeArea } = require('../lib/pincodeArea');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -194,7 +195,77 @@ async function areaHoldersFor(businessType, area, regno) {
   }));
 }
 
-/** regno: the member looking; area packages another member holds are left out (their own stays, for renewal). */
+/** A member's open (pending / accepted) area request for a package, or the latest rejected one, or null. */
+async function memberAreaRequest(regno, packageId) {
+  return db.queryOne(
+    DB,
+    `SELECT * FROM dbo.commerza_package_area_requests
+     WHERE member_regno = @regno AND package_id = @pkg AND status IN ('pending', 'accepted', 'rejected')
+     ORDER BY (status IN ('pending', 'accepted')) DESC, id DESC LIMIT 1`,
+    { regno: Number(regno) || 0, pkg: Number(packageId) || 0 }
+  );
+}
+
+/** The area an area request is for: the area the member chose, else the package's own area. */
+const requestArea = (r, pkg) => (r?.area_level ? r : pkg);
+/** An area request is for exactly this area (pincodes: the same set, not only one in common). */
+function sameRequestArea(r, pkg, area) {
+  const a = requestArea(r, pkg);
+  if (!sameArea(a, area)) return false;
+  if (area.area_level !== 'pincode') return true;
+  const set = (v) => String(v || '').split(',').map((p) => p.trim()).filter(Boolean).sort().join(',');
+  return set(a.area_pincodes) === set(area.area_pincodes);
+}
+
+/** The member cancelled the purchase an accepted area request was used for: the acceptance can be used again. */
+async function reopenAreaRequest(packageRequestId) {
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_package_area_requests SET status = 'accepted', used_request_id = NULL, updated_at = NOW()
+     WHERE used_request_id = @rid AND status = 'used'`,
+    { rid: Number(packageRequestId) }
+  ).catch((e) => console.error('[business-packages] reopen area request failed', packageRequestId, e.message));
+}
+
+function areaRequestOut(r) {
+  return {
+    id: Number(r.id),
+    memberRegno: Number(r.member_regno),
+    memberLogin: r.member_login || '',
+    memberName: r.member_name || '',
+    memberMobile: r.member_mobile || '',
+    requestedByLogin: r.requested_by_login || '',
+    businessType: r.business_type,
+    packageId: Number(r.package_id),
+    packageName: r.package_name || '',
+    area: r.area_label || '',
+    // The area asked for, as names ("member chooses the area" packages); areaLevel null = the package's own area.
+    areaLevel: r.area_level || null,
+    areaState: r.area_state || '',
+    areaZone: r.area_zone || '',
+    areaDistrict: r.area_district || '',
+    areaTaluk: r.area_taluk || '',
+    areaPincodes: String(r.area_pincodes || '').split(',').map((p) => p.trim()).filter(Boolean),
+    holdersNote: r.holders_note || '',
+    note: r.note || '',
+    status: r.status,
+    adminNote: r.admin_note || '',
+    reviewedBy: r.reviewed_by || '',
+    reviewedAt: r.reviewed_at || null,
+    usedRequestId: r.used_request_id == null ? null : Number(r.used_request_id),
+    createdAt: r.created_at,
+  };
+}
+
+/** "Name (LOGIN) till 12 Jan 2027; ..." of the members holding an area. */
+const holdersText = (holders) => holders
+  .map((h) => `${h.name || h.login} (${h.login})${h.status === 'approved' && h.expiresAt ? ` till ${new Date(h.expiresAt).toLocaleDateString('en-IN')}` : h.status !== 'approved' ? ' - waiting for approval' : ''}`)
+  .join('; ');
+
+/**
+ * regno: the member looking. A fixed-area package another member holds stays on the list with areaHolders (who holds
+ * it) and areaRequest (this member's request to admin for it), so the member can ask admin first.
+ */
 async function packagesForType(type, regno = 0) {
   if (type.area === 'town_franchise') {
     const rows = await db.query(
@@ -216,11 +287,19 @@ async function packagesForType(type, regno = 0) {
     DB,
     `SELECT p.*, ${packageOfferProjection('p')} FROM dbo.commerza_packages p
      WHERE p.is_active = true AND lower(p.package_type) = lower(@type)
-       AND NOT (p.area_level IS NOT NULL AND NOT p.area_choose AND EXISTS (${AREA_HOLDER_SQL}))
      ORDER BY p.sort_order, p.id`,
-    { type: type.name, regno: Number(regno) || 0 }
+    { type: type.name }
   );
-  return rows.map((p) => packageOut(p, 'partner'));
+  return Promise.all(rows.map(async (p) => {
+    const out = packageOut(p, 'partner');
+    if (!p.area_level) return out;
+    // "Member chooses the area": who holds an area is only known once the member picks it (at purchase).
+    const [holders, request] = await Promise.all([
+      p.area_choose ? [] : areaHoldersFor(type.name, p, regno),
+      regno ? memberAreaRequest(regno, p.id) : null,
+    ]);
+    return { ...out, areaHolders: holders, areaRequest: request ? areaRequestOut(request) : null };
+  }));
 }
 
 async function memberWalletBalance(regno) {
@@ -393,9 +472,50 @@ const handleOverview = asyncHandler(async (req, res) => {
 router.get('/api/member/business-packages', ...memberGuard, handleOverview);
 router.post('/api/member/business-packages', ...memberGuard, handleOverview);
 
-async function resolveMemberByInput(rawId) {
+/** 10-digit Indian mobile of the input ("+91 98470 12345", "098470...") or '' when it is not one. */
+function mobileOf(raw) {
+  let d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+  else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  return /^[6-9]\d{9}$/.test(d) ? d : '';
+}
+
+/** Regnos of the members with this mobile number (at most 3). */
+async function regnosByMobile(mobile) {
+  const rows = await db.query(
+    'affiliate',
+    `SELECT regno FROM member_master
+     WHERE right(regexp_replace(COALESCE(mobile, ''), '\\D', '', 'g'), 10) = @mobile
+     ORDER BY regno LIMIT 3`,
+    { mobile }
+  );
+  return rows.map((r) => Number(r.regno));
+}
+
+/**
+ * Member by Member ID or mobile number. Returns { member } or { error } (not found, or a mobile used by several members).
+ */
+async function findMemberByIdOrMobile(rawId) {
+  const id = str(rawId);
+  if (!id) return { error: 'Enter a Member ID or mobile number.' };
+  const byId = await resolveMemberByInput(id, { mobile: false });
+  if (byId) return { member: byId };
+  const mobile = mobileOf(id);
+  if (!mobile) return { error: `Member "${id}" not found.` };
+  const regnos = await regnosByMobile(mobile);
+  if (!regnos.length) return { error: `No member with mobile number ${mobile}.` };
+  if (regnos.length > 1) return { error: `More than one member uses mobile number ${mobile}. Enter the Member ID instead.` };
+  const m = await findMemberByRegno(regnos[0]);
+  return m ? { member: m } : { error: `No member with mobile number ${mobile}.` };
+}
+
+async function resolveMemberByInput(rawId, { mobile = true } = {}) {
   const id = str(rawId);
   if (!id) return null;
+  if (mobile && mobileOf(id)) {
+    const found = await findMemberByIdOrMobile(id);
+    return found.member || null;
+  }
   const hit = await db.queryOne(
     'affiliate',
     `SELECT regno FROM member_master
@@ -414,9 +534,10 @@ async function resolveMemberByInput(rawId) {
 router.get('/api/member/business-packages/lookup-member', ...memberGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();
   const q = str(req.query.id || req.query.memberId);
-  if (!q) return bad(res, 'Enter a Member ID to look up.');
-  const target = await resolveMemberByInput(q);
-  if (!target) return res.status(404).json({ status: 'false', message: `Member "${q}" not found.` });
+  if (!q) return bad(res, 'Enter a Member ID or mobile number to look up.');
+  const found = await findMemberByIdOrMobile(q);
+  if (!found.member) return res.status(404).json({ status: 'false', message: found.error });
+  const target = found.member;
   const [eligibility, pkgStatus] = await Promise.all([
     evaluateMemberEligibility(target),
     hasActivePaidPackage(target.regno),
@@ -469,19 +590,20 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   const packageId = posId(b.packageId);
   const pkg = await findPackage(type, packageId);
   if (!pkg) return bad(res, `Select a ${type.name} package`);
-  if (type.area === 'partner' && pkg.area_level && await areaPackageHolder(pkg.id, regno)) {
-    return conflict(res, `${pkg.name} is already taken by another member. Choose another area.`, { code: 'AREA_TAKEN' });
-  }
 
-  // Area packages: the area this request covers. "Member chooses the area" packages: the member's pick (required).
-  // If another member already holds that area, the member is told who; they can pick another area, or continue and
-  // the request goes to admin with an alert (never approved automatically).
+  // Area packages: the area this request covers. "Member chooses the area" packages: the state / district ... the
+  // member picks now; older fixed-area packages: the area the admin set. If another member already holds that area,
+  // the member is told who and must first send an area request to admin (no payment). Once admin accepts it (for that
+  // same area), the member buys as usual.
   let chosenArea = null;
   let areaConflict = null;
+  let acceptedAreaRequest = null;
   if (type.area === 'partner' && pkg.area_level) {
     if (pkg.area_choose) {
       const pick = readBuyerArea(String(pkg.area_level), b);
       if (pick.error) return bad(res, pick.error, { code: 'AREA_REQUIRED' });
+      const pinError = await completePincodeArea(pick);
+      if (pinError) return bad(res, pinError, { code: 'AREA_REQUIRED' });
       chosenArea = {
         area_level: pick.level, area_state: pick.state, area_zone: pick.zone,
         area_district: pick.district, area_taluk: pick.taluk, area_pincodes: pick.pincodes,
@@ -490,13 +612,25 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     const area = chosenArea || pkg;
     const holders = await areaHoldersFor(type.name, area, regno);
     if (holders.length) {
-      const who = holders.map((h) => `${h.name || h.login} (${h.login})${h.status === 'approved' && h.expiresAt ? ` till ${new Date(h.expiresAt).toLocaleDateString('en-IN')}` : h.status !== 'approved' ? ' - waiting for approval' : ''}`).join('; ');
-      if (b.areaConfirm !== true) {
-        return conflict(res, `${areaLabel(area)} already has a ${type.name} member: ${who}. Choose another area, or continue and admin will decide.`, {
-          code: 'AREA_TAKEN_CONFIRM', area: areaLabel(area), holders,
+      const who = holdersText(holders);
+      const found = await memberAreaRequest(regno, pkg.id);
+      // A request for another area of this package does not count for this one.
+      const request = found && sameRequestArea(found, pkg, area) ? found : null;
+      if (found && !request && ['pending', 'accepted'].includes(found.status)) {
+        return conflict(res, `${areaLabel(area)} already has a ${type.name} member: ${who}. You already have a request with admin for ${found.area_label}; cancel it first to ask for another area.`, {
+          code: 'AREA_TAKEN', area: areaLabel(area), holders,
         });
       }
-      areaConflict = `Area ${areaLabel(area)} already held by: ${who}`.slice(0, 500);
+      if (request?.status !== 'accepted') {
+        return conflict(res, request?.status === 'pending'
+          ? `${areaLabel(area)} already has a ${type.name} member: ${who}. Your request is waiting for admin; you can buy once admin accepts it.`
+          : `${areaLabel(area)} already has a ${type.name} member: ${who}. Choose another ${pkg.area_choose ? 'area' : 'package'}, or send a request to admin (no payment now).`, {
+          code: 'AREA_TAKEN_REQUEST', area: areaLabel(area), holders,
+          areaRequest: request ? areaRequestOut(request) : null,
+        });
+      }
+      acceptedAreaRequest = request;
+      areaConflict = `Admin accepted area request #${request.id}. Area ${areaLabel(area)} also held by: ${who}`.slice(0, 500);
     }
   }
   const price = Math.round(Number(pkg.current_price || 0) * 100) / 100;
@@ -583,7 +717,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   let directMemberLoginId = null;
   const rawDirectId = str(b.directMemberId);
   if (rawDirectId) {
-    const dm = await db.queryOne(
+    let dm = await db.queryOne(
       'affiliate',
       `SELECT regno, COALESCE(NULLIF(loginid, ''), NULLIF(username, ''), 'CO' || regno::text) AS loginid
        FROM member_master
@@ -593,6 +727,11 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
        ORDER BY regno LIMIT 1`,
       { id: rawDirectId }
     );
+    if (!dm && mobileOf(rawDirectId)) { // a mobile number instead of the Member ID
+      const found = await findMemberByIdOrMobile(rawDirectId);
+      if (!found.member) return bad(res, `Direct Member: ${found.error}`);
+      dm = { regno: found.member.regno, loginid: memberLoginId(found.member) };
+    }
     if (!dm) return bad(res, `Direct Member ID "${rawDirectId}" not found.`);
     if (Number(dm.regno) === regno) return bad(res, 'You cannot enter your own Member ID as the Direct Member.');
     directMemberRegno = Number(dm.regno);
@@ -729,9 +868,18 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   //    Prime slot or franchise pincode was taken meanwhile), the request stays pending for admin as before.
   //    A coupon that covers the whole amount leaves nothing to collect, so that is approved now too, also for cash.
   const freeByCoupon = couponDiscount > 0 && amount === 0;
+  // The admin-accepted area request is used up by this purchase (a new purchase needs a new request).
+  if (acceptedAreaRequest) {
+    await db.exec(
+      DB,
+      "UPDATE dbo.commerza_package_area_requests SET status = 'used', used_request_id = @rid, updated_at = NOW() WHERE id = @id AND status = 'accepted'",
+      { id: Number(acceptedAreaRequest.id), rid: Number(reserved.id) }
+    );
+  }
   let autoApproved = false;
   let autoNote = '';
-  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending' && !areaConflict) {
+  // A purchase whose area admin already accepted goes on as usual (E-Wallet: activated now; cash: pending for admin).
+  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending' && (!areaConflict || acceptedAreaRequest)) {
     try {
       const out = await approvePendingRequest(Number(reserved.id), freeByCoupon
         ? { by: 'Auto (100% coupon)', body: { paymentMode: 'cash', amount: 0, notes: `Nothing to pay: coupon ${couponCode}` } }
@@ -771,7 +919,7 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
     status: 'true',
     autoApproved,
     message: message + couponNote + upgradeNote
-      + (areaConflict ? ' This area already has a member, so admin has been alerted and will decide on your request.' : ''),
+      + (areaConflict && !acceptedAreaRequest ? ' This area already has a member, so admin has been alerted and will decide on your request.' : ''),
     request: requestOut(reserved),
     walletBalance: await memberWalletBalance(payerRegno),
   });
@@ -791,7 +939,136 @@ router.post('/api/member/business-packages/:id/cancel', ...memberGuard, asyncHan
   if (!row) return conflict(res, 'Only a request still waiting for admin approval can be cancelled.');
   const refundNote = await refundIfPaid(row, 'cancelled');
   await releaseCoupon(row.id, 'Cancelled by member');
+  await reopenAreaRequest(row.id);
   res.json({ status: 'true', message: `Request cancelled.${refundNote}`, walletBalance: await memberWalletBalance(regno) });
+}));
+
+/**
+ * Checkout: is the area the member picked ("member chooses the area" packages) free? Query: businessType, packageId,
+ * targetMemberId (buying for another member), areaState / areaZone / areaDistrict / areaTaluk / areaPincodes (comma separated).
+ * Returns { area, holders, areaRequest }: holders = other members who hold it now; areaRequest = the buyer's request
+ * to admin for this same area (pending / accepted / rejected), if any. Nothing is reserved.
+ */
+router.get('/api/member/business-packages/area-check', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const q = req.query || {};
+  let regno = Number(req.user.plid);
+  if (str(q.targetMemberId)) {
+    const m = await resolveMemberByInput(String(q.targetMemberId));
+    if (!m) return bad(res, `Target Member ID "${str(q.targetMemberId)}" not found.`);
+    regno = Number(m.regno);
+  }
+  const type = (await sellableTypes()).find((t) => t.name.toLowerCase() === String(q.businessType || '').trim().toLowerCase());
+  if (!type || type.area !== 'partner') return bad(res, 'Select a business type');
+  const pkg = await findPackage(type, posId(q.packageId));
+  if (!pkg) return bad(res, `Select a ${type.name} package`);
+  if (!pkg.area_level) return res.json({ status: 'true', area: '', holders: [], areaRequest: null });
+  let area = pkg;
+  if (pkg.area_choose) {
+    const pick = readBuyerArea(String(pkg.area_level), q);
+    if (pick.error) return bad(res, pick.error, { code: 'AREA_REQUIRED' });
+    const pinError = await completePincodeArea(pick);
+    if (pinError) return bad(res, pinError, { code: 'AREA_REQUIRED' });
+    area = {
+      area_level: pick.level, area_state: pick.state, area_zone: pick.zone,
+      area_district: pick.district, area_taluk: pick.taluk, area_pincodes: pick.pincodes,
+    };
+  }
+  const [holders, found] = await Promise.all([areaHoldersFor(type.name, area, regno), memberAreaRequest(regno, pkg.id)]);
+  const request = found && sameRequestArea(found, pkg, area) ? found : null;
+  res.json({ status: 'true', area: areaLabel(area), holders, areaRequest: request ? areaRequestOut(request) : null });
+}));
+
+/**
+ * Area request: the area of a fixed-area package (e.g. a state) already has a member, so the member asks admin to let
+ * them have it too. No payment. Body: businessType, packageId, targetMemberId (buying for another member), note.
+ */
+router.post('/api/member/business-packages/area-request', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const b = req.body || {};
+  const payerRegno = Number(req.user.plid);
+  const payer = await findMemberByRegno(payerRegno);
+  if (!payer) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  let m = payer;
+  if (str(b.targetMemberId)) {
+    m = await resolveMemberByInput(b.targetMemberId);
+    if (!m) return bad(res, `Target Member ID "${str(b.targetMemberId)}" not found.`);
+  }
+  const regno = Number(m.regno);
+  const type = (await sellableTypes()).find((t) => t.name.toLowerCase() === String(b.businessType || '').trim().toLowerCase());
+  if (!type || type.area !== 'partner') return bad(res, 'Select a business type');
+  const pkg = await findPackage(type, posId(b.packageId));
+  if (!pkg) return bad(res, `Select a ${type.name} package`);
+  if (!pkg.area_level) return bad(res, `${pkg.name} is not an area package: buy it directly.`);
+  // "Member chooses the area": the area the member picked (same body fields as the purchase).
+  let chosen = null;
+  if (pkg.area_choose) {
+    const pick = readBuyerArea(String(pkg.area_level), b);
+    if (pick.error) return bad(res, pick.error, { code: 'AREA_REQUIRED' });
+    const pinError = await completePincodeArea(pick);
+    if (pinError) return bad(res, pinError, { code: 'AREA_REQUIRED' });
+    chosen = {
+      area_level: pick.level, area_state: pick.state, area_zone: pick.zone,
+      area_district: pick.district, area_taluk: pick.taluk, area_pincodes: pick.pincodes,
+    };
+  }
+  const area = chosen || pkg;
+
+  const holders = await areaHoldersFor(type.name, area, regno);
+  if (!holders.length) return bad(res, `${areaLabel(area)} is free now: you can buy ${pkg.name} directly.`, { code: 'AREA_FREE' });
+  const open = await memberAreaRequest(regno, pkg.id);
+  const sameOpen = open && sameRequestArea(open, pkg, area);
+  if (open?.status === 'pending') {
+    return conflict(res, sameOpen ? 'Your request for this area is already waiting for admin.' : `Your request for ${open.area_label} is already waiting for admin. Cancel it first to ask for another area.`);
+  }
+  if (open?.status === 'accepted') {
+    return conflict(res, sameOpen ? 'Admin already accepted your request: you can buy this package now.' : `Admin already accepted your request for ${open.area_label}. Cancel it first to ask for another area.`);
+  }
+
+  const note = String(b.note || '').trim().slice(0, 300);
+  let row;
+  try {
+    row = await db.queryOne(
+      DB,
+      `INSERT INTO dbo.commerza_package_area_requests
+         (member_regno, member_login, member_name, member_mobile, requested_by_regno, requested_by_login,
+          business_type, package_id, package_name, area_label, holders_note, note,
+          area_level, area_state, area_zone, area_district, area_taluk, area_pincodes)
+       VALUES (@regno, @login, @name, @mobile, @byRegno, @byLogin, @type, @pkgId, @pkgName, @area, @holders, @note,
+          @aLevel, @aState, @aZone, @aDistrict, @aTaluk, @aPincodes)
+       RETURNING *`,
+      {
+        regno, login: memberLoginId(m), name: [m.fname, m.lname].filter(Boolean).join(' ').trim(),
+        mobile: String(m.mobile || '').trim(), byRegno: payerRegno, byLogin: memberLoginId(payer),
+        type: type.name, pkgId: Number(pkg.id), pkgName: pkg.name, area: areaLabel(area).slice(0, 300),
+        holders: holdersText(holders).slice(0, 500), note,
+        aLevel: chosen?.area_level || null, aState: chosen?.area_state || null, aZone: chosen?.area_zone || null,
+        aDistrict: chosen?.area_district || null, aTaluk: chosen?.area_taluk || null, aPincodes: chosen?.area_pincodes || null,
+      }
+    );
+  } catch (e) {
+    if (e && e.code === '23505') return conflict(res, 'A request for this area is already with admin.');
+    throw e;
+  }
+  res.status(201).json({
+    status: 'true',
+    message: `Request sent to admin for ${pkg.name} (${areaLabel(area)}). Nothing to pay now; once admin accepts, you can buy the package.`,
+    areaRequest: areaRequestOut(row),
+  });
+}));
+
+router.post('/api/member/business-packages/area-request/:id/cancel', ...memberGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const regno = Number(req.user.plid);
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_package_area_requests SET status = 'cancelled', updated_at = NOW()
+     WHERE id = @id AND (member_regno = @regno OR requested_by_regno = @regno) AND status IN ('pending', 'accepted')
+     RETURNING *`,
+    { id: posId(req.params.id), regno }
+  );
+  if (!row) return conflict(res, 'Only a waiting or accepted area request can be cancelled.');
+  res.json({ status: 'true', message: 'Area request cancelled.' });
 }));
 
 // ---- Partner --------------------------------------------------------------------------------------------------
@@ -1189,8 +1466,9 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
   if (!m) return fail(400, 'The member account of this request no longer exists.');
   const effectiveDays = Number(row.duration_days || 365) + Number(row.bonus_days || 0);
 
-  // An area package (e.g. Bulk Marketers "Tirur Taluk") has one active member at a time.
-  if (row.area === 'partner' && row.package_id) {
+  // An area package (e.g. Bulk Marketers "Tirur Taluk") has one active member at a time, unless admin already
+  // accepted this member's area request (area_conflict: admin knows the area has another member).
+  if (row.area === 'partner' && row.package_id && !row.area_conflict) {
     const holder = await areaPackageHolder(Number(row.package_id), Number(row.member_regno), { pending: false });
     if (holder) return fail(409, `${row.package_name} is already active for another member (request #${holder.id}). Reject this request with a reason.`);
   }
@@ -1403,6 +1681,53 @@ const rejectRequest = asyncHandler(async (req, res) => {
 
 router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, approveRequest);
 router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, rejectRequest);
+
+// Area requests (no payment): a member asks for a package whose area already has a member.
+router.get('/api/admin/package-area-requests', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const status = String(req.query.status || 'pending').toLowerCase();
+  const params = {};
+  let where = '';
+  // accepted = accepted, bought or not yet (used).
+  if (status === 'accepted') where = "WHERE r.status IN ('accepted', 'used')";
+  else if (['pending', 'rejected', 'cancelled', 'used'].includes(status)) { where = 'WHERE r.status = @status'; params.status = status; }
+  const [rows, counts] = await Promise.all([
+    db.query(DB, `SELECT r.* FROM dbo.commerza_package_area_requests r ${where} ORDER BY r.id DESC LIMIT 200`, params),
+    db.query(DB, 'SELECT status, COUNT(*)::int AS n FROM dbo.commerza_package_area_requests GROUP BY status'),
+  ]);
+  // Who holds the area now (it may have changed since the request).
+  const requests = await Promise.all(rows.map(async (r) => {
+    const out = areaRequestOut(r);
+    if (r.status !== 'pending') return out;
+    const pkg = await db.queryOne(DB, 'SELECT * FROM dbo.commerza_packages WHERE id = @id', { id: r.package_id });
+    const holders = pkg?.area_level ? await areaHoldersFor(r.business_type, requestArea(r, pkg), Number(r.member_regno)) : [];
+    return { ...out, holdersNow: holders };
+  }));
+  res.json({ status: 'true', requests, counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])) });
+}));
+
+async function reviewAreaRequest(req, res, accept) {
+  await ensureSchemas();
+  const note = String(req.body?.reason || req.body?.note || '').trim().slice(0, 300);
+  if (!accept && note.length < 3) return bad(res, 'Give a reason for rejecting');
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_package_area_requests
+     SET status = @status, admin_note = @note, reviewed_by = @by, reviewed_at = NOW(), updated_at = NOW()
+     WHERE id = @id AND status = 'pending' RETURNING *`,
+    { id: posId(req.params.id), status: accept ? 'accepted' : 'rejected', note, by: String(req.user.userName || 'admin').slice(0, 120) }
+  );
+  if (!row) return conflict(res, 'Only a pending area request can be reviewed.');
+  res.json({
+    status: 'true',
+    message: accept
+      ? `Accepted. ${row.member_login} can now buy ${row.package_name} (${row.area_label}); the purchase then goes on as usual.`
+      : `Area request of ${row.member_login} rejected.`,
+    areaRequest: areaRequestOut(row),
+  });
+}
+router.post('/api/admin/package-area-requests/:id/accept', ...adminGuard, asyncHandler((req, res) => reviewAreaRequest(req, res, true)));
+router.post('/api/admin/package-area-requests/:id/reject', ...adminGuard, asyncHandler((req, res) => reviewAreaRequest(req, res, false)));
 
 router.get('/api/admin/member-package-requests/:id/commissions', ...adminGuard, asyncHandler(async (req, res) => {
   await ensureSchemas();

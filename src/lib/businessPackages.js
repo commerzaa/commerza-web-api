@@ -106,6 +106,40 @@ function ensureBusinessPackageSchema() {
       -- The member continued although another member already holds that area: never auto-approved, admin decides.
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict BOOLEAN NOT NULL DEFAULT false;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict_note VARCHAR(500) NOT NULL DEFAULT '';
+      -- Area request: the area of a package already has a member, so the buyer asks admin first (no payment).
+      -- pending -> accepted (the member may now buy the package; used once bought) | rejected | cancelled.
+      CREATE TABLE IF NOT EXISTS dbo.commerza_package_area_requests (
+        id SERIAL PRIMARY KEY,
+        member_regno BIGINT NOT NULL,
+        member_login VARCHAR(60) NOT NULL DEFAULT '',
+        member_name VARCHAR(150) NOT NULL DEFAULT '',
+        member_mobile VARCHAR(20) NOT NULL DEFAULT '',
+        requested_by_regno BIGINT,
+        requested_by_login VARCHAR(60) NOT NULL DEFAULT '',
+        business_type VARCHAR(60) NOT NULL,
+        package_id INTEGER NOT NULL,
+        package_name VARCHAR(150) NOT NULL DEFAULT '',
+        area_label VARCHAR(300) NOT NULL DEFAULT '',
+        holders_note VARCHAR(500) NOT NULL DEFAULT '',
+        note VARCHAR(300) NOT NULL DEFAULT '',
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        admin_note VARCHAR(300) NOT NULL DEFAULT '',
+        reviewed_by VARCHAR(120) NOT NULL DEFAULT '',
+        reviewed_at TIMESTAMP,
+        used_request_id INTEGER,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+      -- The area the member asked for ("member chooses the area" packages: the state / district ... they picked).
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_level VARCHAR(20);
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_state VARCHAR(100);
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_zone VARCHAR(100);
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
+      ALTER TABLE dbo.commerza_package_area_requests ADD COLUMN IF NOT EXISTS area_pincodes TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_cpar_open ON dbo.commerza_package_area_requests (member_regno, package_id)
+        WHERE status IN ('pending', 'accepted');
+      CREATE INDEX IF NOT EXISTS ix_cpar_status ON dbo.commerza_package_area_requests (status, id DESC);
       -- One Town Franchise per pincode, also while the request waits.
       CREATE UNIQUE INDEX IF NOT EXISTS uq_cmpr_franchise_pin ON dbo.commerza_member_package_requests (franchise_pincode)
         WHERE status IN ('paying', 'pending') AND area = 'town_franchise';
