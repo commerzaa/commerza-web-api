@@ -261,14 +261,17 @@ async function getOrCreateConfig(pmid) {
       { pmid }
     );
   }
+  const cashbackType = String(row.cash_back_type || 'P').toUpperCase() === 'F' ? 'F' : 'P';
+  const minPurchaseAmount = Number(row.min_purchase_amount ?? 0);
+  const billAmountRequired = cashbackType === 'F' || minPurchaseAmount > 0 || Boolean(row.cash_back_bill_amout_flag);
   return {
     mcid: Number(row.mcid),
     merchantId: Number(row.merchant_id),
-    billAmountFlag: row.cash_back_bill_amout_flag ? 1 : 0,
+    billAmountFlag: billAmountRequired ? 1 : 0,
     receiptUploadFlag: row.cash_back_reciept_upload_flag ? 1 : 0,
-    cashbackType: String(row.cash_back_type || 'P').toUpperCase() === 'F' ? 'F' : 'P',
+    cashbackType,
     cashbackValue: Number(row.cash_back_value ?? 1),
-    minPurchaseAmount: Number(row.min_purchase_amount ?? 0),
+    minPurchaseAmount,
   };
 }
 
@@ -317,11 +320,12 @@ router.get('/api/partner/cashback/config', ...guard, asyncHandler(async (req, re
 router.put('/api/partner/cashback/config', ...guard, requireKycApproved, asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   await getOrCreateConfig(pmid);
-  const billAmountFlag = String(req.body?.billAmountFlag ?? '1') === '1' || req.body?.billAmountFlag === true;
   const receiptUploadFlag = String(req.body?.receiptUploadFlag ?? '1') === '1' || req.body?.receiptUploadFlag === true;
   const cashbackType = String(req.body?.cashbackType || 'P').trim().toUpperCase() === 'F' ? 'F' : 'P';
   const cashbackValue = Math.max(0, Number(req.body?.cashbackValue ?? 1) || 0);
   const minPurchaseAmount = Math.max(0, Number(req.body?.minPurchaseAmount ?? 0) || 0);
+  const requestedBillAmountFlag = String(req.body?.billAmountFlag ?? '1') === '1' || req.body?.billAmountFlag === true;
+  const billAmountFlag = cashbackType === 'F' || minPurchaseAmount > 0 || requestedBillAmountFlag;
 
   await db.query(
     DB,
