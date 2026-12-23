@@ -203,7 +203,10 @@ const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []
   ['cp', 'CP Points', temp ? 'NULL::numeric' : 'COALESCE(gm.cashback_points, 0)'],
   ['q', 'Stock', 's.stocknet'],
   ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' WHEN 3 THEN 'Deleted' ELSE 'In Progress' END", 'status'],
-  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...offerCols(temp), ...extraCols],
+  ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...offerCols(temp),
+  // Price / offer changes of a live product waiting for admin (Price / Offer Changes page); the live price stays until then.
+  ['pc', 'Price change waiting', temp ? '0' : "(SELECT COUNT(*)::int FROM dbo.commerza_product_price_requests r WHERE r.sprid = s.sprid AND r.status = 'pending')"],
+  ...extraCols],
   filters: productFilters(where, temp),
   sorts: {
     oldest: { label: 'Oldest first', sql: 's.sprid ASC' },

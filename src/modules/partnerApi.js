@@ -2889,6 +2889,35 @@ async function resolveValidUnit(catid, rawUnit) {
   return matched.code;
 }
 
+/** Pack units a pack size may use, spelled the way it is saved. */
+const PACK_UNITS = [
+  [/^(g|gm|gms|gram|grams)$/i, 'g'], [/^(kg|kgs|kilo|kilogram|kilograms)$/i, 'kg'], [/^(mg)$/i, 'mg'],
+  [/^(ml|mls)$/i, 'ml'], [/^(l|ltr|ltrs|litre|litres|liter|liters)$/i, 'L'],
+  [/^(pc|pcs|piece|pieces|nos)$/i, 'pcs'], [/^(tab|tabs|tablet|tablets)$/i, 'tablets'],
+  [/^(cap|caps|capsule|capsules)$/i, 'capsules'], [/^(sachet|sachets)$/i, 'sachets'],
+];
+
+/** A pack size such as "50 g", "200ML", "1.5 ltr", "30 tabs" as saved ("50g", "200ml", "1.5L", "30 tablets"); '' when it is not one. */
+function packSize(val) {
+  const m = /^(\d{1,6}(?:\.\d{1,3})?)\s*([a-z]+)$/i.exec(String(val || '').trim());
+  if (!m || !(Number(m[1]) > 0)) return '';
+  const unit = PACK_UNITS.find(([re]) => re.test(m[2]));
+  if (!unit) return '';
+  return unit[1].length > 2 ? `${Number(m[1])} ${unit[1]}` : `${Number(m[1])}${unit[1]}`; // 50g, 1L, 10 pcs, 30 tablets
+}
+
+/** A kids' age size such as "4-5 yrs", "0 - 3 months", "2 Y" as saved ("4-5 Years", "0-3 Months", "2 Years"); '' when it is not one. */
+function ageSize(val) {
+  const m = /^(\d{1,2})(?:\s*(?:-|–|to)\s*(\d{1,2}))?\s*(years?|yrs?|y|months?|mths?|mos?)$/i.exec(String(val || '').trim());
+  if (!m) return '';
+  const from = Number(m[1]);
+  const to = m[2] !== undefined ? Number(m[2]) : null;
+  if (to !== null && to <= from) return '';
+  const months = /^m/i.test(m[3]);
+  if ((months ? 36 : 18) < (to ?? from)) return '';
+  return `${from}${to !== null ? `-${to}` : ''} ${months ? 'Months' : 'Years'}`;
+}
+
 async function resolveValidSize(catid, rawSize) {
   const val = String(rawSize || '').trim();
   if (!val) return '';
@@ -2896,9 +2925,12 @@ async function resolveValidSize(catid, rawSize) {
   const matched = meta.sizes.find(
     (s) => s.code.toLowerCase() === val.toLowerCase() || s.name.toLowerCase() === val.toLowerCase()
   );
+  // Not in the size list: a pack size (cream 50g, oil 200ml, 30 tablets) or a kids' age size (4-5 Years) is also fine.
+  const pack = matched ? '' : packSize(val) || ageSize(val);
+  if (pack) return meta.sizes.find((s) => s.code.toLowerCase() === pack.toLowerCase())?.code || pack;
   if (!matched) {
     const allowedList = meta.sizes.map((s) => s.code).join(', ');
-    const err = new Error(`Invalid size '${val}'. Allowed backend sizes${meta.sizesRestrictedToCategory ? ' for this category' : ''}: ${allowedList}`);
+    const err = new Error(`Invalid size '${val}'. Use a pack size such as 50g, 200ml or 1L, an age such as 4-5 Years, or one of the sizes${meta.sizesRestrictedToCategory ? ' for this category' : ''}: ${allowedList}`);
     err.status = 400;
     throw err;
   }

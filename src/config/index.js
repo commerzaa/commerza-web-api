@@ -2,6 +2,7 @@
 require('dotenv').config();
 const path = require('path');
 const fs = require('fs');
+const tls = require('tls');
 const env = process.env;
 const bool = (v, d = false) => (v === undefined ? d : String(v).toLowerCase() === 'true');
 
@@ -38,6 +39,11 @@ module.exports = {
       rejectUnauthorized: true,
       ...(env.PG_SSL_CA_PATH
         ? { ca: fs.readFileSync(env.PG_SSL_CA_PATH, 'utf8') }
+        : {}),
+      // Through an SSH tunnel the host is 127.0.0.1, but the certificate names the real server:
+      // PG_SSL_SERVERNAME is the name the certificate is checked against (it is still verified).
+      ...(env.PG_SSL_SERVERNAME
+        ? { checkServerIdentity: (_host, cert) => tls.checkServerIdentity(env.PG_SSL_SERVERNAME, cert) }
         : {})
     } : false,
     affiliate: {
