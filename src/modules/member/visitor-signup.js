@@ -426,7 +426,7 @@ router.all(`${BASE}/BindCITy{/:id}`, asyncHandler(async (req, res) => {
   const sid = reqInt(req.p.SID);
   const rows = await query(
     DB,
-    'select ctid_col as ctid, cid, sid, null::integer as did, cityname, null::text as pincode, active from city where sid = @sid and active = true order by cityname',
+    'select city_id as ctid, cid, sid, did, cityname, pincode, active from city where sid = @sid and active = true order by cityname',
     { sid }
   );
   res.json(mapRows(rows, ['CTID', 'CID', 'SID', 'DID', 'CITYNAME', 'PINCODE', 'ACTIVE']));

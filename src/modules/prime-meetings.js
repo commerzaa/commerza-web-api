@@ -168,8 +168,8 @@ router.get('/api/locations/cities', asyncHandler(async (req, res) => {
   const sid = optId(req.query.stateId);
   if (!sid) return res.json({ status: 'true', cities: [] });
   const rows = await db.query('affiliate',
-    'SELECT ctid_col, cityname FROM city WHERE sid = @sid AND COALESCE(active, true) = true ORDER BY cityname', { sid });
-  res.json({ status: 'true', cities: rows.map((r) => ({ id: Number(r.ctid_col), name: r.cityname })) });
+    'SELECT city_id, cityname FROM city WHERE sid = @sid AND COALESCE(active, true) = true ORDER BY cityname', { sid });
+  res.json({ status: 'true', cities: rows.map((r) => ({ id: Number(r.city_id), name: r.cityname })) });
 }));
 
 router.get('/api/locations/districts', asyncHandler(async (req, res) => {

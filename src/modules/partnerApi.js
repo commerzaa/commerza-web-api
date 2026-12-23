@@ -5143,6 +5143,7 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   const currentMethod = String(existing.delivery_method || '').toLowerCase();
   const fulfillmentStatus = String(existing.fulfillment_status || '').toLowerCase();
   const committedShipment = await db.queryOne(
+    DB,
     `SELECT id, awb_code FROM dbo.commerza_shipments
      WHERE order_id = @id AND COALESCE(awb_code, '') <> ''
      ORDER BY id DESC LIMIT 1`,
@@ -5505,6 +5506,7 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     return res.status(409).json({ status: 'false', message: 'Assign a rider only after selecting Local Delivery.' });
   }
   const existingAwb = await db.queryOne(
+    DB,
     `SELECT id FROM dbo.commerza_shipments WHERE order_id = @id AND COALESCE(awb_code, '') <> '' LIMIT 1`,
     { id }
   );
