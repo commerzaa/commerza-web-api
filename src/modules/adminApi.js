@@ -31,6 +31,7 @@ const { createSession, rotateSession, revokeSession } = require('../lib/refreshT
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 const orderEmails = require('../lib/orderEmails');
 const { parsePagination, buildPagination } = require('../lib/pagination');
+const sizeTypes = require('../lib/sizeTypes');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const {
   checkText, checkEmail, checkPhone, checkPincode,
@@ -3821,39 +3822,113 @@ router.get('/api/admin/categories/:catid/catalog-rules', ...guard, asyncHandler(
   res.json({ status: 'true', catid, unitLinks, sizeLinks, attributes });
 }));
 
+// ---- Product Sizes (admin → Raw Products → Product Sizes): the sizes sellers tick in Add Product, by size type.
+// A size's type is size_group; older rows use apparel / numeric / general / pack, read through lib/sizeTypes.js.
+const cleanSize = (body = {}) => ({
+  code: String(body.code ?? '').trim().replace(/\s+/g, ' '),
+  name: String(body.name ?? '').trim().replace(/\s+/g, ' '),
+  type: String(body.size_type ?? body.size_group ?? '').trim().toLowerCase(),
+  sort: body.sort_order === undefined || body.sort_order === '' ? null : Number(body.sort_order),
+});
+function sizeProblem(v) {
+  if (!v.code) return 'Enter the size, e.g. XL, 4-5 Years, 50ml.';
+  if (v.code.length > 40) return 'Size can be up to 40 characters.';
+  if (v.name.length > 80) return 'Display name can be up to 80 characters.';
+  if (!sizeTypes.KEYS.includes(v.type)) return `Choose a size type: ${sizeTypes.TYPES.map((t) => t.label).join(', ')}.`;
+  if (v.sort !== null && (!Number.isInteger(v.sort) || v.sort < 0 || v.sort > 100000)) return 'Sort order must be a whole number from 0.';
+  return '';
+}
+const sizeRow = (r) => ({ ...r, size_type: sizeTypes.typeOf(r.size_group) });
+
 router.get('/api/admin/sizes', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const { page, limit, offset } = parsePagination(req.query, 25, 200);
+  const { page, limit, offset } = parsePagination(req.query, 50, 500);
   const search = String(req.query.search || '').trim();
-  const where = search ? 'WHERE (code ILIKE @q OR name ILIKE @q OR size_group ILIKE @q)' : '';
-  const params = search ? { q: `%${search}%`, limit, offset } : { limit, offset };
-  const [total, sizes] = await Promise.all([
+  const type = String(req.query.type || '').trim().toLowerCase();
+  const status = String(req.query.status || 'all');
+  const conds = [];
+  const params = { limit, offset };
+  if (search) { conds.push('(code ILIKE @q OR name ILIKE @q)'); params.q = `%${search}%`; }
+  if (sizeTypes.KEYS.includes(type)) {
+    if (type === 'other') {
+      // 'other' also holds any group that is not a known type or alias.
+      const known = sizeTypes.KEYS.filter((k) => k !== 'other').flatMap(sizeTypes.groupsOf);
+      conds.push(`LOWER(size_group) <> ALL(@known::text[])`); params.known = known;
+    } else {
+      conds.push('LOWER(size_group) = ANY(@groups::text[])'); params.groups = sizeTypes.groupsOf(type);
+    }
+  }
+  if (status === 'active') conds.push('is_active = true');
+  if (status === 'inactive') conds.push('is_active = false');
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const [total, sizes, groupCounts] = await Promise.all([
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_sizes ${where}`, params),
     db.query(DB, `SELECT * FROM commerza_sizes ${where} ORDER BY sort_order ASC, id ASC LIMIT @limit OFFSET @offset`, params),
+    db.query(DB, `SELECT LOWER(size_group) AS g, COUNT(*)::int AS n, COUNT(*) FILTER (WHERE is_active)::int AS active FROM commerza_sizes GROUP BY 1`),
   ]);
-  res.json({ status: 'true', sizes, pagination: buildPagination(page, limit, total) });
+  const counts = Object.fromEntries(sizeTypes.KEYS.map((k) => [k, { total: 0, active: 0 }]));
+  for (const r of groupCounts) {
+    const c = counts[sizeTypes.typeOf(r.g)];
+    c.total += r.n; c.active += r.active;
+  }
+  res.json({
+    status: 'true',
+    types: sizeTypes.TYPES,
+    counts,
+    standard: sizeTypes.STANDARD,
+    sizes: sizes.map(sizeRow),
+    pagination: buildPagination(page, limit, total),
+  });
 }));
 
 router.post('/api/admin/sizes', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
-  const { code, name, size_group = 'general', sort_order = 0 } = req.body || {};
-  const cleanCode = String(code || '').trim();
-  if (!cleanCode) {
-    return res.status(400).json({ status: 'false', message: 'size code is required' });
-  }
+  const v = cleanSize(req.body);
+  const problem = sizeProblem(v);
+  if (problem) return res.status(400).json({ status: 'false', message: problem });
+  const taken = await db.queryOne(DB, 'SELECT id, code FROM commerza_sizes WHERE LOWER(code) = LOWER(@code)', { code: v.code });
+  if (taken) return res.status(409).json({ status: 'false', message: `Size "${taken.code}" already exists. Edit it instead.` });
+  // No sort order given: after the last size of its type, so it shows at the end of that tab.
+  const sort = v.sort ?? Number(await db.scalar(
+    DB, 'SELECT COALESCE(MAX(sort_order), 0) + 1 FROM commerza_sizes WHERE LOWER(size_group) = ANY(@groups::text[])',
+    { groups: sizeTypes.groupsOf(v.type) },
+  ));
   const size = await db.queryOne(
     DB,
-    `INSERT INTO commerza_sizes (code, name, size_group, sort_order)
-     VALUES (@code, @name, @group, @order)
+    `INSERT INTO commerza_sizes (code, name, size_group, sort_order, is_active)
+     VALUES (@code, @name, @group, @order, @active)
      RETURNING *`,
+    { code: v.code, name: v.name || v.code, group: v.type, order: sort, active: req.body?.is_active === undefined ? true : Boolean(req.body.is_active) }
+  );
+  res.status(201).json({ status: 'true', message: `Size ${size.code} added.`, size: sizeRow(size) });
+}));
+
+router.put('/api/admin/sizes/:id', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const current = await db.queryOne(DB, 'SELECT * FROM commerza_sizes WHERE id = @id', { id });
+  if (!current) return res.status(404).json({ status: 'false', message: 'Size not found' });
+  const v = cleanSize({ ...current, size_type: sizeTypes.typeOf(current.size_group), ...req.body });
+  const problem = sizeProblem(v);
+  if (problem) return res.status(400).json({ status: 'false', message: problem });
+  const taken = await db.queryOne(DB, 'SELECT code FROM commerza_sizes WHERE LOWER(code) = LOWER(@code) AND id <> @id', { code: v.code, id });
+  if (taken) return res.status(409).json({ status: 'false', message: `Size "${taken.code}" already exists.` });
+  const size = await db.queryOne(
+    DB,
+    `UPDATE commerza_sizes
+        SET code = @code, name = @name, size_group = @group, sort_order = @order,
+            is_active = COALESCE(@active, is_active)
+      WHERE id = @id
+      RETURNING *`,
     {
-      code: cleanCode,
-      name: String(name || cleanCode).trim(),
-      group: String(size_group || 'general'),
-      order: parseInt(sort_order || 0, 10),
+      id, code: v.code, name: v.name || v.code,
+      // Type unchanged: keep the stored group (an old name such as 'apparel' stays as it was).
+      group: sizeTypes.typeOf(current.size_group) === v.type ? current.size_group : v.type,
+      order: v.sort ?? current.sort_order,
+      active: req.body?.is_active === undefined ? null : Boolean(req.body.is_active),
     }
   );
-  res.status(201).json({ status: 'true', size });
+  res.json({ status: 'true', message: `Size ${size.code} saved.`, size: sizeRow(size) });
 }));
 
 router.patch('/api/admin/sizes/:id/toggle', ...guard, asyncHandler(async (req, res) => {
@@ -3862,7 +3937,33 @@ router.patch('/api/admin/sizes/:id/toggle', ...guard, asyncHandler(async (req, r
   const active = Boolean(req.body?.is_active);
   const updated = await db.exec(DB, 'UPDATE commerza_sizes SET is_active = @active WHERE id = @id', { id, active });
   if (!updated) return res.status(404).json({ status: 'false', message: 'Size not found' });
-  res.json({ status: 'true', message: 'Size status updated' });
+  res.json({ status: 'true', message: active ? 'Size shown to sellers.' : 'Size hidden from sellers.' });
+}));
+
+/** Adds the standard sizes of a type that are missing (existing sizes, hidden ones included, are left as they are). */
+router.post('/api/admin/sizes/load-standard', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const type = String(req.body?.type || '').trim().toLowerCase();
+  if (!sizeTypes.KEYS.includes(type)) return res.status(400).json({ status: 'false', message: 'Choose a size type.' });
+  const list = sizeTypes.STANDARD[type] || [];
+  const existing = new Set((await db.query(DB, 'SELECT LOWER(code) AS c FROM commerza_sizes')).map((r) => r.c));
+  const missing = list.filter((c) => !existing.has(c.toLowerCase()));
+  if (!missing.length) return res.json({ status: 'true', added: 0, message: 'All standard sizes of this type are already there.' });
+  let order = Number(await db.scalar(
+    DB, 'SELECT COALESCE(MAX(sort_order), 0) FROM commerza_sizes WHERE LOWER(size_group) = ANY(@groups::text[])',
+    { groups: sizeTypes.groupsOf(type) },
+  ));
+  await db.tx(DB, async (t) => {
+    for (const code of missing) {
+      order += 1;
+      await t.query(
+        `INSERT INTO commerza_sizes (code, name, size_group, sort_order) VALUES (@code, @code, @group, @order)
+         ON CONFLICT (code) DO NOTHING`,
+        { code, group: type, order }
+      );
+    }
+  });
+  res.json({ status: 'true', added: missing.length, message: `Added ${missing.length} size${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}.` });
 }));
 
 router.put('/api/admin/categories/:catid/sizes', ...guard, asyncHandler(async (req, res) => {

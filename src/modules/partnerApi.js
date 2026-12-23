@@ -34,6 +34,7 @@ const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { ensureBrandSchema } = require('./brands-admin');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const { parsePagination, buildPagination } = require('../lib/pagination');
+const sizeTypes = require('../lib/sizeTypes');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const {
   checkText, checkEmail, checkPhone, checkPincode,
@@ -2954,7 +2955,16 @@ router.get('/api/partner/catalog-meta', ...guard, asyncHandler(async (req, res) 
   await ensureCommerzaSchema();
   const catid = parseInt(req.query.catid || 0, 10) || 0;
   const meta = await getCatalogMetaForCategory(catid);
-  res.json({ status: 'true', catid, ...meta });
+  // Sizes admin hid in Product Sizes: the Add Product size table leaves them out of its built-in standard sizes too.
+  const hiddenSizes = (await db.query(DB, 'SELECT code FROM commerza_sizes WHERE is_active = false')).map((r) => r.code);
+  res.json({
+    status: 'true',
+    catid,
+    ...meta,
+    sizes: (meta.sizes || []).map((sz) => ({ ...sz, size_type: sizeTypes.typeOf(sz.size_group) })),
+    sizeTypes: sizeTypes.TYPES,
+    hiddenSizes,
+  });
 }));
 
 router.get('/api/partner/brands', ...guard, asyncHandler(async (req, res) => {
