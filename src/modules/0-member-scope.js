@@ -37,6 +37,8 @@ const PINNED = {
   '/api/AutoPurchaseIncome': ['plid'],
   '/api/GenerationIncome': ['plid'],
   '/api/SmartWorkIncome': ['plid'],
+  '/api/BulkOrderIncome': ['plid'],
+  '/api/AffiliateIncome': ['plid'],
   '/api/Income_WalletStatement': ['plid'],
   '/api/Shipping_WalletStatement': ['plid'],
   '/api/E_Walletstatement': ['plid'],
