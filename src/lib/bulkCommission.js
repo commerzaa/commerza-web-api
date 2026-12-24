@@ -29,7 +29,7 @@ const db = require('../db');
 const { effectiveAreaSql } = require('./packageArea');
 const { lookupPincode } = require('./deliveryPricing');
 const { zonesOf, districtName, sameName } = require('./locationDirectory');
-const { taluksOfPlace, taluksOfPincodes } = require('./bulkDeliveryArea');
+const { taluksOfPlace, taluksOfPincodes, allAreaRows } = require('./bulkDeliveryArea');
 const { ensureNotificationSchema, notifyPartner } = require('./partnerNotifications');
 const { memberRegnoForPartner } = require('./memberAccount');
 const { creditMemberIncomeWallet } = require('./cashbackSplit');
@@ -210,27 +210,31 @@ async function marketersFor(listingId) {
   if (!l) return null;
   const out = Object.fromEntries(SHARED_LEVELS.map((level) => [level, []]));
   const add = (level, p) => { if (!out[level].some((h) => h.pmid === Number(p.pmid))) out[level].push({ pmid: Number(p.pmid), name: p.name || `Shop #${p.pmid}` }); };
-  const there = l.area_level ? await areaParts(l) : null; // null = All India
-  for (const p of packages) {
-    if (Number(p.pmid) === Number(l.pmid) || (l.member_regno != null && Number(p.member_regno) === Number(l.member_regno))) continue;
-    let a = p;
-    if (!p.area_level) { // a package without an area: the shop's own pincode decides what it sees
-      const pin = String(p.shop_pincode || '').trim();
-      const place = there && /^[1-9]\d{5}$/.test(pin) ? await lookupPincode(pin) : null;
-      if (there && !place?.valid) continue;
-      a = { area_level: 'pincode', area_state: place?.state, area_district: place && await districtName(place.state, place.district), area_pincodes: pin };
+  // A listing can deliver to several areas: a shop earns when its area meets any of them.
+  const spots = l.area_level ? allAreaRows(l) : [null]; // null = All India
+  for (const spot of spots) {
+    const there = spot ? await areaParts(spot) : null;
+    for (const p of packages) {
+      if (Number(p.pmid) === Number(l.pmid) || (l.member_regno != null && Number(p.member_regno) === Number(l.member_regno))) continue;
+      let a = p;
+      if (!p.area_level) { // a package without an area: the shop's own pincode decides what it sees
+        const pin = String(p.shop_pincode || '').trim();
+        const place = there && /^[1-9]\d{5}$/.test(pin) ? await lookupPincode(pin) : null;
+        if (there && !place?.valid) continue;
+        a = { area_level: 'pincode', area_state: place?.state, area_district: place && await districtName(place.state, place.district), area_pincodes: pin };
+      }
+      if (there) {
+        if (!sameName(a.area_state, there.state)) continue;
+        const here = await areaParts(a, (districts) => Boolean(there.taluks) && meet(districts, there.districts));
+        if (!meet(here.districts, there.districts) || !meet(here.taluks, there.taluks)) continue;
+        add('merchant', p);
+        if (!p.area_level || !meet(here.pins, there.pins)) continue;
+      } else {
+        add('merchant', p);
+        if (!p.area_level) continue;
+      }
+      add(p.area_level === 'pincode' ? 'town' : p.area_level, p);
     }
-    if (there) {
-      if (!sameName(a.area_state, there.state)) continue;
-      const here = await areaParts(a, (districts) => Boolean(there.taluks) && meet(districts, there.districts));
-      if (!meet(here.districts, there.districts) || !meet(here.taluks, there.taluks)) continue;
-      add('merchant', p);
-      if (!p.area_level || !meet(here.pins, there.pins)) continue;
-    } else {
-      add('merchant', p);
-      if (!p.area_level) continue;
-    }
-    add(p.area_level === 'pincode' ? 'town' : p.area_level, p);
   }
   return out;
 }

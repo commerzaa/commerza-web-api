@@ -35,6 +35,7 @@
  *   PATCH  /api/admin/bulk-listings/:id/commission { split, commissionPerUnit }  change the split of an approved product (new orders only)
  *                                               split = percent of the commission per level; Commerzaa keeps the rest.
  *                                               Only recorded on the listing, nothing is paid out; sellers never see it
+ *   PATCH  /api/admin/bulk-listings/:id           { minQty, pricePerUnit, availableQty, commissionType, commissionValue }  admin edit, any status
  *   POST   /api/admin/bulk-listings/:id/reject    { reason }
  */
 const express = require('express');
@@ -50,7 +51,7 @@ const {
   bulkItems, bulkItemOut, bulkCategories, bulkAreaCounts, bulkSellers, readBulkFilters, readSplit,
 } = require('../lib/bulkListings');
 const { memberRegnoForPartner } = require('../lib/memberAccount');
-const { bulkViewer, viewerAreaText, deliveryAreaOut } = require('../lib/bulkDeliveryArea');
+const { bulkViewer, viewerAreaText, deliveryAreaOut, deliveryAreasOut } = require('../lib/bulkDeliveryArea');
 
 const { requireApprovedSubscription } = require('./partnerApi');
 
@@ -164,7 +165,7 @@ router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSub
   const id = posId(req.params.id);
   const current = id ? await db.queryOne(DB, 'SELECT * FROM dbo.commerza_bulk_listings WHERE id = @id AND pmid = @pmid', { id, pmid }) : null;
   if (!current) return notFound(res);
-  const { error, values } = await readListing({ ...req.body, deliveryArea: req.body?.deliveryArea ?? deliveryAreaOut(current) }, pmid);
+  const { error, values } = await readListing({ ...req.body, deliveryArea: req.body?.deliveryArea ?? deliveryAreaOut(current), deliveryAreas: req.body?.deliveryAreas ?? (req.body?.deliveryArea ? undefined : deliveryAreasOut(current)) }, pmid);
   if (error) return bad(res, error);
   const row = await db.queryOne(
     DB,
@@ -173,7 +174,7 @@ router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSub
          unit_code = @unitCode, unit_label = @unitLabel, min_qty = @minQty, price_per_unit = @pricePerUnit,
          available_qty = @availableQty, commission_type = @commissionType, commission_value = @commissionValue,
          commission_per_unit = @commissionPerUnit, area_level = @areaLevel, area_state = @areaState, area_zone = @areaZone,
-         area_district = @areaDistrict, area_taluk = @areaTaluk, area_pincodes = @areaPincodes, status = 'pending', reject_reason = '', admin_note = '',
+         area_district = @areaDistrict, area_taluk = @areaTaluk, area_pincodes = @areaPincodes, area_extra = @areaExtra::jsonb, status = 'pending', reject_reason = '', admin_note = '',
          commission_split = '{}'::jsonb,
          reviewed_by = '', reviewed_at = NULL, updated_at = NOW()
      WHERE id = @id AND pmid = @pmid
@@ -243,16 +244,40 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
   const from = `FROM dbo.commerza_bulk_listings l
                 LEFT JOIN portal_master pm ON pm.pmid = l.pmid
                 LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid
-                LEFT JOIN ims_subproduct sp ON sp.sprid = l.sprid`;
-  const [rows, total, counts] = await Promise.all([
-    db.query(DB, `SELECT l.*, pm.companyname, pm.mobileno, pm.comemailid, sd.city, sd.state, sp.sellmrp AS mrp ${from} WHERE ${whereSql} ORDER BY l.id DESC LIMIT @limit OFFSET @offset`, params),
-    db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${whereSql}`, params),
-    db.query(DB, 'SELECT status, COUNT(*)::int AS n FROM dbo.commerza_bulk_listings GROUP BY status'),
-  ]);
+                LEFT JOIN ims_subproduct sp ON sp.sprid = l.sprid
+                LEFT JOIN ims_masterproduct mp ON mp.mprid = sp.mprid`;
+  const select = `SELECT l.*, pm.companyname, pm.mobileno, pm.comemailid, sd.city, sd.state, sp.sellmrp AS mrp,
+                         sp.mprid, sp.color, sp.size, mp.producttitle ${from}`;
+  // groupBy=product: page and count products (one per linked master product, or the listing itself when it has no
+  // product); each comes with all its matching listings, one per variant.
+  const byProduct = String(req.query.groupBy || '') === 'product';
+  const groupKey = `CASE WHEN sp.mprid IS NOT NULL THEN 'p' || sp.mprid::text ELSE 'l' || l.id::text END`;
+  let rows; let total;
+  if (byProduct) {
+    const [keys, n] = await Promise.all([
+      db.query(DB, `SELECT ${groupKey} AS k, MAX(l.id) AS last ${from} WHERE ${whereSql} GROUP BY 1 ORDER BY last DESC LIMIT @limit OFFSET @offset`, params),
+      db.scalar(DB, `SELECT COUNT(DISTINCT ${groupKey})::int ${from} WHERE ${whereSql}`, params),
+    ]);
+    total = n;
+    rows = keys.length
+      ? await db.query(DB, `${select} WHERE ${whereSql} AND ${groupKey} = ANY(@keys::text[]) ORDER BY l.id DESC LIMIT 5000`, { ...params, keys: keys.map((k) => k.k) })
+      : [];
+  } else {
+    [rows, total] = await Promise.all([
+      db.query(DB, `${select} WHERE ${whereSql} ORDER BY l.id DESC LIMIT @limit OFFSET @offset`, params),
+      db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${whereSql}`, params),
+    ]);
+  }
+  const counts = await db.query(DB, 'SELECT status, COUNT(*)::int AS n FROM dbo.commerza_bulk_listings GROUP BY status');
   res.json({
     status: 'true',
+    groupedBy: byProduct ? 'product' : '',
     listings: rows.map((r) => ({
       ...listingOut(r),
+      mprid: r.mprid == null ? null : Number(r.mprid),
+      color: r.color || '',
+      size: r.size || '',
+      productTitle: r.producttitle || '',
       mrp: r.mrp == null ? null : Number(r.mrp), // of the linked product
       seller: { pmid: Number(r.pmid), name: r.companyname || '', mobile: r.mobileno || '', email: r.comemailid || '', city: r.city || '', state: r.state || '' },
     })),
@@ -312,6 +337,50 @@ router.patch('/api/admin/bulk-listings/:id/commission', ...adminGuard, asyncHand
   );
   if (!row) return bad(res, 'This product is not in the Bulk Product List any more, or the seller changed it. Reload the page.');
   res.json({ status: 'true', message: `Commission split of ${row.product_name} saved`, listing: listingOut(row) });
+}));
+
+/**
+ * Admin edits the numbers of a listing of any status: min. quantity, bulk price, available quantity and commission.
+ * The status stays as it is (an approved listing stays listed). The commission split is a percent of the commission,
+ * so it keeps working; orders already taken keep the values they were taken with.
+ */
+router.patch('/api/admin/bulk-listings/:id', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureBulkSchema();
+  const id = posId(req.params.id);
+  const current = id ? await db.queryOne(DB, 'SELECT * FROM dbo.commerza_bulk_listings WHERE id = @id', { id }) : null;
+  if (!current) return notFound(res);
+  const b = req.body || {};
+  const r2 = (n) => Math.round(Number(n) * 100) / 100;
+  const minQty = b.minQty === undefined ? Number(current.min_qty) : Number(b.minQty);
+  const pricePerUnit = b.pricePerUnit === undefined ? Number(current.price_per_unit) : Number(b.pricePerUnit);
+  const availableQty = b.availableQty === undefined ? (current.available_qty == null ? null : Number(current.available_qty))
+    : (b.availableQty === '' || b.availableQty === null ? null : Number(b.availableQty));
+  const commissionType = String(b.commissionType ?? current.commission_type).toLowerCase();
+  const commissionValue = b.commissionValue === undefined ? Number(current.commission_value) : Number(b.commissionValue);
+
+  if (!Number.isFinite(minQty) || minQty <= 0 || minQty > 1e9) return bad(res, 'Minimum quantity must be more than 0');
+  if (!Number.isFinite(pricePerUnit) || pricePerUnit <= 0 || pricePerUnit > 99999999) return bad(res, 'Bulk price per unit must be more than 0');
+  if (availableQty !== null && (!Number.isFinite(availableQty) || availableQty < 0 || availableQty > 1e9)) return bad(res, 'Available quantity is not valid');
+  if (availableQty !== null && availableQty > 0 && availableQty < minQty) return bad(res, 'Available quantity cannot be less than the minimum quantity');
+  if (!['percent', 'amount'].includes(commissionType)) return bad(res, 'Choose the commission type: percent or amount');
+  if (!Number.isFinite(commissionValue) || commissionValue < 0) return bad(res, 'Enter the commission (0 or more)');
+  if (commissionType === 'percent' && commissionValue > 100) return bad(res, 'Commission percent cannot be more than 100');
+  const perUnit = r2(commissionType === 'percent' ? (pricePerUnit * commissionValue) / 100 : commissionValue);
+  if (perUnit >= pricePerUnit) return bad(res, 'Commission per unit must be less than the bulk price per unit');
+
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_bulk_listings
+     SET min_qty = @minQty, price_per_unit = @price, available_qty = @availableQty,
+         commission_type = @commissionType, commission_value = @commissionValue, commission_per_unit = @perUnit,
+         admin_note = CASE WHEN status = 'approved' THEN @note ELSE admin_note END, updated_at = NOW()
+     WHERE id = @id RETURNING *`,
+    {
+      id, minQty, price: r2(pricePerUnit), availableQty, commissionType, commissionValue: r2(commissionValue), perUnit,
+      note: `Edited by ${String(req.user.userName || 'admin').slice(0, 80)}`,
+    }
+  );
+  res.json({ status: 'true', message: `${row.product_name} updated`, listing: listingOut(row) });
 }));
 
 router.post('/api/admin/bulk-listings/:id/reject', ...adminGuard, asyncHandler(async (req, res) => {

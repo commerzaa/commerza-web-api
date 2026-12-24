@@ -120,7 +120,8 @@ async function getPartnerSubscriptionState(pmid) {
   );
   const usedProducts = await db.scalar(
     DB,
-    `SELECT COUNT(*)::int FROM ims_subproduct sp
+    // Plan limit counts products, not variants: a product with 5 sizes / colours is 1 (any variant not deleted).
+    `SELECT COUNT(DISTINCT sp.mprid)::int FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      WHERE mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
     { pmid }
@@ -3033,6 +3034,8 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
   const page = Math.max(1, parseInt(req.query.page || 1, 10) || 1);
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || 25, 10) || 25));
   const offset = (page - 1) * limit;
+  // groupBy=product (Product List): page and count products; each comes with all its matching variants.
+  const byProduct = String(req.query.groupBy || '') === 'product';
 
   let where = 'mp.companyid = @pmid';
   if (statusFilter === 'approved') where += ' AND COALESCE(sp.isverified, 0) = 1';
@@ -3079,9 +3082,27 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
     offset,
   };
 
+  const FILTER_FROM = `FROM ims_subproduct sp
+     JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN product_category pc ON pc.catid = mp.catid
+     LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
+     LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid`;
+  let listWhere = where;
+  let listPaging = 'LIMIT @limit OFFSET @offset';
+  if (byProduct) {
+    const pageMprids = (await db.query(
+      DB,
+      `SELECT sp.mprid ${FILTER_FROM} WHERE ${where} GROUP BY sp.mprid ORDER BY sp.mprid DESC LIMIT @limit OFFSET @offset`,
+      params
+    )).map((r) => Number(r.mprid));
+    params.pageMprids = pageMprids;
+    listWhere = `${where} AND sp.mprid = ANY(@pageMprids::bigint[])`;
+    listPaging = 'LIMIT 5000';
+  }
+
   const total = Number(await db.scalar(
     DB,
-    `SELECT COUNT(*)::int
+    `SELECT ${byProduct ? 'COUNT(DISTINCT sp.mprid)' : 'COUNT(*)'}::int
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN product_category pc ON pc.catid = mp.catid
@@ -3135,9 +3156,9 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
      LEFT JOIN dbo.commerza_brands br ON br.id = mp.brandid
      LEFT JOIN commerza_product_meta pm_meta ON pm_meta.sprid = sp.sprid
-     WHERE ${where}
+     WHERE ${listWhere}
      ORDER BY mp.mprid DESC, sp.sprid DESC
-     LIMIT @limit OFFSET @offset`,
+     ${listPaging}`,
     params
   );
 
@@ -3196,8 +3217,60 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
       total,
       totalPages: Math.max(1, Math.ceil(total / limit)),
     },
+    groupedBy: byProduct ? 'product' : undefined,
   });
 }));
+
+
+/**
+ * Text fields of a product and the most the database columns hold (ims_masterproduct, ims_subproduct,
+ * commerza_product_meta, ims_masterproductattribute). Checked before saving, so the seller is told which field is too
+ * long instead of the database's "value too long for type character varying(300)".
+ */
+const MASTER_TEXT_LIMITS = [
+  ['productTitle', 'Product title', 300],
+  ['shortDescription', 'Short description', 2000],
+  ['keyFeatures', 'Key features', 2000],
+];
+const VARIANT_TEXT_LIMITS = [
+  ['color', 'Colour name', 50],
+  ['colorHex', 'Colour code', 20],
+  ['size', 'Size', 50],
+  ['unit', 'Unit', 50],
+  ['skuCode', 'SKU', 50],
+  ['hsnCode', 'HSN code', 40],
+  ['manufacturerDetails', 'Manufacturer details', 200],
+  ['manufactureDate', 'Manufacture date', 30],
+  ['expiryDate', 'Expiry date', 30],
+  ['batchNo', 'Batch number', 80],
+  ['shelfLife', 'Shelf life', 80],
+  ['countryOfOrigin', 'Country of origin', 80],
+  ['warrantyPeriod', 'Warranty period', 80],
+  ['modelName', 'Model name', 120],
+  ['modelNumber', 'Model number', 120],
+];
+/** '' or what to fix, e.g. "Variant 2 (Blue · M): Colour name is too long: 63 characters (at most 50)." */
+function textLengthProblem(obj, limits, where = '') {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const [key, label, max] of limits) {
+    const v = obj[key];
+    if (v === undefined || v === null) continue;
+    const n = String(v).trim().length;
+    if (n > max) return `${where ? `${where}: ` : ''}${label} is too long: ${n} characters (at most ${max}). Please shorten it.`;
+  }
+  return '';
+}
+function attributesLengthProblem(attrs, where = '') {
+  if (!Array.isArray(attrs)) return '';
+  for (const a of attrs) {
+    const t = String(a?.title ?? '').trim();
+    const val = String(a?.value ?? '').trim();
+    if (t.length > 200) return `${where ? `${where}: ` : ''}Attribute name "${t.slice(0, 30)}…" is too long: ${t.length} characters (at most 200).`;
+    if (val.length > 200) return `${where ? `${where}: ` : ''}Value of "${t || 'attribute'}" is too long: ${val.length} characters (at most 200).`;
+  }
+  return '';
+}
+const variantWhere = (v, i) => `Variant ${i + 1}${[v?.color, v?.size].filter(Boolean).length ? ` (${[v.color, v.size].filter(Boolean).join(' · ')})` : ''}`;
 
 async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v, index }) {
   // These tables take MAX(id) + 1 (no sequence): hold one lock for the rest of the transaction so two shops adding or
@@ -3377,6 +3450,12 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
 
   const variantsInput = Array.isArray(b.variants) && b.variants.length > 0 ? b.variants : [b];
 
+  const tooLong = textLengthProblem(b, MASTER_TEXT_LIMITS)
+    || textLengthProblem(b, VARIANT_TEXT_LIMITS)
+    || attributesLengthProblem(b.attributes)
+    || variantsInput.map((v, i) => textLengthProblem(v, VARIANT_TEXT_LIMITS, variantWhere(v, i)) || attributesLengthProblem(v?.attributes, variantWhere(v, i))).find(Boolean);
+  if (tooLong) return res.status(400).json({ status: 'false', code: 'TEXT_TOO_LONG', message: tooLong });
+
   // Saving the Add Product form twice (double click, or Submit again after it was saved) made the same product twice.
   const sameTitle = String(b.productTitle || '').trim();
   if (sameTitle && b.allowDuplicate !== true) {
@@ -3397,11 +3476,12 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
     }
   }
 
-  if (req.subscriptionState.usedProducts + variantsInput.length > req.subscriptionState.maxProducts) {
+  // One product, however many variants it has.
+  if (req.subscriptionState.usedProducts + 1 > req.subscriptionState.maxProducts) {
     return res.status(403).json({
       status: 'false',
       code: 'PLAN_LIMIT_REACHED',
-      message: `Your current plan allows up to ${req.subscriptionState.maxProducts} product variants. Upgrade your plan to add more.`,
+      message: `Your current plan allows up to ${req.subscriptionState.maxProducts} products. Upgrade your plan to add more.`,
     });
   }
 
@@ -3447,13 +3527,24 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
   }
 
   // Section 3 "Bulk Details" (any seller): checked before anything is saved, then stored with the product as a
-  // Bulk Seller Request for admin.
+  // Bulk Seller Request for admin: b.bulk = one for the product; variants[i].bulk = that size's own (one request each,
+  // named with its colour / size, each approved by admin with its own commission split).
   let bulkRegno = 0;
-  if (b.bulk) {
+  const variantBulkName = (v) => [b.productTitle, v?.color, v?.size].map((x) => String(x || '').trim()).filter(Boolean).join(' · ');
+  const hasVariantBulk = variantsInput.some((v) => v && v.bulk);
+  if (b.bulk || hasVariantBulk) {
     await ensureBulkSchema();
     bulkRegno = await memberRegnoForPartner(pmid, Number(req.user.memberRegno || 0));
+  }
+  if (b.bulk) {
     const check = await readListing({ ...b.bulk, productName: b.productTitle, sprid: null }, pmid);
     if (check.error) return res.status(400).json({ status: 'false', message: `Bulk details: ${check.error}` });
+  }
+  for (let i = 0; i < variantsInput.length; i++) {
+    const v = variantsInput[i];
+    if (!v || !v.bulk) continue;
+    const check = await readListing({ ...v.bulk, productName: variantBulkName(v), sprid: null }, pmid);
+    if (check.error) return res.status(400).json({ status: 'false', message: `${variantWhere(v, i)} bulk details: ${check.error}` });
   }
 
   const created = await db.tx(DB, async (t) => {
@@ -3492,6 +3583,20 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
       if (error) throw Object.assign(new Error(`Bulk details: ${error}`), { status: 400 });
       bulkListingId = Number((await insertListing(values, { pmid, regno: bulkRegno }, t)).id);
     }
+    const variantBulkIds = [];
+    for (let i = 0; i < variantsInput.length; i++) {
+      const v = variantsInput[i];
+      if (!v || !v.bulk) continue;
+      const { error, values } = await readListing({
+        ...v.bulk,
+        productName: variantBulkName(v),
+        description: v.bulk.description || b.shortDescription || '',
+        imageUrl: v.thumbnailUrl || variantsInput[0].thumbnailUrl || '',
+        sprid: sprids[i],
+      }, pmid, t);
+      if (error) throw Object.assign(new Error(`${variantWhere(v, i)} bulk details: ${error}`), { status: 400 });
+      variantBulkIds.push(Number((await insertListing(values, { pmid, regno: bulkRegno }, t)).id));
+    }
 
     const productWide = sprids.filter((_, i) => !variantOffers[i]);
     if (offer && productWide.length) await productOffers.applyOffer(t, productWide, offer);
@@ -3499,7 +3604,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
       if (variantOffers[i]) await productOffers.applyOffer(t, [sprids[i]], variantOffers[i]);
     }
 
-    return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId };
+    return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId, variantBulkIds };
   });
 
   const offerNote = offer
@@ -3507,8 +3612,8 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
     : '';
   res.status(201).json({
     status: 'true',
-    message: (created.bulkListingId
-      ? `Product with ${created.sprids.length} variant(s) and its bulk details submitted for admin approval.`
+    message: (created.bulkListingId || created.variantBulkIds.length
+      ? `Product with ${created.sprids.length} variant(s) and ${created.variantBulkIds.length ? `bulk details for ${created.variantBulkIds.length} size(s)` : 'its bulk details'} submitted for admin approval.`
       : `Product with ${created.sprids.length} variant(s) submitted for admin approval.`) + offerNote,
     ...created,
   });
@@ -3557,7 +3662,7 @@ async function softDeleteProductsTx(t, pmid, { sprids = [], uploadId = 0 } = {})
 /** The shop's latest upload that is still live (not deleted / replaced), with how many of its products are live. */
 async function lastLiveUpload(pmid, runner = null) {
   const sql = `SELECT u.id, u.file_name, u.created_at,
-                      (SELECT COUNT(*)::int FROM commerza_product_meta m JOIN ims_subproduct sp ON sp.sprid = m.sprid
+                      (SELECT COUNT(DISTINCT sp.mprid)::int FROM commerza_product_meta m JOIN ims_subproduct sp ON sp.sprid = m.sprid
                         WHERE m.upload_id = u.id AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}) AS live
                FROM dbo.commerza_product_file_uploads u
                WHERE u.pmid = @pmid AND u.deleted_at IS NULL
@@ -3660,7 +3765,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     return res.status(403).json({
       status: 'false',
       code: 'PLAN_LIMIT_REACHED',
-      message: `Your plan allows ${maxProducts} product variants and ${remainingProducts} are left. Untick some rows or upgrade your plan.`,
+      message: `Your plan allows ${maxProducts} products and ${remainingProducts} are left. Untick some rows or upgrade your plan.`,
     });
   }
 
@@ -3919,10 +4024,10 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
   const pmid = Number(req.user.pmid);
   const mprid = parseInt(req.params.mprid, 10);
   const v = req.body || {};
+  const tooLong = textLengthProblem(v, VARIANT_TEXT_LIMITS) || attributesLengthProblem(v.attributes);
+  if (tooLong) return res.status(400).json({ status: 'false', code: 'TEXT_TOO_LONG', message: tooLong });
 
-  if (req.subscriptionState.usedProducts >= req.subscriptionState.maxProducts) {
-    return res.status(403).json({ status: 'false', code: 'PLAN_LIMIT_REACHED', message: 'Plan variant limit reached.' });
-  }
+  // A variant of a product already counted does not use plan room.
 
   try {
     sharePoints.assertCashbackWithinMrp(sharePoints.parseCashbackPoints(v.cashbackPoints), v.sellMrp);
@@ -3966,6 +4071,8 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
   const pmid = Number(req.user.pmid);
   const sprid = parseInt(req.params.sprid, 10);
   const b = req.body || {};
+  const tooLong = textLengthProblem(b, MASTER_TEXT_LIMITS) || textLengthProblem(b, VARIANT_TEXT_LIMITS) || attributesLengthProblem(b.attributes);
+  if (tooLong) return res.status(400).json({ status: 'false', code: 'TEXT_TOO_LONG', message: tooLong });
 
   const existing = await db.queryOne(
     DB,

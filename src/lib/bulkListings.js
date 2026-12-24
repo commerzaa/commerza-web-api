@@ -7,7 +7,7 @@ const db = require('../db');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
 const { memberRegnoForPartner } = require('./memberAccount');
 const { memberRequests } = require('./businessPackages');
-const { readDeliveryArea, deliveryAreaOut, areaText, deliversTo } = require('./bulkDeliveryArea');
+const { readDeliveryAreas, deliveryAreaOut, deliveryAreasOut, areaText, deliversTo, toRow } = require('./bulkDeliveryArea');
 const { completePincodeArea } = require('./pincodeArea');
 
 const DB = 'shopping';
@@ -57,6 +57,8 @@ function ensureBulkSchema() {
       ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_district VARCHAR(100);
       ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_taluk VARCHAR(100);
       ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_pincodes TEXT;       -- comma separated
+      -- more areas after the main one above: [{ area_level, area_state, area_zone, area_district, area_taluk, area_pincodes }]
+      ALTER TABLE dbo.commerza_bulk_listings ADD COLUMN IF NOT EXISTS area_extra JSONB NOT NULL DEFAULT '[]'::jsonb;
       CREATE INDEX IF NOT EXISTS ix_cbl_pmid ON dbo.commerza_bulk_listings (pmid, id DESC);
       CREATE INDEX IF NOT EXISTS ix_cbl_status ON dbo.commerza_bulk_listings (status, id DESC);
     `)).catch((e) => { ready = null; throw e; });
@@ -114,6 +116,7 @@ function listingOut(r) {
     commissionPerUnit: Number(r.commission_per_unit),
     commissionSplit: splitOut(r),
     deliveryArea: deliveryAreaOut(r),
+    deliveryAreas: deliveryAreasOut(r),
     deliveryAreaText: areaText(r),
     status: r.status,
     rejectReason: r.reject_reason || '',
@@ -165,15 +168,18 @@ async function readListing(body, pmid, runner = null) {
   if (commissionType === 'percent' && commissionValue > 100) return { error: 'Commission percent cannot be more than 100' };
   if ((commissionType === 'amount' ? commissionValue : (pricePerUnit * commissionValue) / 100) >= pricePerUnit) return { error: 'Commission per unit must be less than the bulk price per unit' };
 
-  const area = readDeliveryArea(b.deliveryArea);
-  if (area.error) return { error: area.error };
+  const read = readDeliveryAreas(b);
+  if (read.error) return { error: read.error };
   // Pincode area: every pincode must exist and be in the state; the district comes from them (one district).
-  if (area.values.areaLevel === 'pincode') {
-    const pin = { level: 'pincode', state: area.values.areaState, district: area.values.areaDistrict, pincodes: area.values.areaPincodes };
+  for (const a of read.list) {
+    if (a.areaLevel !== 'pincode') continue;
+    const pin = { level: 'pincode', state: a.areaState, district: a.areaDistrict, pincodes: a.areaPincodes };
     const pinError = await completePincodeArea(pin, { oneDistrict: true });
     if (pinError) return { error: `Delivery area: ${pinError}` };
-    area.values.areaDistrict = pin.district;
+    a.areaDistrict = pin.district;
   }
+  const [mainArea, ...moreAreas] = read.list;
+  const area = { values: { ...mainArea, areaExtra: JSON.stringify(moreAreas.map(toRow)) } };
 
   const unit = await db.queryOne(DB, 'SELECT code, name FROM commerza_units WHERE lower(code) = @code AND is_active = true', { code: unitCode });
   if (!unit) return { error: 'Unknown unit' };
@@ -217,10 +223,10 @@ async function readListing(body, pmid, runner = null) {
 const INSERT_SQL = `INSERT INTO dbo.commerza_bulk_listings
    (pmid, member_regno, sprid, product_name, description, category, image_url, unit_code, unit_label, min_qty,
     price_per_unit, available_qty, commission_type, commission_value, commission_per_unit,
-    area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, status)
+    area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, area_extra, status)
  VALUES (@pmid, @regno, @sprid, @productName, @description, @category, @imageUrl, @unitCode, @unitLabel, @minQty,
          @pricePerUnit, @availableQty, @commissionType, @commissionValue, @commissionPerUnit,
-         @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes, 'pending')
+         @areaLevel, @areaState, @areaZone, @areaDistrict, @areaTaluk, @areaPincodes, @areaExtra::jsonb, 'pending')
  RETURNING *`;
 
 /** Inserts a pending listing from readListing() values; `runner` = a db.tx handle, or null for a plain query. */
@@ -237,9 +243,9 @@ async function insertListing(values, { pmid, regno }, runner = null) {
 const BULK_ITEMS_SQL = `
   SELECT 'seller'::text AS source, l.id, l.sprid, l.product_name AS name, l.description, l.category,
          COALESCE(NULLIF(l.image_url, ''), NULLIF(split_part(COALESCE(sp.productimages, ''), '^', 1), ''), '') AS image_url,
-         l.unit_code AS unit, l.min_qty, l.price_per_unit AS price, sp.sellmrp AS mrp, l.available_qty,
+         l.unit_code AS unit, l.min_qty, l.price_per_unit AS price, sp.sellmrp AS mrp, COALESCE(l.available_qty, sp.stocknet) AS available_qty,
          COALESCE(l.reviewed_at, l.updated_at) AS approved_at, l.pmid,
-         l.area_level, l.area_state, l.area_zone, l.area_district, l.area_taluk, l.area_pincodes,
+         l.area_level, l.area_state, l.area_zone, l.area_district, l.area_taluk, l.area_pincodes, l.area_extra,
          COALESCE(pm.companyname, '') AS seller_name, COALESCE(sd.city, '') AS seller_city, COALESCE(sd.state, '') AS seller_state,
          COALESCE(pm.mobileno, '') AS seller_mobile, COALESCE(pm.address, '') AS seller_address
   FROM dbo.commerza_bulk_listings l

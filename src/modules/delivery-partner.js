@@ -1567,13 +1567,19 @@ router.patch('/api/delivery/notifications/:id/read', ...guard, asyncHandler(asyn
 }));
 
 // ---- Customer Live Order & Rider Location Tracking -----------------------------------------
-router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, res) => {
+/**
+ * Signed in only, and only for the order's own people (it holds the delivery OTP, rider phone and address):
+ *   - the customer / member who placed it (customer_clid = token clid): everything, delivery OTP included
+ *   - the shop it belongs to (merchant token, same pmid): everything except the OTP (the customer's proof of delivery)
+ * Anyone else gets 404, so an order number cannot be used to find out about someone else's order.
+ */
+router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const key = String(req.params.orderNumber || '').trim();
   const row = await db.queryOne(
     DB,
     `SELECT o.id, o.order_number, o.fulfillment_status, o.delivery_method, o.assigned_at, o.updated_at,
-    o.delivery_otp,
+    o.delivery_otp, o.pmid, o.customer_clid,
     o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
     pm.companyname AS shop_name, pm.address AS shop_address,
     sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
@@ -1590,7 +1596,11 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
     { key }
   );
 
-  if (!row) {
+  const u = req.user || {};
+  const isOwner = Boolean(row) && (u.userType === 'customer' || u.userType === 'member')
+    && Number(u.clid) > 0 && Number(row.customer_clid) === Number(u.clid);
+  const isShop = Boolean(row) && u.userType === 'merchant' && Number(u.pmid) > 0 && Number(row.pmid) === Number(u.pmid);
+  if (!row || (!isOwner && !isShop)) {
     return res.status(404).json({ status: 'false', message: 'Order not found' });
   }
 
@@ -1606,7 +1616,7 @@ router.get('/api/orders/:orderNumber/live-tracking', asyncHandler(async (req, re
       orderNumber: row.order_number,
       fulfillmentStatus: row.fulfillment_status,
       deliveryMethod: row.delivery_method,
-      deliveryOtp: (row.delivery_otp && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
+      deliveryOtp: (isOwner && row.delivery_otp && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
         ? String(row.delivery_otp)
         : null,
       assignedAt: row.assigned_at,

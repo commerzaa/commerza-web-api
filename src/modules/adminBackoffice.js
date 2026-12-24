@@ -212,9 +212,30 @@ router.get('/api/admin/bo/:page', ...pageGuard, handle(async (req, res) => {
   const sort = own(def.sorts || {}, q('sort'));
   const orderBy = sort ? `${sort.sql}, ${def.id} DESC` : `${def.id} DESC`;
   const where = conds.join(' AND ');
+  const colSql = def.cols.map(([k, , sql]) => `${sql} AS "${k}"`).join(', ');
+  const paging = { ...params, limit, offset: (pageNo - 1) * limit };
+  const g = def.groupBy && q('variants') !== '1' ? def.groupBy : null;
+  if (g) {
+    // One row per group: the variant the chosen sort puts first stands for it, with counts over the matching variants.
+    const total = await db.scalar(DB, `SELECT COUNT(DISTINCT ${g.key})::int FROM ${def.from} WHERE ${where}`, params);
+    const pickOrder = sort ? `${sort.sql}, ${def.id} ASC` : `${def.id} ASC`;
+    const rows = await db.query(DB, `WITH picked AS (
+        SELECT DISTINCT ON (${g.key}) ${def.id} AS pick, ${g.key} AS gk
+          FROM ${def.from} WHERE ${where}
+         ORDER BY ${g.key}, ${pickOrder}
+      ), agg AS (
+        SELECT ${g.key} AS gk, ${g.aggs.map(([k, sql]) => `${sql} AS "${k}"`).join(', ')}
+          FROM ${def.from} WHERE ${where}
+         GROUP BY ${g.key}
+      )
+      SELECT ${def.id} AS "_id", ${colSql}, ${g.aggs.map(([k]) => `agg."${k}"`).join(', ')}
+        FROM ${def.from} JOIN picked ON picked.pick = ${def.id} JOIN agg ON agg.gk = picked.gk
+       ORDER BY ${sort || !g.aggs.some(([k]) => k === '_last') ? '' : 'agg."_last" DESC NULLS LAST, '}${orderBy} LIMIT @limit OFFSET @offset`, paging);
+    return res.json({ status: 'true', meta, rows, total: Number(total), grouped: true });
+  }
   const total = await db.scalar(DB, `SELECT COUNT(*)::int FROM ${def.from} WHERE ${where}`, params);
-  const rows = await db.query(DB, `SELECT ${def.id} AS "_id", ${def.cols.map(([k, , sql]) => `${sql} AS "${k}"`).join(', ')}
-    FROM ${def.from} WHERE ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, { ...params, limit, offset: (pageNo - 1) * limit });
+  const rows = await db.query(DB, `SELECT ${def.id} AS "_id", ${colSql}
+    FROM ${def.from} WHERE ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, paging);
   return res.json({ status: 'true', meta, rows, total: Number(total) });
 }));
 

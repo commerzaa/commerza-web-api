@@ -404,7 +404,7 @@ async function withProductUsage(requests) {
     if (!usedCache.has(pmid)) {
       usedCache.set(pmid, db.scalar(
         DB,
-        `SELECT COUNT(*)::int FROM ims_subproduct sp
+        `SELECT COUNT(DISTINCT sp.mprid)::int FROM ims_subproduct sp
          JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
          WHERE mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> 3`,
         { pmid }

@@ -279,7 +279,7 @@ const MAX_TOTAL = 1e11;
 
 /** Locks the order row for the rest of the transaction and returns it with what has been collected so far. */
 async function lockOrder(t, id, pmid) {
-  const row = await t.queryOne('SELECT id, status, total_amount, (cash_sent_at IS NOT NULL OR cash_received_at IS NOT NULL) AS cash_sent FROM dbo.commerza_bulk_orders WHERE id = @id AND pmid = @pmid FOR UPDATE', { id, pmid });
+  const row = await t.queryOne('SELECT id, status, total_amount, listing_id, qty, (cash_sent_at IS NOT NULL OR cash_received_at IS NOT NULL) AS cash_sent FROM dbo.commerza_bulk_orders WHERE id = @id AND pmid = @pmid FOR UPDATE', { id, pmid });
   if (!row) return null;
   const paid = Number(await t.scalar('SELECT COALESCE(SUM(amount), 0) AS paid FROM dbo.commerza_bulk_order_payments WHERE order_id = @id', { id }));
   return { ...row, paid };
@@ -549,6 +549,37 @@ router.get('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
   res.json({ status: 'true', order: orderOut(row), payments: (await paymentsOf(row.id)).map(paymentOut) });
 }));
 
+/**
+ * Takes `delta` of the listing's stock (a negative delta gives it back): the listing's available quantity and the linked
+ * product's stock. A listing with a stated quantity cannot be ordered past it (0 = sold out); one without is limited by
+ * the linked product's stock. Run inside the order transaction; throws a stock error (rolls the order back) when there is not enough.
+ */
+async function moveStock(t, listingId, delta) {
+  if (!listingId || !delta) return {};
+  const l = await t.queryOne('SELECT id, sprid, unit_code, available_qty FROM dbo.commerza_bulk_listings WHERE id = @id FOR UPDATE', { id: listingId });
+  if (!l) return {};
+  const p = l.sprid ? await t.queryOne('SELECT stocknet FROM ims_subproduct WHERE sprid = @id FOR UPDATE', { id: l.sprid }) : null;
+  if (delta > 0) {
+    const have = l.available_qty != null ? Number(l.available_qty) : (p && p.stocknet != null ? Number(p.stocknet) : null);
+    if (have !== null && delta > have + 1e-9) {
+      throw Object.assign(new Error(have <= 0 ? 'This product is out of stock' : `Only ${have} ${l.unit_code} in stock. You cannot order ${delta}.`), { stock: true });
+    }
+  }
+  if (l.available_qty != null) {
+    await t.exec('UPDATE dbo.commerza_bulk_listings SET available_qty = GREATEST(0, available_qty - @d) WHERE id = @id', { id: listingId, d: delta });
+  }
+  if (p) {
+    await t.exec(
+      `UPDATE ims_subproduct
+       SET stocknet = GREATEST(0, COALESCE(stocknet, 0) - @d), qty = GREATEST(0, COALESCE(qty, 0) - @d),
+           isoutofstock = (GREATEST(0, COALESCE(stocknet, 0) - @d) <= 0), modifydate = NOW()
+       WHERE sprid = @sprid`,
+      { sprid: l.sprid, d: delta }
+    );
+  }
+  return {};
+}
+
 /** Saves one order with its first payment (or null), inside a transaction. Returns its id. */
 async function insertOrder(t, pmid, v, pay) {
   const row = await t.queryOne(
@@ -594,13 +625,16 @@ router.post('/api/partner/bulk-orders', ...partnerGuard, withSchema, asyncHandle
     pay = p.values;
   }
   if (grandTotal - (pay ? pay.amount : 0) > 0.001 && !orders[0].dueDate) return bad(res, 'Choose the date the pending amount will be paid by');
-  const ids = await db.tx(DB, async (t) => {
+  let ids;
+  try {
+  ids = await db.tx(DB, async (t) => {
     const saved = [];
     let left = pay ? pay.amount : 0;
     for (const v of orders) {
       // The payment fills the orders one after the other, so fully paid ones can go on to admin.
       const part = round2(Math.min(left, v.totalAmount));
       left = round2(left - part);
+      try { await moveStock(t, v.listingId, v.qty); } catch (e) { if (e.stock) e.message = `${v.productName}: ${e.message}`; throw e; }
       saved.push(await insertOrder(t, pmid, v, pay && part > 0 ? { ...pay, amount: part } : null));
     }
     if (saved.length > 1) {
@@ -611,6 +645,7 @@ router.post('/api/partner/bulk-orders', ...partnerGuard, withSchema, asyncHandle
     }
     return saved;
   });
+  } catch (e) { if (e.stock) return bad(res, e.message); throw e; }
   const rows = await Promise.all(ids.map((id) => ownOrder(id, pmid)));
   res.status(201).json({
     status: 'true',
@@ -628,7 +663,9 @@ router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
   const { error, values: v } = await readOrder(req.body, req, current);
   if (error) return bad(res, error);
   // Checked against what was collected with the order row locked (a payment recorded meanwhile is counted).
-  const result = await db.tx(DB, async (t) => {
+  let result;
+  try {
+  result = await db.tx(DB, async (t) => {
     const locked = await lockOrder(t, current.id, pmid);
     if (!locked) return { notFound: true };
     if (locked.cash_sent) return { error: CASH_SENT };
@@ -637,6 +674,15 @@ router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
     }
     if (locked.status !== 'cancelled' && v.totalAmount - locked.paid > 0.001 && !v.dueDate) {
       return { error: 'Choose the date the pending amount will be paid by' };
+    }
+    // Stock follows the order: the old quantity goes back, the new one is taken (a cancelled order holds none).
+    if (locked.status !== 'cancelled') {
+      if (current.listing_id && Number(current.listing_id) === Number(v.listingId)) {
+        await moveStock(t, v.listingId, Number(v.qty) - Number(current.qty));
+      } else {
+        await moveStock(t, current.listing_id ? Number(current.listing_id) : null, -Number(current.qty));
+        await moveStock(t, v.listingId, Number(v.qty));
+      }
     }
     await t.exec(
     `UPDATE dbo.commerza_bulk_orders
@@ -653,6 +699,7 @@ router.put('/api/partner/bulk-orders/:id', ...partnerGuard, withSchema, asyncHan
     );
     return {};
   });
+  } catch (e) { if (e.stock) return bad(res, e.message); throw e; }
   if (result.notFound) return notFound(res);
   if (result.error) return bad(res, result.error);
   const row = await ownOrder(current.id, pmid);
@@ -664,13 +711,20 @@ router.patch('/api/partner/bulk-orders/:id/status', ...partnerGuard, withSchema,
   if (!ORDER_STATUSES.includes(status)) return bad(res, 'Choose a valid status');
   const pmid = Number(req.user.pmid);
   const id = posId(req.params.id);
-  const result = await db.tx(DB, async (t) => {
+  let result;
+  try {
+  result = await db.tx(DB, async (t) => {
     const locked = await lockOrder(t, id, pmid);
     if (!locked) return { notFound: true };
     if (locked.cash_sent && status !== 'delivered') return { error: CASH_SENT }; // it can still be marked delivered
+    const was = locked.status;
+    if (locked.listing_id && was !== status && (status === 'cancelled' || was === 'cancelled')) {
+      await moveStock(t, Number(locked.listing_id), status === 'cancelled' ? -Number(locked.qty) : Number(locked.qty));
+    }
     await t.exec('UPDATE dbo.commerza_bulk_orders SET status = @status, updated_at = NOW() WHERE id = @id', { id, status });
     return {};
   });
+  } catch (e) { if (e.stock) return bad(res, e.message); throw e; }
   if (result.notFound) return notFound(res);
   if (result.error) return bad(res, result.error);
   res.json({ status: 'true', message: `Order marked ${status}`, order: orderOut(await ownOrder(posId(req.params.id), pmid)) });

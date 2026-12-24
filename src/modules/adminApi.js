@@ -1230,7 +1230,9 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
      LEFT JOIN product_subcategory sc ON sc.scatid = mp.subcategoryid
      LEFT JOIN commerza_product_meta meta ON meta.sprid = sp.sprid
      WHERE ${where}
-     ORDER BY mp.mprid DESC, sp.sprid DESC
+     -- latest activity first: a product comes up when it, or any size of it, was added / edited / reviewed
+     ORDER BY (SELECT MAX(COALESCE(s2.modifydate, s2.createddate)) FROM ims_subproduct s2 WHERE s2.mprid = mp.mprid) DESC NULLS LAST,
+              mp.mprid DESC, sp.modifydate DESC NULLS LAST, sp.sprid DESC
      LIMIT @limit OFFSET @offset`,
     params
   );
@@ -1482,6 +1484,7 @@ router.patch('/api/admin/products/:sprid/toggle-active', ...guard, asyncHandler(
     { sprid, active }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
+  announceProducts({ sprids: [sprid] });
   res.json({ status: 'true', message: `Product ${active ? 'activated' : 'deactivated'}`, isactive: active });
 }));
 
@@ -2148,6 +2151,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
     'UPDATE commerza_product_meta SET reject_remark = @remark, updated_at = NOW() WHERE sprid = ANY(@ids::bigint[])',
     { remark: cleanRemark, ids: targetIds }
   ).catch(() => { });
+  announceProducts({ sprids: targetIds });
 
   res.json({
     status: 'true',
@@ -2178,6 +2182,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
     `UPDATE commerza_product_meta SET reject_remark = @remark, updated_at = NOW() WHERE sprid = @sprid`,
     { sprid, remark: action === 'reject' ? String(remark) : '' }
   );
+  announceProducts({ sprids: [sprid] });
 
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
 }));
@@ -2215,6 +2220,23 @@ router.get('/api/admin/product-price-requests', ...guard, asyncHandler(async (re
   });
 }));
 
+/** Tells the owning shops' open Products pages (WebSocket event products.changed) to reload after admin reviewed their products. */
+function announceProducts({ sprids = [], pmids = [] }) {
+  (async () => {
+    const owners = new Set(pmids.map(Number).filter(Boolean));
+    if (sprids.length) {
+      const rows = await db.query(
+        DB,
+        'SELECT DISTINCT mp.companyid AS pmid FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid WHERE sp.sprid = ANY(@ids::bigint[])',
+        { ids: sprids.map(Number) }
+      );
+      rows.forEach((r) => owners.add(Number(r.pmid)));
+    }
+    const live = require('../lib/live');
+    owners.forEach((pmid) => live.publishToShop(pmid, 'products.changed', {}));
+  })().catch(() => { /* live updates are best effort */ });
+}
+
 router.post('/api/admin/product-price-requests/:id/approve', ...guard, asyncHandler(async (req, res) => {
   await priceRequests.ensurePriceRequestSchema();
   const id = parseInt(req.params.id, 10) || 0;
@@ -2229,9 +2251,10 @@ router.post('/api/admin/product-price-requests/:id/approve', ...guard, asyncHand
       if (done.error) return { code: 400, message: done.error };
     }
     await t.exec("UPDATE dbo.commerza_product_price_requests SET status = 'approved', reviewed_by = @by, reviewed_at = NOW() WHERE id = @id", { id, by });
-    return { kind: r.kind };
+    return { kind: r.kind, pmid: r.pmid };
   });
   if (out.code) return res.status(out.code).json({ status: 'false', message: out.message });
+  announceProducts({ pmids: [out.pmid] });
   res.json({ status: 'true', message: out.kind === 'price' ? 'Price change approved: the new price is live.' : 'Offer approved: it runs on its dates.' });
 }));
 
@@ -2239,12 +2262,13 @@ router.post('/api/admin/product-price-requests/:id/reject', ...guard, asyncHandl
   await priceRequests.ensurePriceRequestSchema();
   const reason = String(req.body?.reason || '').trim().slice(0, 300);
   if (reason.length < 3) return res.status(400).json({ status: 'false', message: 'Enter the reason for rejecting (the seller sees it).' });
-  const n = await db.exec(
+  const done = await db.query(
     DB,
-    "UPDATE dbo.commerza_product_price_requests SET status = 'rejected', reject_reason = @reason, reviewed_by = @by, reviewed_at = NOW() WHERE id = @id AND status = 'pending'",
+    "UPDATE dbo.commerza_product_price_requests SET status = 'rejected', reject_reason = @reason, reviewed_by = @by, reviewed_at = NOW() WHERE id = @id AND status = 'pending' RETURNING pmid",
     { id: parseInt(req.params.id, 10) || 0, reason, by: String(req.user.userName || 'admin').slice(0, 120) }
   );
-  if (!n) return res.status(404).json({ status: 'false', message: 'This request is no longer waiting.' });
+  if (!done.length) return res.status(404).json({ status: 'false', message: 'This request is no longer waiting.' });
+  announceProducts({ pmids: [done[0].pmid] });
   res.json({ status: 'true', message: 'Rejected: the product keeps its current price.' });
 }));
 

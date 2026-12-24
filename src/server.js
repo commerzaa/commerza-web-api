@@ -5,6 +5,7 @@ const app = require('./app');
 const db = require('./db');
 const routes = require('./routes');
 const storage = require('./lib/storage');
+const live = require('./lib/live');
 let stopOrderCpSharePointWorker = null;
 
 const server = app.listen(config.port, () => {
@@ -29,10 +30,13 @@ if (config.backgroundJobs) {
   require('./lib/productOffers').startOfferResetJob();
 }
 
+// Live updates: WebSocket on the same port at /ws (lib/live.js).
+live.attach(server);
+
 // Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
 storage.startSync();
 
-const shutdown = async () => { storage.stopSync(); stopOrderCpSharePointWorker?.(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
+const shutdown = async () => { storage.stopSync(); stopOrderCpSharePointWorker?.(); live.close(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));

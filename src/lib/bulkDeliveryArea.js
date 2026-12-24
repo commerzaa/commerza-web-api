@@ -33,6 +33,46 @@ function readDeliveryArea(input) {
   };
 }
 
+const MAX_AREAS = 20;
+const toRow = (v) => ({
+  area_level: v.areaLevel, area_state: v.areaState, area_zone: v.areaZone, area_district: v.areaDistrict, area_taluk: v.areaTaluk,
+  area_pincodes: (v.areaPincodes || []).join(','),
+});
+const sameArea = (a, b) => ['area_level', 'area_state', 'area_zone', 'area_district', 'area_taluk', 'area_pincodes'].every((k) => low(a[k]) === low(b[k]));
+
+/**
+ * Reads the seller's list of delivery areas (body.deliveryAreas, or the single body.deliveryArea). Each is checked like one area.
+ * All India covers everything, so it is kept alone. Returns { error } or { list: [values...] } (the first is the main area).
+ */
+function readDeliveryAreas(input) {
+  const raw = Array.isArray(input?.deliveryAreas) && input.deliveryAreas.length ? input.deliveryAreas : [input?.deliveryArea];
+  if (raw.length > MAX_AREAS) return { error: `Delivery area: add at most ${MAX_AREAS} areas` };
+  const list = [];
+  for (let n = 0; n < raw.length; n += 1) {
+    const one = readDeliveryArea(raw[n]);
+    if (one.error) return { error: raw.length > 1 ? `${one.error} (area ${n + 1})` : one.error };
+    if (!list.some((x) => sameArea(toRow(x.values), toRow(one.values)))) list.push(one);
+  }
+  const all = list.find((x) => !x.values.areaLevel);
+  return { list: (all ? [all] : list).map((x) => x.values) };
+}
+
+/** Extra areas (after the main one) as saved in area_extra; always an array of rows. */
+function extraAreas(r) {
+  const v = typeof r.area_extra === 'string' ? (() => { try { return JSON.parse(r.area_extra); } catch { return []; } })() : r.area_extra;
+  return Array.isArray(v) ? v : [];
+}
+
+/** All areas of a listing row (the main one first), as rows; [] = All India. */
+function allAreaRows(r) {
+  return r.area_level ? [r, ...extraAreas(r)] : [];
+}
+
+/** The saved areas in the shape the form sends: [{ areaLevel, ... }], the main area first. */
+function deliveryAreasOut(r) {
+  return [deliveryAreaOut(r), ...extraAreas(r).map(deliveryAreaOut)];
+}
+
 /** The saved area in the shape the form sends. */
 function deliveryAreaOut(r) {
   return {
@@ -45,8 +85,12 @@ function deliveryAreaOut(r) {
   };
 }
 
-/** "All India", "Malappuram, Kerala", "Pincodes 676101, 676307 (Malappuram, Kerala)". */
+/** "All India", "Malappuram, Kerala", "Pincodes 676101, 676307 (Malappuram, Kerala)"; several areas are joined with "; ". */
 function areaText(r) {
+  return [r, ...extraAreas(r)].map(oneAreaText).join('; ');
+}
+
+function oneAreaText(r) {
   if (!r.area_level) return 'All India';
   const names = [r.area_taluk, r.area_zone, r.area_district, r.area_state].filter(Boolean).join(', ');
   if (r.area_level !== 'pincode') return names;
@@ -100,7 +144,7 @@ async function linkTaluks(areas, listings, shopCity) {
 
 /** Where a Bulk shop is: the areas of its active Bulk packages (request ids) and its own pincode. */
 async function bulkViewer(pmid, requestIds) {
-  const [areas, shop, listings] = await Promise.all([
+  const [areas, shop, listingRows] = await Promise.all([
     db.query(
       DB,
       `SELECT ${effectiveAreaSql()}
@@ -117,10 +161,12 @@ async function bulkViewer(pmid, requestIds) {
     ),
     db.query(
       DB,
-      `SELECT DISTINCT area_level, area_state, area_district, area_taluk, area_pincodes FROM dbo.commerza_bulk_listings
-       WHERE status = 'approved' AND area_level IN ('zone', 'taluk', 'pincode')`
+      `SELECT area_level, area_state, area_zone, area_district, area_taluk, area_pincodes, area_extra FROM dbo.commerza_bulk_listings
+       WHERE status = 'approved' AND area_level IS NOT NULL`
     ),
   ]);
+  // Every area of every approved listing (the extra ones too), one row each.
+  const listings = listingRows.flatMap((l) => allAreaRows(l)).filter((l) => ['zone', 'taluk', 'pincode'].includes(l.area_level));
   const pincode = /^\d{6}$/.test(String(shop?.pincode || '').trim()) ? String(shop.pincode).trim() : '';
   // Without a package area the shop's own pincode decides.
   const place = pincode && !areas.length ? await lookupPincode(pincode) : null;
@@ -149,7 +195,14 @@ function viewerAreaText(viewer) {
  * SQL condition: listing `alias` is the viewer's own or delivers to the viewer's area. Adds its values to params.
  * nearby: also the pincode listings of the same taluk as the viewer's pincodes.
  */
-function deliversTo(viewer, params, { alias = 'i', nearby = true } = {}) {
+function deliversTo(viewer, params, { alias = 'i', nearby = true, extra = false, main = false } = {}) {
+  if (!extra) {
+    // A listing also delivers to the viewer when any of its extra areas (area_extra) does.
+    const rows = `jsonb_to_recordset(COALESCE(${alias}.area_extra, '[]'::jsonb)) AS x(area_level text, area_state text, area_zone text, area_district text, area_taluk text, area_pincodes text)`;
+    const main = deliversTo(viewer, params, { alias, nearby, extra: true, main: true });
+    const more = deliversTo(viewer, params, { alias: 'x', nearby, extra: true });
+    return `(${main} OR EXISTS (SELECT 1 FROM ${rows} WHERE ${more}))`;
+  }
   const c = (name) => `${alias}.area_${name}`;
   const is = (level) => `${c('level')} = '${level}'`;
   const same = (name, param) => `lower(trim(${c(name)})) = @${param}`;
@@ -157,7 +210,7 @@ function deliversTo(viewer, params, { alias = 'i', nearby = true } = {}) {
   const listPins = `string_to_array(${c('pincodes')}, ',')`;
   params.vPmid = viewer.pmid;
   params.vPins = viewer.pincode ? [viewer.pincode] : [];
-  const ors = [`${c('level')} IS NULL`, `${alias}.pmid = @vPmid`];
+  const ors = main ? [`${c('level')} IS NULL`, `${alias}.pmid = @vPmid`] : [];
   if (!viewer.fromPackage) ors.push(`(${is('pincode')} AND ${listPins} && @vPins::text[])`);
 
   viewer.areas.forEach((a, n) => {
@@ -191,7 +244,7 @@ function deliversTo(viewer, params, { alias = 'i', nearby = true } = {}) {
     ors.push(`(${inState} AND (${is('state')} OR (${is('zone')} AND ${anyOf('zone', `vZones${n}`)})
       OR (${same('district', `vDistrict${n}`)} AND (${part}))))`);
   });
-  return `(${ors.join(' OR ')})`;
+  return ors.length ? `(${ors.join(' OR ')})` : 'FALSE';
 }
 
-module.exports = { taluksOfPlace, taluksOfPincodes, readDeliveryArea, deliveryAreaOut, areaText, bulkViewer, viewerAreaText, deliversTo };
+module.exports = { taluksOfPlace, taluksOfPincodes, readDeliveryArea, readDeliveryAreas, deliveryAreaOut, deliveryAreasOut, extraAreas, allAreaRows, toRow, areaText, bulkViewer, viewerAreaText, deliversTo };

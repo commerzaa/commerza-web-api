@@ -77,6 +77,11 @@ function readOffer(input = {}) {
   const endAt = ds
     ? (overnight ? addDays(at(lastDayStr, de), 1) : at(lastDayStr, de))
     : at(lastDayStr, '23:59', 59);
+  // A window that is already over would be saved and then wiped by resetExpiredOffers within minutes (the seller or
+  // admin sees "approved" and the offer silently vanishes), so say so now.
+  if (endAt.getTime() <= Date.now()) {
+    return { error: 'This offer\'s end time has already passed today. Choose a later end time or end date.' };
+  }
   return {
     values: {
       type, value: round2(value), days, startDate,
