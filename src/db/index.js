@@ -180,10 +180,16 @@ async function procExec(db, name, params = {}, client) {
   return rows;
 }
 
-/** Transaction helper: await tx('shopping', async (t) => { await t.exec(sql, params); ... }) */
+/**
+ * Transaction helper: await tx('shopping', async (t) => { await t.exec(sql, params); ... })
+ * t.afterCommit(fn) runs fn once the transaction has committed (skipped on rollback), e.g. a live update about the
+ * rows just written, so a client reloading on that update already sees them.
+ */
 async function tx(db, fn) {
   const client = await getPool(db).connect();
+  const afterCommit = [];
   const t = {
+    afterCommit: (cb) => { afterCommit.push(cb); },
     query: async (sql, p) => (await run(db, sql, p, client)).rows,
     queryOne: async (sql, p) => (await run(db, sql, p, client)).rows[0] || null,
     scalar: async (sql, p) => { const r = (await run(db, sql, p, client)).rows[0]; return r ? r[Object.keys(r)[0]] : null; },
@@ -195,6 +201,9 @@ async function tx(db, fn) {
     await client.query('BEGIN');
     const result = await fn(t);
     await client.query('COMMIT');
+    for (const cb of afterCommit) {
+      try { cb(); } catch (e) { console.error('afterCommit callback failed:', e.message); }
+    }
     return result;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ignore */ }

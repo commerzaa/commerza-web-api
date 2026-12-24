@@ -76,12 +76,12 @@ function groupIcon(name) {
 
 function mapProductRow(r, attrs = []) {
   // Same rule as order pricing (lib/productPrice), so the order total matches what the storefront shows.
-  const { mrp, price, offerWindowActive } = sellingPrice(r);
+  const { mrp, price } = sellingPrice(r);
   const originalPrice = mrp > price ? mrp : price;
+  // Only a real difference between MRP and the price being charged. The stored discountpercentage is not used when
+  // the two are equal: it can hold a stale value (e.g. 1) from creation or an ended offer and showed as "-1% OFF".
   const discountPercent =
-    originalPrice > price
-      ? Math.round(((originalPrice - price) / originalPrice) * 100)
-      : offerWindowActive ? Number(r.discountpercentage || 0) : 0;
+    originalPrice > price ? Math.round(((originalPrice - price) / originalPrice) * 100) : 0;
   // A product without its own photo shows the image Admin set on its subcategory / category, then the placeholder.
   const ownImages = parseGalleryUrls(r.productimages);
   const galleryImages = ownImages.length > 0 ? ownImages : [safeImageUrl(r.fallback_image)];

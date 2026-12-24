@@ -10,6 +10,15 @@ function notFound(req, res) {
 function errorHandler(err, req, res, next) {
   console.error(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`, err.message, err.sql ? `\nSQL: ${err.sql}` : '');
   if (res.headersSent) return next(err);
+  // Postgres 22001 "value too long for type character varying(N)": a text the user typed is longer than its column.
+  if (err.code === '22001') {
+    const max = /varying\((\d+)\)/.exec(String(err.message || ''))?.[1];
+    return res.status(400).json({
+      status: 'false',
+      code: 'TEXT_TOO_LONG',
+      message: `One of the text fields is too long${max ? ` (a field here holds at most ${max} characters)` : ''}. Please shorten the long entries and try again.`,
+    });
+  }
   const code = err.status || err.statusCode || 500;
   res.status(code).json({
     status: 'false',

@@ -188,13 +188,38 @@ function productFilters(where, temp) {
 }
 const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []) => page(slug, {
   title, group, where, actions, id: 's.sprid', date: 's.createddate',
+  // One row per product (its colours / sizes together), opened in View Details to review each variant. Counted over
+  // the variants this page lists: _n variants here, _pending waiting for QC, _q total stock, _pmin / _pmax price range.
+  // ?variants=1 lists every variant (CSV export).
+  groupBy: {
+    key: 's.mprid',
+    aggs: [
+      ['_n', 'COUNT(*)'],
+      ['_pending', 'COUNT(*) FILTER (WHERE COALESCE(s.isverified, 0) = 0)'],
+      ['_failed', 'COUNT(*) FILTER (WHERE s.isverified = 2)'],
+      ['_active', 'COUNT(*) FILTER (WHERE COALESCE(s.isactive, false))'],
+      ['_q', 'SUM(COALESCE(s.stocknet, 0))'],
+      ['_pmin', `MIN(${SELLING})`],
+      ['_pmax', `MAX(${SELLING})`],
+      ['_mrpmax', 'MAX(COALESCE(s.sellmrp, 0))'],
+      // latest activity of any size (added / edited / reviewed): the list shows the most recently touched product first
+      ['_last', temp ? 'MAX(s.sprid)::numeric' : 'EXTRACT(EPOCH FROM MAX(COALESCE(s.modifydate, s.createddate)))::numeric'],
+      ['_colors', "string_agg(DISTINCT NULLIF(trim(s.color), ''), ', ')"],
+      ['_sizes', "string_agg(DISTINCT NULLIF(trim(s.size), ''), ', ')"],
+      ['_oflive', temp ? '0' : 'COUNT(*) FILTER (WHERE s.offer_type IS NOT NULL)'],
+      ['_ofw', temp ? '0' : `COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM dbo.commerza_product_price_requests r
+        WHERE r.sprid = s.sprid AND r.kind = 'offer' AND r.status = 'pending'))`],
+    ],
+  },
   // GST rate and cashback points live in commerza_product_meta (live products only; draft _temp rows have none).
   from: `ims_subproduct${temp} s JOIN ims_masterproduct${temp} p ON p.mprid = s.mprid LEFT JOIN portal_master m ON m.pmid = p.companyid LEFT JOIN product_category c ON c.catid = p.catid
     LEFT JOIN commerza_shop_details sd ON sd.pmid = p.companyid${temp ? '' : ' LEFT JOIN commerza_product_meta gm ON gm.sprid = s.sprid'}`,
   cols: [['id', 'ID', 's.sprid'], ['mprid', 'Product ID', 's.mprid'], ['t', 'Product', 'p.producttitle'], ['code', 'Code', 's.subprcode'],
   ['sku', 'SKU', 's.prskucode'], ['color', 'Color', 's.color'], ['colorHex', 'Color Hex', temp ? "''" : 's.color_hex'], ['size', 'Size', 's.size'],
   ['img', 'Image', 's.productimages'],
-  ['variants', 'Variants', `(SELECT COUNT(*)::int FROM ims_subproduct${temp} v WHERE v.mprid = s.mprid)`],
+  ['variants', 'Variants', temp
+    ? `(SELECT COUNT(*)::int FROM ims_subproduct${temp} v WHERE v.mprid = s.mprid)`
+    : '(SELECT COUNT(*)::int FROM ims_subproduct v WHERE v.mprid = s.mprid AND COALESCE(v.isverified, 0) <> 3)'],
   ['m', 'Shop', 'm.companyname'], ['gstin', 'Shop GSTIN', "COALESCE(sd.gst_number, '')"], ['c', 'Category', 'c.catname'],
   ['mrp', 'MRP', 'COALESCE(s.sellmrp, 0)', 'money'], ['p', 'Selling Price', SELLING, 'money'],
   ['disc', 'Discount %', `CASE WHEN COALESCE(s.sellmrp, 0) > 0 AND ${SELLING} < s.sellmrp THEN ROUND((s.sellmrp - ${SELLING}) * 100 / s.sellmrp, 2) ELSE 0 END`],
@@ -206,6 +231,12 @@ const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []
   ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...offerCols(temp),
   // Price / offer changes of a live product waiting for admin (Price / Offer Changes page); the live price stays until then.
   ['pc', 'Price change waiting', temp ? '0' : "(SELECT COUNT(*)::int FROM dbo.commerza_product_price_requests r WHERE r.sprid = s.sprid AND r.status = 'pending')"],
+  // A new offer the seller asked for, waiting on Price / Offer Changes: { offerType, offerValue, startDate, endDate, ... }.
+  ['ofw', 'Offer waiting', temp ? 'NULL::jsonb' : `(SELECT r.offer_json FROM dbo.commerza_product_price_requests r
+    WHERE r.sprid = s.sprid AND r.kind = 'offer' AND r.status = 'pending' ORDER BY r.id DESC LIMIT 1)`],
+  // The same for any variant of the product (grouped rows).
+  ['pcAll', 'Price changes waiting (product)', temp ? '0' : `(SELECT COUNT(*)::int FROM dbo.commerza_product_price_requests r
+    JOIN ims_subproduct pv ON pv.sprid = r.sprid WHERE pv.mprid = s.mprid AND r.status = 'pending')`],
   ...extraCols],
   filters: productFilters(where, temp),
   sorts: {
@@ -233,7 +264,9 @@ prod(RAW, 'uploaded-products', 'Excel Uploaded Products', 'COALESCE(s.isverified
   [pActivate, pDeactivate, pReject], '',
   [['file', 'Upload File', "COALESCE((SELECT u.file_name FROM commerza_product_file_uploads u WHERE u.id = gm.upload_id), '')"]]);
 // Products a seller has put on offer (Add / Edit Product → Offer, or Offer Products); ended offers are reset within minutes.
-prod(RAW, 'offer-listing', 'Offer Products', 'COALESCE(s.isverified,0) <> 3 AND s.offer_type IS NOT NULL');
+// Also offers still waiting for admin (approved on Price / Offer Changes), so a new offer shows here at once.
+prod(RAW, 'offer-listing', 'Offer Products', `COALESCE(s.isverified,0) <> 3 AND (s.offer_type IS NOT NULL OR EXISTS (
+  SELECT 1 FROM dbo.commerza_product_price_requests r WHERE r.sprid = s.sprid AND r.kind = 'offer' AND r.status = 'pending'))`);
 page('bulk-listing', {
   title: 'Bulk List', group: RAW, from: 'excel_product e LEFT JOIN portal_master m ON m.pmid = e.branchid', id: 'e.id', date: 'e.createddate',
   cols: [['id', 'ID', 'e.id'], ['code', 'Code', 'e.code'], ['t', 'Product', 'e.producttitle'], ['m', 'Merchant', 'm.companyname'], ['p', 'Price', 'e.sellmrp', 'money'],

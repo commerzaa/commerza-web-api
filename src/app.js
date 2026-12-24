@@ -59,6 +59,9 @@ app.use(params);
 app.use(require('./lib/GetIP').requestContext); // replaces HttpContext.Current for GetIP.GetLocalIP()
 // franchise/GetIP (also used by merchant and admin libs) has its own AsyncLocalStorage; without this, GetLocalIP() with no req returns "No Ip Fetched."
 app.use(require('./lib/franchise/GetIP').requestContext);
+// Live updates for the back office: a seller / member / customer write admins review tells open admin pages to reload.
+app.use(require('./lib/live').adminActivity());
+app.use(require('./lib/live').catalogActivity());
 
 // Static uploads (legacy folders: Member_Image, KYC_Images, TicketCenterImage, UploadedBills, ...)
 fs.mkdirSync(config.uploadDir, { recursive: true });

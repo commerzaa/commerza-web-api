@@ -101,4 +101,4 @@ const requireType = (...types) => (req, res, next) =>
   (req.user && types.includes(req.user.userType)) ? next()
     : res.status(403).json({ status: 'false', message: 'Forbidden' });
 
-module.exports = { signToken, auth, optionalAuth, requireType };
+module.exports = { signToken, auth, optionalAuth, requireType, isSessionActive };

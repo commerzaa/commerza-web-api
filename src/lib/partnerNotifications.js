@@ -27,9 +27,15 @@ function ensureNotificationSchema() {
 }
 
 /** Adds a notification inside the transaction `t`. Call ensureNotificationSchema() before the transaction. */
-const notifyPartner = (t, { pmid, type, title, message, link = '' }) => t.exec(
-  'INSERT INTO dbo.commerza_partner_notifications (pmid, type, title, message, link) VALUES (@pmid, @type, @title, @message, @link)',
-  { pmid, type, title: String(title).slice(0, 200), message: String(message).slice(0, 1000), link }
-);
+/** Saves a notification for the shop and tells its open partner portal (live 'notification.new', after commit). */
+const notifyPartner = async (t, { pmid, type, title, message, link = '' }) => {
+  const n = await t.exec(
+    'INSERT INTO dbo.commerza_partner_notifications (pmid, type, title, message, link) VALUES (@pmid, @type, @title, @message, @link)',
+    { pmid, type, title: String(title).slice(0, 200), message: String(message).slice(0, 1000), link }
+  );
+  const announce = () => require('./live').publishToShop(pmid, 'notification.new', { type, title: String(title).slice(0, 200) });
+  if (typeof t.afterCommit === 'function') t.afterCommit(announce); else announce();
+  return n;
+};
 
 module.exports = { ensureNotificationSchema, notifyPartner };
