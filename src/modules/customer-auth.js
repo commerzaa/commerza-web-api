@@ -598,6 +598,34 @@ router.post('/api/CustomerLogoutAll', customerAuth, asyncHandler(async (req, res
   return res.json({ status: 'true', message: `Signed out of ${rows.length} session(s) on all devices.`, sessions: rows.length });
 }));
 
+// auth (customer): soft-deletes the customer account without removing DB rows.
+// Blocks future logins with the old password while allowing re-registration with the same mobile/email.
+router.post('/api/CustomerDeleteAccount', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  const customer = await loadCustomer(shop, clid);
+  const memberRegno = Number(customer?.member_regno || memberPlidOf(req) || 0);
+
+  await ensureRefreshTable();
+  await db.tx('shopping', async (t) => {
+    await t.exec('update dbo.tbl_customerlogin set active = 0 where clid = @clid', { clid });
+    await t.exec('update dbo.tbl_customerloginhistory set status = 0 where plid = @clid and status = 1', { clid });
+    await t.exec('delete from dbo.commerza_customer_refresh_tokens where clid = @clid', { clid });
+  });
+
+  if (Number.isInteger(memberRegno) && memberRegno > 0) {
+    await db.exec(
+      'affiliate',
+      'update dbo.member_login set status = false where regno = @regno',
+      { regno: memberRegno }
+    );
+  }
+
+  return res.json({
+    status: 'true',
+    message: 'Account deleted. You can register again anytime.',
+  });
+}));
+
 async function loadCustomer(q, clid) {
   return q.queryOne(`select ${CUSTOMER_COLUMNS} from dbo.tbl_customerlogin where clid = @clid and did = @did limit 1`, { clid, did: DID });
 }
