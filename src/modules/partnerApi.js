@@ -872,6 +872,24 @@ router.post('/api/partner/activate-merchant', authLimiter, asyncHandler(async (r
   });
 }));
 
+/**
+ * Business types whose package is active for the member, and the member's activated shops with `packageActive` (that shop's
+ * type has an active package), those first: a shop with no package (e.g. a Seller shop of a member who only bought Bulk
+ * Marketers) is opened last and is not the default. `needsActivation`: active package types with no activated shop yet.
+ */
+async function memberShopsWithPackages(member) {
+  const { memberRequests } = require('../lib/businessPackages');
+  const [all, requests] = await Promise.all([memberShops(member), memberRequests(Number(member.regno)).catch(() => [])]);
+  const activeTypes = new Set(requests.filter((r) => r.status === 'approved' && r.active).map((r) => String(r.businessType || '').trim().toLowerCase()));
+  const shops = all.filter((shop) => shop.activated && shop.active !== false)
+    .map((shop) => ({ ...shop, packageActive: activeTypes.has(String(shop.businessType || '').trim().toLowerCase()) }))
+    .sort((a, b) => Number(b.packageActive) - Number(a.packageActive));
+  const have = new Set(shops.map((x) => String(x.businessType || '').trim().toLowerCase()));
+  const needsActivation = [...activeTypes].filter((t) => t && !have.has(t));
+  const displayType = (low) => requests.find((r) => String(r.businessType || '').trim().toLowerCase() === low)?.businessType || low;
+  return { shops, needsActivation: needsActivation.map(displayType) };
+}
+
 const memberPartnerAccountStatus = asyncHandler(async (req, res) => {
   const regno = Number(req.user?.plid || 0);
   const member = await db.queryOne(
@@ -881,14 +899,14 @@ const memberPartnerAccountStatus = asyncHandler(async (req, res) => {
   );
   if (!member) return res.json({ status: 'true', activated: false, shops: [] });
   const loginId = memberLoginId(member);
-  const shops = (await memberShops(member))
-    .filter((shop) => shop.activated && shop.active !== false)
-    .map((shop) => ({
+  const { shops: ranked, needsActivation } = await memberShopsWithPackages(member);
+  const shops = ranked.map((shop) => ({
       plid: shop.plid,
       pmid: shop.pmid,
       loginId: shop.loginId,
       companyName: shop.companyName || '',
       businessType: shop.businessType || 'Partner Shop',
+      packageActive: shop.packageActive,
     }));
   const firstShop = shops[0];
   res.json({
@@ -899,6 +917,7 @@ const memberPartnerAccountStatus = asyncHandler(async (req, res) => {
     companyName: firstShop?.companyName || '',
     businessType: firstShop?.businessType || 'Seller',
     shops,
+    needsActivation,
   });
 });
 
@@ -1034,7 +1053,7 @@ router.post('/api/member/open-partner', auth, requireType('member'), asyncHandle
   const member = await findMemberByRegno(regno);
   if (!member) return res.status(404).json({ status: 'false', message: 'Member account not found.' });
 
-  const shops = (await memberShops(member)).filter((shop) => shop.activated && shop.active !== false);
+  const { shops } = await memberShopsWithPackages(member);
   if (!shops.length) {
     return res.status(403).json({ status: 'false', message: 'No activated Partner account is linked to this member.' });
   }
@@ -4710,6 +4729,7 @@ router.put('/api/partner/offer-products', ...guard, requireApprovedSubscription,
     offerValue: b.offerValue ?? b.value,
   });
   if (read.error) return res.status(400).json({ status: 'false', message: read.error });
+  if (read.values.type === 'amount') return res.status(400).json({ status: 'false', message: 'Offers are a percentage off (1 to 90%). Choose the percentage.' });
   if (read.values.type === 'fixed' && scope === 'product') {
     return res.status(400).json({ status: 'false', message: 'An exact offer price can be set on one variant only' });
   }
