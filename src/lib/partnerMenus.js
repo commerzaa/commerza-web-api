@@ -53,7 +53,7 @@ const PARTNER_MENU_GROUPS = [
   },
   {
     key: 'services', label: 'Profession & Services', feature: 'service', items: [
-      { key: 'services.setup', label: 'Profession / Service Setup', required: true },
+      { key: 'services.setup', label: 'Profession / Service Setup' },
       { key: 'services.bookings', label: 'My Bookings' },
     ],
   },
@@ -154,10 +154,12 @@ function parseStored(value) {
 function resolveMenuKeys(type) {
   const defaults = defaultMenuKeys(type);
   const stored = parseStored(type.menu_keys);
-  if (!stored || !stored.enabled) return defaults;
+  const isServiceType = featureOfType(type) === 'service';
+  const filterService = (k) => isServiceType || !k.startsWith('services.');
+  if (!stored || !stored.enabled) return defaults.filter(filterService);
   const on = new Set(stored.enabled);
   const seen = new Set(stored.seen);
-  return ALL_KEYS.filter((k) => REQUIRED_KEYS.includes(k) || on.has(k) || (!seen.has(k) && defaults.includes(k)));
+  return ALL_KEYS.filter((k) => filterService(k) && (REQUIRED_KEYS.includes(k) || on.has(k) || (!seen.has(k) && defaults.includes(k))));
 }
 
 /**
