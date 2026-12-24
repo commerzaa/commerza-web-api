@@ -156,18 +156,18 @@ async function Registration(SponsorID, Email, password, currency, country, usern
       const cleanEmail = Email.trim().toLowerCase();
       const cleanMobile = String(MobileNo || '').trim();
       const cleanPan = String(pancard || '').trim();
-      if (cleanMobile && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE mobile = @m LIMIT 1', { m: cleanMobile })) {
+      if (cleanMobile && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master mm LEFT JOIN dbo.member_login ml ON ml.regno = mm.regno WHERE mm.mobile = @m AND COALESCE(ml.status, true) = true LIMIT 1', { m: cleanMobile })) {
         return 'Mobile No. Allready Exists !';
       }
-      if (cleanEmail && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(emailid) = lower(@e) LIMIT 1', { e: cleanEmail })) {
+      if (cleanEmail && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master mm LEFT JOIN dbo.member_login ml ON ml.regno = mm.regno WHERE lower(mm.emailid) = lower(@e) AND COALESCE(ml.status, true) = true LIMIT 1', { e: cleanEmail })) {
         return 'Email ID Allready Exists !';
       }
-      if (cleanPan && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(panno) = lower(@p) LIMIT 1', { p: cleanPan })) {
+      if (cleanPan && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master mm LEFT JOIN dbo.member_login ml ON ml.regno = mm.regno WHERE lower(mm.panno) = lower(@p) AND COALESCE(ml.status, true) = true LIMIT 1', { p: cleanPan })) {
         return 'Pan No. Allready Exists !';
       }
 
       const cleanUsername = String(username || '').trim();
-      if (cleanUsername && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master WHERE lower(username) = lower(@u) LIMIT 1', { u: cleanUsername })) {
+      if (cleanUsername && await db.scalar('affiliate', 'SELECT 1 FROM dbo.member_master mm LEFT JOIN dbo.member_login ml ON ml.regno = mm.regno WHERE lower(mm.username) = lower(@u) AND COALESCE(ml.status, true) = true LIMIT 1', { u: cleanUsername })) {
         return 'Username Allready Exists !';
       }
 
