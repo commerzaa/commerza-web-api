@@ -5173,7 +5173,16 @@ router.get('/api/partner/orders/pending-count', ...guard, asyncHandler(async (re
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
   const pendingCount = Number(
-    await db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_orders WHERE pmid = @pmid AND fulfillment_status = 'pending'`, { pmid }) || 0
+    await db.scalar(
+      DB,
+      `SELECT COUNT(*)::int
+       FROM commerza_orders o
+       LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+       WHERE o.pmid = @pmid AND o.fulfillment_status = 'pending'
+         AND (r.routing_status IS NULL OR r.routing_status NOT IN
+           ('franchise_rejected','franchise_escalated','expired','shop_rejected'))`,
+      { pmid }
+    ) || 0
   );
   res.json({ status: 'true', pendingCount });
 }));
@@ -5190,7 +5199,7 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
 
   let where = `o.pmid = @pmid
     AND (r.routing_status IS NULL OR r.routing_status NOT IN
-      ('awaiting_franchise_approval','franchise_rejected','franchise_escalated','expired','shop_rejected'))`;
+      ('franchise_rejected','franchise_escalated','expired','shop_rejected'))`;
   if (status && status !== 'all') where += ' AND o.fulfillment_status = @status';
   if (deliveryMethod && deliveryMethod !== 'all') where += ' AND o.delivery_method = @deliveryMethod';
   if (search) {
@@ -5205,7 +5214,7 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
                    LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
                    WHERE o.pmid = @pmid AND o.fulfillment_status = 'pending'
                      AND (r.routing_status IS NULL OR r.routing_status NOT IN
-                       ('awaiting_franchise_approval','franchise_rejected','franchise_escalated','expired','shop_rejected'))`, { pmid }),
+                       ('franchise_rejected','franchise_escalated','expired','shop_rejected'))`, { pmid }),
   ]);
 
   const orders = await db.query(
@@ -5228,7 +5237,7 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
        SELECT * FROM commerza_shipments sh WHERE sh.order_id = o.id ORDER BY sh.id DESC LIMIT 1
      ) s ON TRUE
      WHERE ${where}
-     ORDER BY o.id DESC
+     ORDER BY CASE WHEN o.fulfillment_status = 'pending' THEN 0 ELSE 1 END ASC, o.created_at DESC, o.id DESC
      LIMIT @limit OFFSET @offset`,
     params
   );
