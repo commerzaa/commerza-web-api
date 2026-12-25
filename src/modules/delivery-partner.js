@@ -1081,12 +1081,23 @@ router.post('/api/delivery/wallet/withdraw', ...guard, asyncHandler(async (req, 
 // ---- Orders: Active, Incoming, History, Status & Completion --------------------------------
 const ORDER_SELECT = `
   SELECT o.*,
-         sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
-         pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+         COALESCE(w.latitude, sd.latitude) AS shop_latitude,
+         COALESCE(w.longitude, sd.longitude) AS shop_longitude,
+         pm.companyname AS shop_name,
+         COALESCE(NULLIF(w.address, ''), pm.address) AS shop_address,
+         COALESCE(NULLIF(w.pincode, ''), pm.pincode) AS shop_pincode,
+         pm.mobileno AS shop_phone,
          ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode
   FROM dbo.commerza_orders o
   LEFT JOIN portal_master pm ON pm.pmid = o.pmid
   LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+  LEFT JOIN LATERAL (
+    SELECT latitude, longitude, address, pincode
+    FROM dbo.commerza_warehouses wh
+    WHERE wh.pmid = o.pmid AND wh.is_active = TRUE
+    ORDER BY wh.is_primary DESC, wh.id ASC
+    LIMIT 1
+  ) w ON TRUE
   LEFT JOIN LATERAL (
     SELECT shortaddress, landmark, cityname, pincode
     FROM dbo.ims_customeraddress ca
@@ -1126,15 +1137,15 @@ function buildNearbyOrderFilter(rider) {
   const distExpr = HAVERSINE_SQL(
     '@riderLat',
     '@riderLng',
-    'sd.latitude',
-    'sd.longitude'
+    'COALESCE(w.latitude, sd.latitude)',
+    'COALESCE(w.longitude, sd.longitude)'
   );
   return {
-    distSelect: `CASE WHEN sd.latitude IS NOT NULL AND sd.longitude IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
+    distSelect: `CASE WHEN COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
     radiusWhere: `(
-      ${notifiedClause}
-      OR (sd.latitude IS NOT NULL AND sd.longitude IS NOT NULL AND ${distExpr} <= @radiusKm)
-      OR (sd.latitude IS NULL AND o.pmid = @pmid)
+      o.pmid = @pmid
+      OR ${notifiedClause}
+      OR (COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)
     )`,
     params: {
       riderLat: Number(rider.current_latitude),
@@ -1159,13 +1170,24 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
     DB,
     `SELECT sub.* FROM(
       SELECT o.*,
-      sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
-      pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+      COALESCE(w.latitude, sd.latitude) AS shop_latitude,
+      COALESCE(w.longitude, sd.longitude) AS shop_longitude,
+      pm.companyname AS shop_name,
+      COALESCE(NULLIF(w.address, ''), pm.address) AS shop_address,
+      COALESCE(NULLIF(w.pincode, ''), pm.pincode) AS shop_pincode,
+      pm.mobileno AS shop_phone,
       ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
       ${ distSelect }
        FROM dbo.commerza_orders o
        LEFT JOIN portal_master pm ON pm.pmid = o.pmid
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+       LEFT JOIN LATERAL (
+         SELECT latitude, longitude, address, pincode
+         FROM dbo.commerza_warehouses wh
+         WHERE wh.pmid = o.pmid AND wh.is_active = TRUE
+         ORDER BY wh.is_primary DESC, wh.id ASC
+         LIMIT 1
+       ) w ON TRUE
        LEFT JOIN LATERAL(
         SELECT shortaddress, landmark, cityname, pincode
          FROM dbo.ims_customeraddress ca
@@ -1203,13 +1225,24 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
   const rows = await db.query(
     DB,
     `SELECT o.*,
-            sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
-            pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode, pm.mobileno AS shop_phone,
+            COALESCE(w.latitude, sd.latitude) AS shop_latitude,
+            COALESCE(w.longitude, sd.longitude) AS shop_longitude,
+            pm.companyname AS shop_name,
+            COALESCE(NULLIF(w.address, ''), pm.address) AS shop_address,
+            COALESCE(NULLIF(w.pincode, ''), pm.pincode) AS shop_pincode,
+            pm.mobileno AS shop_phone,
             ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
             ${distSelect}
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN LATERAL (
+       SELECT latitude, longitude, address, pincode
+       FROM dbo.commerza_warehouses wh
+       WHERE wh.pmid = o.pmid AND wh.is_active = TRUE
+       ORDER BY wh.is_primary DESC, wh.id ASC
+       LIMIT 1
+     ) w ON TRUE
      LEFT JOIN LATERAL (
        SELECT shortaddress, landmark, cityname, pincode
        FROM dbo.ims_customeraddress ca
@@ -1267,11 +1300,24 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
          OR EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = dbo.commerza_orders.id AND dn.uid = @uid)
          OR NOT EXISTS (
            SELECT 1
-           FROM dbo.commerza_shop_details sd
-           WHERE sd.pmid = dbo.commerza_orders.pmid
-             AND sd.latitude IS NOT NULL
-             AND sd.longitude IS NOT NULL
-             AND ${HAVERSINE_SQL('@riderLat', '@riderLng', 'sd.latitude', 'sd.longitude')} > @radiusKm
+           FROM (
+             SELECT COALESCE(w.latitude, sd.latitude) AS shop_lat,
+                    COALESCE(w.longitude, sd.longitude) AS shop_lng
+             FROM portal_master pm
+             LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+             LEFT JOIN LATERAL (
+               SELECT latitude, longitude
+               FROM dbo.commerza_warehouses
+               WHERE pmid = pm.pmid AND is_active = TRUE
+               ORDER BY is_primary DESC, id ASC
+               LIMIT 1
+             ) w ON TRUE
+             WHERE pm.pmid = dbo.commerza_orders.pmid
+             LIMIT 1
+           ) loc
+           WHERE loc.shop_lat IS NOT NULL
+             AND loc.shop_lng IS NOT NULL
+             AND ${HAVERSINE_SQL('@riderLat', '@riderLng', 'loc.shop_lat', 'loc.shop_lng')} > @radiusKm
          )
        )`
     : '';
@@ -1380,7 +1426,10 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
      WHERE id = @id AND assigned_delivery_user_id = @uid`,
     { id, uid: req.user.uid, status: dbStatus }
   );
-  if (dbStatus === 'out_for_delivery') await orderSms.sendDeliveryOtp(id);
+  if (dbStatus === 'out_for_delivery') {
+    await orderSms.ensureDeliveryOtp(id);
+    await orderSms.sendDeliveryOtp(id);
+  }
   if (dbStatus === 'delivered') orderSms.notifyDelivered(id);
   orderEmails.notifyOrderStatus(id, dbStatus);
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
@@ -1414,6 +1463,7 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
   if (!updated) {
     return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   }
+  await orderSms.ensureDeliveryOtp(id);
   await orderSms.sendDeliveryOtp(id); // the customer gets the code to give the rider at the door
   orderEmails.notifyOrderStatus(id, 'out_for_delivery');
   emitShopOrderEvent(updated.pmid, 'order_updated', { id: updated.id, fulfillmentStatus: 'out_for_delivery' });
@@ -1581,8 +1631,10 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
     `SELECT o.id, o.order_number, o.fulfillment_status, o.delivery_method, o.assigned_at, o.updated_at,
     o.delivery_otp, o.pmid, o.customer_clid,
     o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
-    pm.companyname AS shop_name, pm.address AS shop_address,
-    sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
+    pm.companyname AS shop_name,
+    COALESCE(NULLIF(w.address, ''), pm.address) AS shop_address,
+    COALESCE(w.latitude, sd.latitude) AS shop_latitude,
+    COALESCE(w.longitude, sd.longitude) AS shop_longitude,
     du.id AS rider_id, du.full_name AS rider_name, du.phone AS rider_phone,
     du.vehicle_type, du.vehicle_number,
     du.current_latitude AS rider_latitude, du.current_longitude AS rider_longitude,
@@ -1590,6 +1642,13 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN LATERAL (
+       SELECT latitude, longitude, address
+       FROM dbo.commerza_warehouses wh
+       WHERE wh.pmid = o.pmid AND wh.is_active = TRUE
+       ORDER BY wh.is_primary DESC, wh.id ASC
+       LIMIT 1
+     ) w ON TRUE
      LEFT JOIN dbo.commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
      WHERE o.order_number = @key OR CAST(o.id AS TEXT) = @key
      LIMIT 1`,
@@ -1616,8 +1675,8 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
       orderNumber: row.order_number,
       fulfillmentStatus: row.fulfillment_status,
       deliveryMethod: row.delivery_method,
-      deliveryOtp: (isOwner && row.delivery_otp && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
-        ? String(row.delivery_otp)
+      deliveryOtp: (isOwner && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
+        ? orderSms.deliveryOtpFor(row)
         : null,
       assignedAt: row.assigned_at,
       updatedAt: row.updated_at,

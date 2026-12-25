@@ -4905,7 +4905,17 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     });
   }
 
-  const baseOrderNo = String(b.orderNumber || `CO-${Date.now().toString().slice(-6)}`);
+  await db.exec(
+    DB,
+    'CREATE SEQUENCE IF NOT EXISTS dbo.commerza_order_number_seq START WITH 1001'
+  ).catch(() => {});
+  const nextSeq = await db.scalar(
+    DB,
+    "SELECT nextval('dbo.commerza_order_number_seq')"
+  ).catch(() => null);
+  const baseOrderNo = nextSeq != null
+    ? `CMZ-${String(nextSeq).padStart(6, '0')}`
+    : `CMZ-${Date.now().toString().slice(-6)}`;
   const createdOrders = [];
   let idx = 0;
 

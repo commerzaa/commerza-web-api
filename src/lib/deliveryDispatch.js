@@ -98,9 +98,18 @@ async function notifyNearbyDeliveryBoys(order, { radiusKm = DEFAULT_RADIUS_KM } 
 
   const shop = await db.queryOne(
     DB,
-    `SELECT pm.companyname AS shop_name, sd.latitude AS shop_lat, sd.longitude AS shop_lng
+    `SELECT pm.companyname AS shop_name,
+            COALESCE(w.latitude, sd.latitude) AS shop_lat,
+            COALESCE(w.longitude, sd.longitude) AS shop_lng
      FROM portal_master pm
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+     LEFT JOIN LATERAL (
+       SELECT latitude, longitude
+       FROM dbo.commerza_warehouses
+       WHERE pmid = pm.pmid AND is_active = TRUE
+       ORDER BY is_primary DESC, id ASC
+       LIMIT 1
+     ) w ON TRUE
      WHERE pm.pmid = @pmid
      LIMIT 1`,
     { pmid: Number(order.pmid || 1) }
