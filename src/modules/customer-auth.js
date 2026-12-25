@@ -935,6 +935,8 @@ function toAddress(r) {
     state: str(r.statename),
     stateId: r.stateid ? String(r.stateid) : '',
     pincode: str(r.pincode),
+    latitude: r.latitude != null ? Number(r.latitude) : null,
+    longitude: r.longitude != null ? Number(r.longitude) : null,
     isDefault: r.isdefault === true,
   };
 }
@@ -1011,10 +1013,23 @@ function addressOwnerScope(clid, plid) {
   };
 }
 
+let addressCoordsReady = null;
+function ensureAddressCoordColumns() {
+  if (!addressCoordsReady) {
+    addressCoordsReady = shop.query(
+      `ALTER TABLE dbo.ims_customeraddress
+         ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
+         ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;`
+    ).catch(() => { addressCoordsReady = null; });
+  }
+  return addressCoordsReady;
+}
+
 async function listAddresses(q, clid, plid = null) {
+  await ensureAddressCoordColumns();
   const scope = addressOwnerScope(clid, plid);
   const rows = await q.query(
-    `select id, addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, districtname, stateid, statename, pincode, isdefault
+    `select id, addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, districtname, stateid, statename, pincode, latitude, longitude, isdefault
        from dbo.ims_customeraddress where ${scope.where}
       order by isdefault desc, id`, { clid, plid });
   return rows.map(toAddress);
@@ -1088,10 +1103,14 @@ router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, r
   const firstError = Object.values(errors)[0];
   if (firstError) return res.json({ status: 'false', message: firstError, errors });
 
+  const lat = Number.isFinite(Number(p.Latitude)) && p.Latitude !== '' && p.Latitude !== null ? Number(p.Latitude) : null;
+  const lng = Number.isFinite(Number(p.Longitude)) && p.Longitude !== '' && p.Longitude !== null ? Number(p.Longitude) : null;
+  await ensureAddressCoordColumns();
   const result = await db.tx('shopping', async (t) => {
     const params = {
       label: a.label, name: a.name, cname: a.name, phone: a.phone, line1: a.line1, area: a.area || null,
       landmark: a.landmark || null, city: a.city, district: a.district || null, stateid: a.stateId, state: a.state, pincode: a.pincode, clid, plid,
+      lat, lng,
       cid: country.cid, countryname: str(country.countryname),
       primaryType: scope.primaryType, primaryId: scope.primaryId,
     };
@@ -1101,6 +1120,7 @@ router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, r
         `update dbo.ims_customeraddress set addresstype = @label, name = @name, cname = @cname, phoneno1 = @phone,
             shortaddress = @line1, villagename = @area, landmark = @landmark, cityname = @city, districtname = @district,
             stateid = @stateid, statename = @state, countryid = @cid, countryname = @countryname, pincode = @pincode,
+            latitude = COALESCE(@lat, latitude), longitude = COALESCE(@lng, longitude),
             tousertype = @primaryType, touserid = @primaryId
           where id = @id and ${scope.where} returning id`,
         { ...params, id });
@@ -1109,9 +1129,9 @@ router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, r
       const inserted = await t.queryOne(
         `insert into dbo.ims_customeraddress
            (addresstype, name, cname, phoneno1, shortaddress, villagename, landmark, cityname, districtname, stateid, statename, pincode,
-            countryid, countryname, isactive, isdefault, isverified, createddate, addressguid, tousertype, touserid)
+            latitude, longitude, countryid, countryname, isactive, isdefault, isverified, createddate, addressguid, tousertype, touserid)
          values (@label, @name, @cname, @phone, @line1, @area, @landmark, @city, @district, @stateid, @state, @pincode,
-            @cid, @countryname, true, false, false, localtimestamp, gen_random_uuid(), @primaryType, @primaryId)
+            @lat, @lng, @cid, @countryname, true, false, false, localtimestamp, gen_random_uuid(), @primaryType, @primaryId)
          returning id`,
         params);
       id = inserted.id;
