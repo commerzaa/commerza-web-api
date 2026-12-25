@@ -588,14 +588,17 @@ router.post('/api/partner/lookup-affiliate', asyncHandler(async (req, res) => {
   }
 
   const loginId = String(m.loginid || m.username || `CO${m.regno}`).trim();
-  const [shops, eligibility] = await Promise.all([
+  const [shops, eligibility, pkg] = await Promise.all([
     memberShops(m),
     evaluateMemberEligibility(m),
+    memberShopsWithPackages(m).catch(() => ({ needsActivation: [] })),
   ]);
 
   res.json({
     status: 'true',
     found: true,
+    // Business types whose package is active but that have no shop yet: the signup page offers to switch to one.
+    packageTypesToActivate: pkg.needsActivation || [],
     affiliateId: loginId,
     fullName: [m.fname, m.lname].filter(Boolean).join(' ').trim(),
     mobile: String(m.mobile || '').trim(),
@@ -2962,6 +2965,14 @@ async function resolveValidSize(catid, rawSize) {
  * GST from an HSN code. With ?hsn= (and optional &price=, GST-inclusive selling price per piece) it returns the rate
  * and breakup; without it, the whole HSN → GST table so the panel can show the rate as the seller types.
  */
+/** Suggested HSN code for the Add Product form, from the category path and product title (only a suggestion). */
+router.get('/api/partner/suggest-hsn', ...guard, asyncHandler(async (req, res) => {
+  const name = String(req.query.name || '').slice(0, 300);
+  const category = String(req.query.category || '').slice(0, 300);
+  const hsn = (name || category) ? (suggestHsn(name, category) || '') : '';
+  res.json({ status: 'true', hsn });
+}));
+
 router.get('/api/partner/gst', ...guard, asyncHandler(async (req, res) => {
   if (req.query.hsn === undefined) {
     return res.json({ status: 'true', rules: gstRates.rulesForClient(), lastHeadings: gstRates.lastHeadingsForClient(), apparel: gstRates.APPAREL });
