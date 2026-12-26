@@ -123,7 +123,10 @@ async function _runEnsureCommerzaSchema() {
     DO $warehouse_migration$
     BEGIN
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'code') THEN
-        EXECUTE 'UPDATE dbo.commerza_warehouses SET warehouse_code = code WHERE COALESCE(code, '''') <> ''''';
+        EXECUTE 'ALTER TABLE dbo.commerza_warehouses DROP CONSTRAINT IF EXISTS commerza_warehouses_pmid_code_key';
+        EXECUTE 'DROP INDEX IF EXISTS dbo.commerza_warehouses_pmid_code_key';
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET warehouse_code = code WHERE COALESCE(code, '''') <> '''' AND (warehouse_code = '''' OR warehouse_code LIKE ''WH-%'')';
+        EXECUTE 'UPDATE dbo.commerza_warehouses SET code = warehouse_code WHERE COALESCE(code, '''') = '''' AND COALESCE(warehouse_code, '''') <> ''''';
       END IF;
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'contact_person') THEN
         EXECUTE 'UPDATE dbo.commerza_warehouses SET contact_name = contact_person WHERE COALESCE(contact_name, '''') = ''''';

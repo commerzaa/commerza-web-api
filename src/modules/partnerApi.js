@@ -2425,26 +2425,39 @@ router.post('/api/partner/warehouses', ...guard, requireApprovedSubscription, as
     checkNumber(b.default_weight_kg, 'Default weight (kg)', { required: false, min: 0.05, max: 500 }),
   ]);
   if (error) return res.status(400).json({ status: 'false', message: error });
+  const warehouseCode = String(b.warehouse_code || `WH-${pmid}-${Date.now()}`).trim().slice(0, 40);
+  const dupCode = await db.scalar(
+    DB,
+    'SELECT 1 FROM dbo.commerza_warehouses WHERE pmid = @pmid AND lower(warehouse_code) = lower(@code) LIMIT 1',
+    { pmid, code: warehouseCode }
+  );
+  if (dupCode) {
+    return res.status(400).json({ status: 'false', message: `Warehouse code "${warehouseCode}" already exists for this shop.` });
+  }
+  const hasLegacyCodeCol = Boolean(await db.scalar(
+    DB,
+    "SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo' AND table_name = 'commerza_warehouses' AND column_name = 'code' LIMIT 1"
+  ));
   const isPrimary = Boolean(b.is_primary)
     || !await db.scalar(DB, 'SELECT COUNT(*)::int FROM dbo.commerza_warehouses WHERE pmid = @pmid AND is_active = TRUE', { pmid });
   const warehouse = await db.tx(DB, async (t) => {
     if (isPrimary) await t.exec('UPDATE dbo.commerza_warehouses SET is_primary = FALSE WHERE pmid = @pmid', { pmid });
     return t.queryOne(
       `INSERT INTO dbo.commerza_warehouses (
-         pmid, warehouse_code, name, is_primary, is_active, contact_name, contact_phone,
+         pmid, warehouse_code${hasLegacyCodeCol ? ', code' : ''}, name, is_primary, is_active, contact_name, contact_phone,
          address, landmark, city, state, pincode, latitude, longitude, pickup_instructions,
          local_rider_pickup_enabled, customer_pickup_enabled, shiprocket_pickup_location_id,
          shiprocket_pickup_location_name, default_weight_kg, default_length_cm, default_breadth_cm,
          default_height_cm, return_address
        ) VALUES (
-         @pmid, @code, @name, @primary, TRUE, @contactName, @contactPhone,
+         @pmid, @code${hasLegacyCodeCol ? ', @code' : ''}, @name, @primary, TRUE, @contactName, @contactPhone,
          @address, @landmark, @city, @state, @pin, @lat, @lng, @instructions,
          @localPickup, @customerPickup, '', '', @weight, @length,
          @breadth, @height, @returnAddress
        ) RETURNING *`,
       {
         pmid,
-        code: String(b.warehouse_code || `WH-${pmid}-${Date.now()}`).trim().slice(0, 40),
+        code: warehouseCode,
         name: String(b.name).trim(),
         primary: isPrimary,
         contactName: String(b.contact_name || '').trim(),
