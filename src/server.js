@@ -7,6 +7,7 @@ const routes = require('./routes');
 const storage = require('./lib/storage');
 const live = require('./lib/live');
 let stopOrderCpSharePointWorker = null;
+let stopDispatchEscalationJob = null;
 
 const server = app.listen(config.port, () => {
   console.log(`commerza-web-api listening on :${config.port} (${config.env}) - loading modules...`);
@@ -15,6 +16,7 @@ const server = app.listen(config.port, () => {
     (loaded) => {
       if (config.backgroundJobs) {
         stopOrderCpSharePointWorker = require('./lib/sharePoints').startOrderSharePointWorker();
+        stopDispatchEscalationJob = require('./lib/deliveryDispatch').startDispatchEscalationJob();
       }
       console.log(`${loaded.length} modules ready in ${((Date.now() - t) / 1000).toFixed(1)}s`);
     },
@@ -36,7 +38,7 @@ live.attach(server);
 // Copy files written into UPLOAD_DIR to the S3 bucket (no-op unless S3_* is configured; S3_SYNC=false turns it off)
 storage.startSync();
 
-const shutdown = async () => { storage.stopSync(); stopOrderCpSharePointWorker?.(); live.close(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
+const shutdown = async () => { storage.stopSync(); stopOrderCpSharePointWorker?.(); stopDispatchEscalationJob?.(); live.close(); server.close(async () => { await db.closeAll(); process.exit(0); }); };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('unhandledRejection', (e) => console.error('unhandledRejection', e));

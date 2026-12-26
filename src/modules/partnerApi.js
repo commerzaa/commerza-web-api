@@ -26,7 +26,12 @@ const UtilityClass = require('../lib/member/UtilityClass');
 const {
   getActivePrimeLevels, getPartnerPrimeApplication,
 } = require('../lib/primeMeetings');
-const { ensureDispatchSchema, notifyNearbyDeliveryBoys } = require('../lib/deliveryDispatch');
+const {
+  ensureDispatchSchema,
+  checkParentReadyForDispatch,
+  startOrEscalateLocalDispatch,
+  notifyNearbyDeliveryBoys,
+} = require('../lib/deliveryDispatch');
 const { shopOrderStreams, emitShopOrderEvent } = require('../lib/shopEvents');
 const fcmPush = require('../lib/fcmPush');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
@@ -65,7 +70,7 @@ const PRODUCT_DELETED = 3;
 async function ensureShopOrderReleased(orderId, pmid, res) {
   const result = await db.queryOne(
     DB,
-    `SELECT o.id, r.routing_status
+    `SELECT o.id, o.delivery_method, r.routing_status
      FROM dbo.commerza_orders o
      LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      WHERE o.id = @id AND o.pmid = @pmid`,
@@ -75,6 +80,8 @@ async function ensureShopOrderReleased(orderId, pmid, res) {
     res.status(404).json({ status: 'false', message: 'Order not found' });
     return false;
   }
+  // Local delivery orders bypass franchise approval (including older pending local orders)
+  if (String(result.delivery_method || '').toLowerCase() === 'local') return true;
   const status = result.routing_status;
   if (!status || ['sent_to_shop', 'shop_accepted'].includes(String(status))) return true;
   res.status(409).json({
@@ -4918,6 +4925,18 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       })),
     });
   }
+  const reqDeliveryMode = String(b.deliveryMethod || 'auto').trim().toLowerCase();
+  if (reqDeliveryMode === 'local') {
+    const outOfLocal5Km = quote.stores.filter((s) => s.distanceKm == null || s.distanceKm > 5);
+    if (outOfLocal5Km.length > 0) {
+      return res.status(400).json({
+        status: 'false',
+        code: 'LOCAL_RANGE_EXCEEDED',
+        message: 'For local delivery, all selected stores must be within 5 km by road.',
+        stores: outOfLocal5Km.map((s) => ({ pmid: s.pmid, storeName: s.storeName, distanceKm: s.distanceKm })),
+      });
+    }
+  }
 
   // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
   const sharersBySprid = await sharePoints.shareRefsFromItems(items)
@@ -4977,18 +4996,20 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     const created = await db.tx(DB, async (t) => {
       const row = await t.queryOne(
         `INSERT INTO commerza_orders (
-         order_number, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
+         order_number, parent_order_number, is_multi_store, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
          subtotal, total_amount, payment_status, fulfillment_status, items_json, customer_note
        ) VALUES (
-         @orderNumber, @pmid, @customerClid, @referralMemberRegno, @cashbackAmount, @name, @phone, @email,
+         @orderNumber, @parentOrderNumber, @isMultiStore, @pmid, @customerClid, @referralMemberRegno, @cashbackAmount, @name, @phone, @email,
          @addr, @pin, @state, @lat, @lng,
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb, @note
        ) RETURNING *`,
         {
           orderNumber,
+          parentOrderNumber: baseOrderNo,
+          isMultiStore: quote.stores.length > 1,
           pmid,
           customerClid,
           referralMemberRegno,
@@ -5040,6 +5061,8 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     }
     createdOrders.push({
       ...row,
+      parentOrderNumber: baseOrderNo,
+      isMultiStore: quote.stores.length > 1,
       storeName: storeQuote.storeName,
       deliveryBreakdown: breakdown,
       routingMode: routing.routingMode,
@@ -5058,13 +5081,15 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
 
   res.status(201).json({
     status: 'true',
+    parentOrderNumber: baseOrderNo,
+    isMultiStore: createdOrders.length > 1,
     message: createdOrders.length > 1
-      ? `Placed ${createdOrders.length} separate store orders`
+      ? `Placed order ${baseOrderNo} across ${createdOrders.length} stores (sent directly to each shop)`
       : createdOrders[0]?.routingStatus === 'awaiting_franchise_approval'
         ? 'Order received and awaiting Town Franchise review'
         : createdOrders[0]?.routingStatus === 'franchise_escalated'
           ? 'Order received and sent for Admin routing review'
-          : 'Order placed and sent to partner shop',
+          : 'Order placed and sent directly to partner shop',
     orders: createdOrders,
     quote,
   });
@@ -5232,20 +5257,32 @@ router.get('/api/partner/orders', ...guard, asyncHandler(async (req, res) => {
 
   const orders = await db.query(
     DB,
-    `SELECT o.*, r.routing_mode, r.routing_status, r.franchise_id, r.routed_at,
+    `SELECT o.*,
+            COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) AS parent_order_number,
+            r.routing_mode, r.routing_status, r.franchise_id, r.routed_at,
             r.reviewed_at, r.review_note, f.code AS franchise_code, f.name AS franchise_name,
             s.provider, s.awb_code, s.courier_name, s.status AS shipment_status, s.tracking_url,
             sd.latitude AS shop_latitude, sd.longitude AS shop_longitude,
             pm.companyname AS shop_name, pm.address AS shop_address, pm.pincode AS shop_pincode,
             du.vehicle_type AS delivery_vehicle_type, du.vehicle_number AS delivery_vehicle_number,
             du.current_latitude AS rider_latitude, du.current_longitude AS rider_longitude,
-            du.location_updated_at AS rider_location_updated_at
+            du.location_updated_at AS rider_location_updated_at,
+            sib.sibling_count, sib.sibling_accepted_count, sib.sibling_pending_count
      FROM commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN commerza_shop_details sd ON sd.pmid = o.pmid
      LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      LEFT JOIN dbo.commerza_franchises f ON f.id = r.franchise_id
      LEFT JOIN commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
+     LEFT JOIN LATERAL (
+       SELECT COUNT(*)::int AS sibling_count,
+              COUNT(*) FILTER (WHERE so.fulfillment_status IN ('accepted','preparing','out_for_delivery','delivered'))::int AS sibling_accepted_count,
+              COUNT(*) FILTER (WHERE so.fulfillment_status = 'pending')::int AS sibling_pending_count
+       FROM commerza_orders so
+       WHERE COALESCE(NULLIF(so.parent_order_number, ''), so.order_number) = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number)
+         AND lower(COALESCE(so.delivery_method, '')) = 'local'
+         AND lower(COALESCE(so.fulfillment_status, '')) <> 'cancelled'
+     ) sib ON TRUE
      LEFT JOIN LATERAL (
        SELECT * FROM commerza_shipments sh WHERE sh.order_id = o.id ORDER BY sh.id DESC LIMIT 1
      ) s ON TRUE
@@ -5422,12 +5459,12 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   if (method === 'local' && deliveryUserId) {
     rider = await db.queryOne(
       DB,
-      `SELECT id, full_name, phone, is_active
+      `SELECT id, full_name, phone, is_active, COALESCE(rider_scope, 'partner') AS rider_scope
        FROM commerza_partner_staff
-       WHERE id = @uid AND pmid = @pmid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
-      { uid: deliveryUserId, pmid }
+       WHERE id = @uid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
+      { uid: deliveryUserId }
     );
-    if (!rider) return res.status(404).json({ status: 'false', message: 'Selected delivery boy not found for this shop' });
+    if (!rider) return res.status(404).json({ status: 'false', message: 'Selected delivery boy not found' });
     if (!rider.is_active) return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
 
@@ -5511,12 +5548,31 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   let awbCode = null;
   let courierName = null;
 
+  let dispatchInfo = null;
   if (method === 'pickup') {
     // Customer collects from the shop: no rider, no courier.
     orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
   } else if (method === 'local') {
     if (!rider) {
-      await notifyNearbyDeliveryBoys(updated).catch((e) => console.error('notifyNearbyDeliveryBoys:', e.message));
+      dispatchInfo = await startOrEscalateLocalDispatch(updated).catch((e) => {
+        console.error('startOrEscalateLocalDispatch:', e.message);
+        return null;
+      });
+    } else {
+      // If manually assigned on a multi-store order, propagate to sibling local orders once all accepted
+      const parentNo = String(updated.parent_order_number || updated.order_number || '');
+      const readiness = await checkParentReadyForDispatch(parentNo).catch(() => null);
+      if (readiness && readiness.pending === 0 && readiness.siblings.length > 1) {
+        const siblingIds = readiness.siblings.map((s) => Number(s.id));
+        await db.exec(
+          DB,
+          `UPDATE commerza_orders
+           SET assigned_delivery_user_id = @uid, assigned_delivery_name = @name,
+               assigned_delivery_phone = @phone, assigned_at = COALESCE(assigned_at, NOW()), updated_at = NOW()
+           WHERE id = ANY(@ids::int[]) AND assigned_delivery_user_id IS NULL`,
+          { ids: siblingIds, uid: rider.id, name: rider.full_name, phone: rider.phone || '' }
+        );
+      }
     }
     orderEmails.notifyOrderStatus(id, updated.fulfillment_status, rider ? { riderName: rider.full_name, riderPhone: rider.phone || '', force: true } : {});
   } else if (method === 'shiprocket') {
@@ -5634,17 +5690,69 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
         : (rider ? `Rider ${rider.full_name} is assigned to your order.` : 'Your order was accepted! Finding a nearby delivery rider.')
   ).catch(() => { });
 
+  const approveMessage = method === 'local'
+    ? (rider
+      ? `Order approved for Local Delivery (${rider.full_name})`
+      : (dispatchInfo && !dispatchInfo.dispatched && dispatchInfo.reason === 'waiting_for_all_shops'
+        ? `Order accepted — waiting for other store(s) to accept before notifying riders (${dispatchInfo.acceptedShops}/${dispatchInfo.totalShops} accepted)`
+        : `Order approved for Local Delivery — notified Tier ${dispatchInfo?.tier || 1} riders`))
+    : (shiprocketBooked ? `Order approved & Shiprocket booked${awbCode ? ` (AWB: ${awbCode})` : ''}` : 'Order approved for Courier / Shiprocket dispatch');
+
   res.json({
     status: 'true',
-    message: method === 'local'
-      ? (rider ? `Order approved for Local Delivery (${rider.full_name})` : 'Order approved for Local Delivery & nearby riders notified')
-      : (shiprocketBooked ? `Order approved & Shiprocket booked${awbCode ? ` (AWB: ${awbCode})` : ''}` : 'Order approved for Courier / Shiprocket dispatch'),
+    message: approveMessage,
     order: updated,
+    dispatch: dispatchInfo,
     shiprocketBooked,
     shiprocketWarning,
     awbCode,
     courierName,
   });
+}));
+
+// Eligible riders grouped by tier for manual assignment by the partner (Own -> Franchise -> Part-time/Nearby)
+router.get('/api/partner/orders/:id/eligible-riders', ...guard, asyncHandler(async (req, res) => {
+  await ensureDispatchSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const order = await db.queryOne(
+    DB,
+    `SELECT o.id, o.pmid, r.franchise_id
+     FROM dbo.commerza_orders o
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+     WHERE o.id = @id AND o.pmid = @pmid`,
+    { id, pmid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
+
+  const allRiders = await db.query(
+    DB,
+    `SELECT u.id, u.pmid, u.full_name, u.phone, u.vehicle_type, u.vehicle_number,
+            u.is_available, COALESCE(u.rider_scope, 'partner') AS rider_scope, u.franchise_id,
+            COALESCE(ord.active_orders, 0)::int AS active_orders
+     FROM dbo.commerza_partner_staff u
+     LEFT JOIN LATERAL (
+       SELECT COUNT(*)::int AS active_orders
+       FROM dbo.commerza_orders o
+       WHERE o.assigned_delivery_user_id = u.id
+         AND o.fulfillment_status IN ('accepted','preparing','out_for_delivery')
+     ) ord ON TRUE
+     WHERE (u.user_type = 'delivery_boy' OR u.role = 'delivery_boy')
+       AND u.is_active = TRUE
+     ORDER BY u.is_available DESC, active_orders ASC, u.full_name ASC`
+  );
+
+  const ownRiders = allRiders.filter((r) => Number(r.pmid) === pmid && r.rider_scope === 'partner');
+  const franchiseRiders = allRiders.filter(
+    (r) => !ownRiders.some((o) => o.id === r.id)
+      && r.rider_scope === 'franchise'
+      && (!order.franchise_id || !r.franchise_id || Number(r.franchise_id) === Number(order.franchise_id))
+  );
+  const partTimeRiders = allRiders.filter(
+    (r) => !ownRiders.some((o) => o.id === r.id) && !franchiseRiders.some((f) => f.id === r.id)
+  );
+
+  res.json({ status: 'true', ownRiders, franchiseRiders, partTimeRiders });
 }));
 
 router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
@@ -5668,19 +5776,23 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
 
   const rider = await db.queryOne(
     DB,
-    `SELECT id, full_name, phone, is_active
+    `SELECT id, full_name, phone, is_active, COALESCE(rider_scope, 'partner') AS rider_scope
      FROM commerza_partner_staff
-     WHERE id = @uid AND pmid = @pmid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
-    { uid: parseInt(deliveryUserId, 10), pmid }
+     WHERE id = @uid AND (user_type = 'delivery_boy' OR role = 'delivery_boy')`,
+    { uid: parseInt(deliveryUserId, 10) }
   );
   if (!rider) {
-    return res.status(404).json({ status: 'false', message: 'Delivery boy not found for this shop' });
+    return res.status(404).json({ status: 'false', message: 'Delivery boy not found' });
   }
   if (!rider.is_active) {
     return res.status(400).json({ status: 'false', message: 'Selected delivery boy is currently disabled' });
   }
 
-  const beforeAssign = await db.queryOne(DB, 'SELECT fulfillment_status, delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid', { id, pmid });
+  const beforeAssign = await db.queryOne(
+    DB,
+    'SELECT id, parent_order_number, order_number, fulfillment_status, delivery_method FROM commerza_orders WHERE id = @id AND pmid = @pmid',
+    { id, pmid }
+  );
   if (!beforeAssign) return res.status(404).json({ status: 'false', message: 'Order not found' });
   if (String(beforeAssign.delivery_method || '').toLowerCase() !== 'local') {
     return res.status(409).json({ status: 'false', message: 'Assign a rider only after selecting Local Delivery.' });
@@ -5694,26 +5806,29 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
   if (String(beforeAssign.fulfillment_status || '').toLowerCase() === 'pending' && Boolean(markOutForDelivery)
     && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
 
-  const updatedRow = await db.queryOne(
+  const parentNo = String(beforeAssign.parent_order_number || beforeAssign.order_number || '');
+  const updatedRows = await db.query(
     DB,
     `UPDATE commerza_orders
      SET assigned_delivery_user_id = @uid,
          assigned_delivery_name = @name,
          assigned_delivery_phone = @phone,
          assigned_at = NOW(),
-         fulfillment_status = CASE WHEN @markOut AND fulfillment_status IN ('pending','accepted','preparing') THEN 'out_for_delivery' ELSE fulfillment_status END,
+         fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted' ELSE fulfillment_status END,
          updated_at = NOW()
-     WHERE id = @id AND pmid = @pmid
-     RETURNING id, fulfillment_status`,
+     WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
+       AND lower(COALESCE(delivery_method, '')) = 'local'
+       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'
+     RETURNING id, pmid, fulfillment_status`,
     {
-      id,
-      pmid,
+      parentNo,
       uid: rider.id,
       name: rider.full_name,
       phone: rider.phone || '',
       markOut: Boolean(markOutForDelivery),
     }
   );
+  const updatedRow = updatedRows.find((r) => Number(r.id) === id) || updatedRows[0];
   if (!updatedRow) return res.status(404).json({ status: 'false', message: 'Order not found' });
 
   if (updatedRow.fulfillment_status === 'out_for_delivery') {
@@ -5723,7 +5838,14 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
     orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name, riderPhone: rider.phone || '', force: true });
   }
 
-  emitShopOrderEvent(pmid, 'order_updated', { id, fulfillmentStatus: updatedRow.fulfillment_status, assignedDeliveryName: rider.full_name });
+  for (const r of updatedRows) {
+    emitShopOrderEvent(Number(r.pmid), 'order_updated', {
+      id: r.id,
+      parentOrderNumber: parentNo,
+      fulfillmentStatus: r.fulfillment_status,
+      assignedDeliveryName: rider.full_name,
+    });
+  }
   res.json({ status: 'true', message: `Order assigned to ${rider.full_name}`, deliveryBoy: rider });
 }));
 
@@ -6253,7 +6375,7 @@ router.delete('/api/partner/coupons/:id', ...guard, asyncHandler(async (req, res
 const STAFF_ROLES = ['owner', 'catalog_manager', 'order_manager', 'viewer'];
 const VEHICLE_TYPES = ['Bike', 'Scooter', 'Van', 'Bicycle'];
 const TEAM_COLUMNS = `u.id, u.pmid, u.full_name, u.email, u.phone, u.role, u.user_type,
-              u.vehicle_type, u.vehicle_number, u.license_number, u.is_available,
+              u.vehicle_type, u.vehicle_number, u.license_number, u.rider_scope, u.franchise_id, u.is_available,
               u.is_active, u.last_login_at, u.created_by_name, u.updated_by_name, u.created_at, u.updated_at`;
 
 /** Digits only; strips a leading +91 / 91 / 0 so "+91 98765 43210" is stored as "9876543210". */
@@ -6411,16 +6533,20 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
   if (conflict) return res.status(409).json({ status: 'false', message: conflict });
 
   const role = userType === 'delivery_boy' ? 'delivery_boy' : (STAFF_ROLES.includes(b.role) ? b.role : 'catalog_manager');
+  const riderScope = userType === 'delivery_boy' && ['partner', 'franchise', 'part_time'].includes(String(b.riderScope || ''))
+    ? String(b.riderScope)
+    : 'partner';
+  const franchiseId = userType === 'delivery_boy' && b.franchiseId ? parseInt(b.franchiseId, 10) || null : null;
   try {
     const row = await db.queryOne(
       DB,
       `INSERT INTO commerza_partner_staff AS u (
          pmid, user_type, role, full_name, email, phone, password,
-         vehicle_type, vehicle_number, license_number,
+         vehicle_type, vehicle_number, license_number, rider_scope, franchise_id,
          created_by_plid, created_by_name, updated_by_plid, updated_by_name
        ) VALUES (
          @pmid, @userType, @role, @name, @email, @phone, @pw,
-         @vehicleType, @vehicleNumber, @licenseNumber,
+         @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId,
          @actorId, @actorName, @actorId, @actorName
        )
        RETURNING ${TEAM_COLUMNS}`,
@@ -6435,6 +6561,8 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
         vehicleType: userType === 'delivery_boy' ? (VEHICLE_TYPES.includes(b.vehicleType) ? b.vehicleType : 'Bike') : '',
         vehicleNumber: userType === 'delivery_boy' ? input.vehicleNumber : '',
         licenseNumber: userType === 'delivery_boy' ? input.licenseNumber : '',
+        riderScope,
+        franchiseId,
         actorId: Number(req.user.plid || 0),
         actorName: actorName(req),
       }

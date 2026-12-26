@@ -14,6 +14,7 @@ function itemGst(meta, price) {
 }
 
 const DB = 'shopping';
+const LOCAL_MAX_RADIUS_KM = 5;
 const PINCODE_CACHE = new Map();
 const GEO_CACHE = new Map();
 const ROUTE_CACHE = new Map();
@@ -516,7 +517,10 @@ async function calculateStoreDeliveryQuotes({
     const shiprocketEnabled = Boolean(
       shop?.shiprocket_enabled && shop?.shiprocket_verified && shop?.shiprocket_pickup_location_id
     );
-    const localRadiusKm = Number(shop?.local_radius_km ?? 10);
+    const configuredRadiusKm = Number(shop?.local_radius_km ?? LOCAL_MAX_RADIUS_KM);
+    const localRadiusKm = Number.isFinite(configuredRadiusKm) && configuredRadiusKm > 0
+      ? Math.min(configuredRadiusKm, LOCAL_MAX_RADIUS_KM)
+      : LOCAL_MAX_RADIUS_KM;
 
     let shopLat = toFiniteCoord(shop?.store_lat);
     let shopLng = toFiniteCoord(shop?.store_lng);
@@ -681,7 +685,7 @@ async function calculateStoreDeliveryQuotes({
           : requestedLocalOnly
             ? !shop?.warehouse_location_verified
               ? 'Verify the primary warehouse location before enabling local delivery'
-              : 'Local delivery is unavailable for this address or outside the shop radius'
+              : `Local delivery is only available within ${localRadiusKm} km by road (this store is ${distanceKm != null ? `${distanceKm} km` : 'out of range'})`
             : requestedShiprocketOnly && shop?.shiprocket_enabled && !shiprocketEnabled
               ? 'Shiprocket is enabled but this warehouse has no verified Shiprocket pickup location'
             : requestedShiprocketOnly && shiprocketQuoteError
@@ -729,12 +733,17 @@ async function calculateStoreDeliveryQuotes({
   const totalShipping = Number(stores.reduce((s, st) => s + st.deliveryFee, 0).toFixed(2));
   const totalGrandTotal = Number(stores.reduce((s, st) => s + st.total, 0).toFixed(2));
 
+  const allStoresWithinLocal5Km = stores.length > 0
+    && stores.every((st) => st.distanceKm != null && st.distanceKm <= LOCAL_MAX_RADIUS_KM);
+
   return {
     stores,
     unavailableItems,
     totalSubtotal,
     totalShipping,
     totalGrandTotal,
+    localMaxRadiusKm: LOCAL_MAX_RADIUS_KM,
+    allStoresWithinLocal5Km,
     isNightWindow: nightNow,
     nightDeliveryEndTime: nightEndTime,
     customerLocation: {

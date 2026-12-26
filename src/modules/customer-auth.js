@@ -774,7 +774,12 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
   const phone10 = str(customer.phone).replace(/\D/g, '').slice(-10);
 
   const rows = await shop.query(
-    `SELECT o.id, o.order_number, o.pmid, o.customer_name, o.customer_phone, o.customer_email,
+    `SELECT o.id, o.order_number,
+            COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) AS parent_order_number,
+            COALESCE(o.is_multi_store, FALSE) AS is_multi_store,
+            COALESCE(o.dispatch_tier, 0) AS dispatch_tier,
+            o.pickup_verified_at,
+            o.pmid, o.customer_name, o.customer_phone, o.customer_email,
             o.delivery_address, o.delivery_pincode, o.delivery_method, o.delivery_fee, o.order_source,
             o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
             COALESCE(o.return_status, 'none') AS return_status,
@@ -808,6 +813,10 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
     return {
       id: String(r.id),
       orderId: String(r.order_number),
+      parentOrderNumber: String(r.parent_order_number || r.order_number),
+      isMultiStore: Boolean(r.is_multi_store),
+      dispatchTier: Number(r.dispatch_tier || 0),
+      pickupVerifiedAt: r.pickup_verified_at || null,
       shopName: str(r.shop_name) || 'Commerzaa Shop',
       customerName: str(r.customer_name),
       email: str(r.customer_email),
