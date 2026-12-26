@@ -36,29 +36,37 @@ language sql immutable as $$
     ('tickets',       'tbl_ticketreply')
 $$;
 
+-- Schema holding the real table: public (local layout) or dbo (production layout); views are ignored.
+create or replace function public.cmz_admin_live_schema(p_tbl text) returns text
+language sql stable as $$
+  select n.nspname::text from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname in ('public', 'dbo') and c.relname = p_tbl and c.relkind in ('r', 'p')
+  order by (n.nspname = 'public') desc limit 1
+$$;
+
 create or replace function public.cmz_admin_live_drop() returns void
 language plpgsql as $$
-declare r record;
+declare r record; s text;
 begin
   for r in select t.tbl from public.cmz_admin_live_tables() t loop
-    if to_regclass('public.' || r.tbl) is not null then
-      execute format('drop trigger if exists cmz_admin_live on public.%I', r.tbl);
+    s := public.cmz_admin_live_schema(r.tbl);
+    if s is not null then
+      execute format('drop trigger if exists cmz_admin_live on %I.%I', s, r.tbl);
     end if;
   end loop;
 end $$;
 
 do $$
-declare r record;
+declare r record; s text;
 begin
   for r in select t.area, t.tbl from public.cmz_admin_live_tables() t loop
-    -- Only real tables in public (dbo has compatibility views with the same names).
-    if exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-               where n.nspname = 'public' and c.relname = r.tbl and c.relkind in ('r', 'p')) then
-      execute format('drop trigger if exists cmz_admin_live on public.%I', r.tbl);
-      execute format('create trigger cmz_admin_live after insert or update or delete on public.%I '
-                     'for each statement execute function public.cmz_admin_live_notify(%L)', r.tbl, r.area);
+    s := public.cmz_admin_live_schema(r.tbl);
+    if s is not null then
+      execute format('drop trigger if exists cmz_admin_live on %I.%I', s, r.tbl);
+      execute format('create trigger cmz_admin_live after insert or update or delete on %I.%I '
+                     'for each statement execute function public.cmz_admin_live_notify(%L)', s, r.tbl, r.area);
     else
-      raise notice 'cmz_admin_live: table public.% not found, skipped', r.tbl;
+      raise notice 'cmz_admin_live: table % not found in public or dbo, skipped', r.tbl;
     end if;
   end loop;
 end $$;
