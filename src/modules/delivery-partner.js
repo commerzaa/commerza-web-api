@@ -147,6 +147,10 @@ function formatOrderForApp(row) {
   return {
     id: String(row.id),
     orderNumber: row.order_number || `CMZ-${row.id}`,
+    parentOrderNumber: String(row.parent_order_number || row.order_number || `CMZ-${row.id}`),
+    isMultiStore: Boolean(row.is_multi_store),
+    dispatchTier: Number(row.dispatch_tier || 0),
+    pickupVerifiedAt: row.pickup_verified_at || null,
     createdAt: row.created_at,
     deliveredAt: row.fulfillment_status === 'delivered' ? row.updated_at : null,
     status: mapFulfillmentToAppStatus(row.fulfillment_status),
@@ -364,17 +368,22 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
     return res.status(409).json({ status: 'false', message: 'A delivery partner with this email or phone already exists' });
   }
 
+  const rawScope = String(req.body?.riderScope || '').trim().toLowerCase();
+  const riderScope = ['partner', 'franchise', 'part_time'].includes(rawScope)
+    ? rawScope
+    : (req.body?.franchiseId ? 'franchise' : (req.body?.pmid ? 'partner' : 'part_time'));
+  const franchiseId = req.body?.franchiseId ? parseInt(req.body.franchiseId, 10) || null : null;
   const pwHash = hashStaffPassword(password);
   const created = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_partner_staff (
        pmid, full_name, email, phone, password, role, user_type,
-       vehicle_type, vehicle_number, license_number, is_available, is_active
+       vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, is_available, is_active
      ) VALUES (
        @pmid, @fullName, @email, @phone, @pwHash, 'delivery_boy', 'delivery_boy',
-       @vehicleType, @vehicleNumber, @licenseNumber, FALSE, TRUE
-     ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, is_available, created_at`,
-    { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber }
+       @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId, FALSE, TRUE
+     ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, is_available, created_at`,
+    { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber, riderScope, franchiseId }
   );
 
   const hub = await db.queryOne(
@@ -814,7 +823,18 @@ router.get('/api/delivery/route', ...guard, asyncHandler(async (req, res) => {
     return res.status(400).json({ status: 'false', message: 'Valid start/end coordinates are required' });
   }
 
-  const coords = `${startLng},${startLat};${endLng},${endLat}`;
+  const coordsParts = [`${startLng},${startLat}`];
+  const rawWaypoints = String(req.query.waypoints || '').trim();
+  if (rawWaypoints) {
+    for (const seg of rawWaypoints.split('|')) {
+      const [wLat, wLng] = seg.split(',').map(Number);
+      if (Number.isFinite(wLat) && Number.isFinite(wLng)) {
+        coordsParts.push(`${wLng},${wLat}`);
+      }
+    }
+  }
+  coordsParts.push(`${endLng},${endLat}`);
+  const coords = coordsParts.join(';');
   const urls = [
     `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`,
     `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true`,
@@ -1108,6 +1128,72 @@ const ORDER_SELECT = `
   ) ca ON TRUE
 `;
 
+async function formatOrderWithStops(row) {
+  if (!row) return null;
+  const formatted = formatOrderForApp(row);
+  const parentNo = String(row.parent_order_number || row.order_number || '').trim();
+  if (!parentNo) return formatted;
+  const siblings = await db.query(
+    DB,
+    `${ORDER_SELECT}
+     WHERE COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) = @parentNo
+       AND lower(COALESCE(o.delivery_method, '')) = 'local'
+       AND lower(COALESCE(o.fulfillment_status, '')) <> 'cancelled'
+     ORDER BY o.id ASC`,
+    { parentNo }
+  );
+  if (siblings.length <= 1) {
+    formatted.isMultiStore = false;
+    formatted.totalStops = 1;
+    formatted.pickupStops = [{
+      orderId: formatted.id,
+      orderNumber: formatted.orderNumber,
+      pmid: formatted.merchant.id,
+      shopName: formatted.merchant.shopName,
+      shopPhone: formatted.merchant.phone,
+      shopAddress: formatted.merchant.address,
+      latitude: formatted.merchant.latitude,
+      longitude: formatted.merchant.longitude,
+      pickupOtp: formatted.pickupOtp,
+      pickupVerifiedAt: row.pickup_verified_at || null,
+      fulfillmentStatus: row.fulfillment_status,
+      deliveryFee: Number(row.delivery_fee || 0),
+      items: formatted.items,
+    }];
+    return formatted;
+  }
+
+  formatted.isMultiStore = true;
+  formatted.totalStops = siblings.length;
+  formatted.orderNumber = parentNo;
+  formatted.estimatedEarnings = Number(
+    siblings.reduce((sum, s) => sum + Number(s.delivery_fee || 0), 0).toFixed(2)
+  );
+  formatted.totalAmount = Number(
+    siblings.reduce((sum, s) => sum + Number(s.total_amount || 0), 0).toFixed(2)
+  );
+  formatted.pickupStops = siblings.map((s) => {
+    const sf = formatOrderForApp(s);
+    return {
+      orderId: sf.id,
+      orderNumber: sf.orderNumber,
+      pmid: sf.merchant.id,
+      shopName: sf.merchant.shopName,
+      shopPhone: sf.merchant.phone,
+      shopAddress: sf.merchant.address,
+      latitude: sf.merchant.latitude,
+      longitude: sf.merchant.longitude,
+      pickupOtp: sf.pickupOtp,
+      pickupVerifiedAt: s.pickup_verified_at || null,
+      fulfillmentStatus: s.fulfillment_status,
+      deliveryFee: Number(s.delivery_fee || 0),
+      items: sf.items,
+    };
+  });
+  formatted.items = formatted.pickupStops.flatMap((stop) => stop.items);
+  return formatted;
+}
+
 router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const pmid = Number(req.user.pmid);
@@ -1117,11 +1203,11 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
      WHERE o.delivery_method = 'local'
        AND o.assigned_delivery_user_id = @uid
        AND o.fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
-     ORDER BY o.assigned_at DESC NULLS LAST, o.id DESC
+     ORDER BY o.assigned_at DESC NULLS LAST, o.id ASC
      LIMIT 1`,
     { uid: req.user.uid, pmid }
   );
-  res.json({ status: 'true', data: formatOrderForApp(row) });
+  res.json({ status: 'true', data: await formatOrderWithStops(row) });
 }));
 
 function buildNearbyOrderFilter(rider) {
@@ -1200,6 +1286,12 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
          AND ${ radiusWhere }
          AND o.assigned_delivery_user_id IS NULL
          AND o.fulfillment_status IN ('accepted', 'preparing')
+         AND NOT EXISTS (
+           SELECT 1 FROM dbo.commerza_orders so
+           WHERE COALESCE(NULLIF(so.parent_order_number, ''), so.order_number) = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number)
+             AND lower(COALESCE(so.delivery_method, '')) = 'local'
+             AND lower(COALESCE(so.fulfillment_status, '')) = 'pending'
+         )
   ) sub
      ORDER BY
        CASE WHEN sub.assigned_delivery_user_id = @uid THEN 0 ELSE 1 END,
@@ -1209,7 +1301,7 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
      LIMIT 1`,
     { uid: req.user.uid, pmid, ...params }
   );
-  res.json({ status: 'true', data: formatOrderForApp(row) });
+  res.json({ status: 'true', data: await formatOrderWithStops(row) });
 }));
 
 router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, res) => {
@@ -1255,6 +1347,12 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
        AND ${radiusWhere}
        AND o.assigned_delivery_user_id IS NULL
        AND o.fulfillment_status IN ('accepted', 'preparing')
+       AND NOT EXISTS (
+         SELECT 1 FROM dbo.commerza_orders so
+         WHERE COALESCE(NULLIF(so.parent_order_number, ''), so.order_number) = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number)
+           AND lower(COALESCE(so.delivery_method, '')) = 'local'
+           AND lower(COALESCE(so.fulfillment_status, '')) = 'pending'
+       )
      ORDER BY
        CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
        pickup_distance_km ASC,
@@ -1262,7 +1360,16 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
      LIMIT 50`,
   { uid: req.user.uid, pmid, ...params }
 );
-res.json({ status: 'true', data: rows.map(formatOrderForApp) });
+const seenParents = new Set();
+const dedupedRows = [];
+for (const r of rows) {
+  const pk = String(r.parent_order_number || r.order_number || r.id);
+  if (seenParents.has(pk)) continue;
+  seenParents.add(pk);
+  dedupedRows.push(r);
+}
+const formattedList = await Promise.all(dedupedRows.map(formatOrderWithStops));
+res.json({ status: 'true', data: formattedList });
 }));
 
 router.get('/api/delivery/orders/history', ...guard, asyncHandler(async (req, res) => {
@@ -1293,105 +1400,103 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     return res.status(403).json({ status: 'false', message: 'Delivery partner account is inactive' });
   }
 
-  const hasRiderCoords = rider.current_latitude != null && rider.current_longitude != null;
-  const distCheckSql = hasRiderCoords
-    ? `AND (
-         assigned_delivery_user_id = @uid
-         OR EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = dbo.commerza_orders.id AND dn.uid = @uid)
-         OR NOT EXISTS (
-           SELECT 1
-           FROM (
-             SELECT COALESCE(w.latitude, sd.latitude) AS shop_lat,
-                    COALESCE(w.longitude, sd.longitude) AS shop_lng
-             FROM portal_master pm
-             LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
-             LEFT JOIN LATERAL (
-               SELECT latitude, longitude
-               FROM dbo.commerza_warehouses
-               WHERE pmid = pm.pmid AND is_active = TRUE
-               ORDER BY is_primary DESC, id ASC
-               LIMIT 1
-             ) w ON TRUE
-             WHERE pm.pmid = dbo.commerza_orders.pmid
-             LIMIT 1
-           ) loc
-           WHERE loc.shop_lat IS NOT NULL
-             AND loc.shop_lng IS NOT NULL
-             AND ${HAVERSINE_SQL('@riderLat', '@riderLng', 'loc.shop_lat', 'loc.shop_lng')} > @radiusKm
-         )
-       )`
-    : '';
-
-  // Atomic row-locked assignment: only one delivery partner can claim an unassigned local order
-  const updated = await db.queryOne(
+  // Resolve parent order group and atomically lock ALL active local sibling sub-orders together
+  const target = await db.queryOne(
     DB,
-    `UPDATE dbo.commerza_orders
-     SET fulfillment_status = 'accepted',
-         assigned_delivery_user_id = @uid,
-         assigned_delivery_name = COALESCE(NULLIF(@name, ''), assigned_delivery_name),
-         assigned_delivery_phone = COALESCE(NULLIF(@phone, ''), assigned_delivery_phone),
-         assigned_at = COALESCE(assigned_at, NOW()),
-         updated_at = NOW()
-     WHERE id = @id
-       AND delivery_method = 'local'
-       AND (
-         (assigned_delivery_user_id IS NULL AND fulfillment_status IN ('accepted', 'preparing'))
-         OR assigned_delivery_user_id = @uid
-  )
-       ${ distCheckSql }
-     RETURNING id`,
-    {
-      id,
-      pmid,
-      uid: req.user.uid,
-      name: rider.full_name || '',
-      phone: rider.phone || '',
-      riderLat: hasRiderCoords ? Number(rider.current_latitude) : 0,
-      riderLng: hasRiderCoords ? Number(rider.current_longitude) : 0,
-      radiusKm: Math.max(DEFAULT_RADIUS_KM, 10),
-    }
+    `SELECT id, pmid, order_number, COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number,
+            delivery_method, fulfillment_status, assigned_delivery_user_id
+     FROM dbo.commerza_orders WHERE id = @id LIMIT 1`,
+    { id }
   );
-  if (!updated) {
-    const existing = await db.queryOne(
-      DB,
-      'SELECT id, assigned_delivery_user_id, fulfillment_status, delivery_method FROM dbo.commerza_orders WHERE id = @id LIMIT 1',
-      { id }
+  if (!target) {
+    return res.status(404).json({ status: 'false', message: 'Order not found' });
+  }
+  const parentNo = String(target.parent_order_number || target.order_number);
+
+  const txResult = await db.tx(DB, async (t) => {
+    const siblings = await t.query(
+      `SELECT id, pmid, order_number, delivery_method, fulfillment_status, assigned_delivery_user_id
+       FROM dbo.commerza_orders
+       WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
+         AND lower(COALESCE(delivery_method, '')) = 'local'
+         AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'
+       FOR UPDATE`,
+      { parentNo }
     );
-    if (!existing) {
-      return res.status(404).json({ status: 'false', message: 'Order not found' });
+    if (siblings.length === 0) return { error: 'NOT_AVAILABLE' };
+    if (siblings.some((s) => String(s.fulfillment_status || '').toLowerCase() === 'pending')) {
+      return { error: 'WAITING_FOR_ALL_SHOPS' };
     }
-    if (existing.assigned_delivery_user_id != null && Number(existing.assigned_delivery_user_id) !== Number(req.user.uid)) {
-      return res.status(409).json({
-        status: 'false',
-        code: 'ORDER_ALREADY_ASSIGNED',
-        message: 'Order already picked by another delivery partner',
-      });
+    if (siblings.some((s) => s.assigned_delivery_user_id != null && Number(s.assigned_delivery_user_id) !== Number(req.user.uid))) {
+      return { error: 'ORDER_ALREADY_ASSIGNED' };
     }
+    const siblingIds = siblings.map((s) => Number(s.id));
+    await t.exec(
+      `UPDATE dbo.commerza_orders
+       SET fulfillment_status = CASE WHEN fulfillment_status = 'pending' THEN 'accepted' ELSE fulfillment_status END,
+           rider_stage = CASE WHEN COALESCE(rider_stage, '') = '' THEN 'heading_to_pickup' ELSE rider_stage END,
+           assigned_delivery_user_id = @uid,
+           assigned_delivery_name = COALESCE(NULLIF(@name, ''), assigned_delivery_name),
+           assigned_delivery_phone = COALESCE(NULLIF(@phone, ''), assigned_delivery_phone),
+           assigned_at = COALESCE(assigned_at, NOW()),
+           updated_at = NOW()
+       WHERE id = ANY(@ids::int[])`,
+      {
+        ids: siblingIds,
+        uid: req.user.uid,
+        name: rider.full_name || '',
+        phone: rider.phone || '',
+      }
+    );
+    return { ok: true, siblings, siblingIds };
+  });
+
+  if (txResult.error === 'WAITING_FOR_ALL_SHOPS') {
+    return res.status(409).json({
+      status: 'false',
+      code: 'WAITING_FOR_ALL_SHOPS',
+      message: 'All stores in this order must accept before a rider can pick it up.',
+    });
+  }
+  if (txResult.error === 'ORDER_ALREADY_ASSIGNED') {
+    return res.status(409).json({
+      status: 'false',
+      code: 'ORDER_ALREADY_ASSIGNED',
+      message: 'Order already picked by another delivery partner',
+    });
+  }
+  if (!txResult.ok) {
     return res.status(409).json({ status: 'false', message: 'Order is no longer available for local delivery' });
   }
-  const row = await db.queryOne(DB, `${ ORDER_SELECT } WHERE o.id = @id`, { id });
+
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
+  const formatted = await formatOrderWithStops(row);
 
   await db.exec(
     DB,
-    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE order_id = @id AND uid <> @uid',
-    { id, uid: req.user.uid }
+    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE (order_id = ANY(@ids::int[]) OR parent_order_number = @parentNo) AND uid <> @uid',
+    { ids: txResult.siblingIds, parentNo, uid: req.user.uid }
   ).catch(() => {});
 
-  orderEmails.notifyOrderStatus(id, 'accepted', { riderName: rider.full_name || '', riderPhone: rider.phone || '', force: true });
-  if (row) {
-    emitShopOrderEvent(row.pmid, 'order_updated', {
-      id: row.id,
-      fulfillmentStatus: row.fulfillment_status,
-      assignedDeliveryName: row.assigned_delivery_name,
+  const stopCount = txResult.siblings.length;
+  for (const s of txResult.siblings) {
+    orderEmails.notifyOrderStatus(s.id, 'accepted', { riderName: rider.full_name || '', riderPhone: rider.phone || '', force: true });
+    emitShopOrderEvent(s.pmid, 'order_updated', {
+      id: s.id,
+      parentOrderNumber: parentNo,
+      fulfillmentStatus: s.fulfillment_status === 'pending' ? 'accepted' : s.fulfillment_status,
+      assignedDeliveryName: rider.full_name || '',
     });
-    fcmPush.notifyCustomerOrderStatus(
-      id,
-      `Rider Assigned for #${row.order_number}`,
-      `${rider.full_name || 'A delivery partner'} picked your order and is heading to the store.`
-    ).catch(() => {});
   }
+  fcmPush.notifyCustomerOrderStatus(
+    id,
+    `Rider Assigned for #${parentNo}`,
+    stopCount > 1
+      ? `${rider.full_name || 'A delivery partner'} picked your order and is collecting from ${stopCount} stores.`
+      : `${rider.full_name || 'A delivery partner'} picked your order and is heading to the store.`
+  ).catch(() => {});
 
-  res.json({ status: 'true', data: formatOrderForApp(row) });
+  res.json({ status: 'true', data: formatted });
 }));
 
 router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (req, res) => {
@@ -1407,7 +1512,17 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
     delivered: 'delivered',
     cancelled: 'cancelled',
   };
+  const stageToDb = {
+    headingToPickup: 'heading_to_pickup',
+    atPickup: 'at_pickup',
+    pickedUp: 'picked_up',
+    headingToCustomer: 'heading_to_customer',
+    atCustomer: 'at_customer',
+    delivered: 'delivered',
+    cancelled: 'cancelled',
+  };
   const dbStatus = mapToDb[appStatus] || 'out_for_delivery';
+  const dbStage = stageToDb[appStatus] || dbStatus;
   if (dbStatus === 'delivered') {
     await orderSms.ensureColumns();
     const check = await db.queryOne(
@@ -1422,9 +1537,16 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
   await db.exec(
     DB,
     `UPDATE dbo.commerza_orders
-     SET fulfillment_status = @status, updated_at = NOW()
-     WHERE id = @id AND assigned_delivery_user_id = @uid`,
-    { id, uid: req.user.uid, status: dbStatus }
+     SET fulfillment_status = @status,
+         rider_stage = @stage,
+         updated_at = NOW()
+     WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = (
+             SELECT COALESCE(NULLIF(parent_order_number, ''), order_number)
+             FROM dbo.commerza_orders WHERE id = @id
+           )
+       AND assigned_delivery_user_id = @uid
+       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'`,
+    { id, uid: req.user.uid, status: dbStatus, stage: dbStage }
   );
   if (dbStatus === 'out_for_delivery') {
     await orderSms.ensureDeliveryOtp(id);
@@ -1455,24 +1577,71 @@ router.post('/api/delivery/orders/:id/verify-pickup', ...guard, asyncHandler(asy
   const updated = await db.queryOne(
     DB,
     `UPDATE dbo.commerza_orders
-     SET fulfillment_status = 'out_for_delivery', updated_at = NOW()
+     SET pickup_verified_at = NOW(),
+         rider_stage = 'collecting_stores',
+         fulfillment_status = CASE WHEN fulfillment_status = 'accepted' THEN 'preparing' ELSE fulfillment_status END,
+         updated_at = NOW()
      WHERE id = @id AND assigned_delivery_user_id = @uid
-     RETURNING id, pmid`,
+     RETURNING id, pmid, COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number`,
     { id, uid: req.user.uid }
   );
   if (!updated) {
     return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   }
-  await orderSms.ensureDeliveryOtp(id);
-  await orderSms.sendDeliveryOtp(id); // the customer gets the code to give the rider at the door
-  orderEmails.notifyOrderStatus(id, 'out_for_delivery');
-  emitShopOrderEvent(updated.pmid, 'order_updated', { id: updated.id, fulfillmentStatus: 'out_for_delivery' });
-  fcmPush.notifyCustomerOrderStatus(
-    id,
-    'Order Picked Up & Out for Delivery!',
-    'Your order is on the way. Check your SMS/email for the 4-digit delivery OTP.'
-  ).catch(() => {});
-  res.json({ status: 'true', verified: true });
+
+  const parentNo = String(updated.parent_order_number);
+  const siblings = await db.query(
+    DB,
+    `SELECT id, pmid, order_number, pickup_verified_at
+     FROM dbo.commerza_orders
+     WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
+       AND lower(COALESCE(delivery_method, '')) = 'local'
+       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'`,
+    { parentNo }
+  );
+  const allPickedUp = siblings.length > 0 && siblings.every((s) => s.pickup_verified_at != null);
+  const pickedCount = siblings.filter((s) => s.pickup_verified_at != null).length;
+
+  if (allPickedUp) {
+    const siblingIds = siblings.map((s) => Number(s.id));
+    // Generate ONE shared 4-digit delivery OTP across all stores of the parent order
+    const sharedOtp = await orderSms.ensureDeliveryOtp(siblings[0].id);
+    await db.exec(
+      DB,
+      `UPDATE dbo.commerza_orders
+       SET fulfillment_status = 'out_for_delivery',
+           rider_stage = 'picked_up',
+           delivery_otp = @otp,
+           updated_at = NOW()
+       WHERE id = ANY(@ids::int[])`,
+      { ids: siblingIds, otp: sharedOtp }
+    );
+    await orderSms.sendDeliveryOtp(siblings[0].id);
+    for (const s of siblings) {
+      orderEmails.notifyOrderStatus(s.id, 'out_for_delivery');
+      emitShopOrderEvent(s.pmid, 'order_updated', { id: s.id, parentOrderNumber: parentNo, fulfillmentStatus: 'out_for_delivery' });
+    }
+    fcmPush.notifyCustomerOrderStatus(
+      siblings[0].id,
+      siblings.length > 1 ? `All ${siblings.length} Stores Picked Up!` : 'Order Picked Up & Out for Delivery!',
+      'Your order is on the way. Check your SMS/email for the 4-digit delivery OTP.'
+    ).catch(() => {});
+  } else {
+    emitShopOrderEvent(updated.pmid, 'order_updated', { id: updated.id, parentOrderNumber: parentNo, pickupVerified: true, pickedCount, totalStops: siblings.length });
+    fcmPush.notifyCustomerOrderStatus(
+      id,
+      `Picked up from store (${pickedCount}/${siblings.length})`,
+      'Your rider is now collecting the remaining items from the other store(s).'
+    ).catch(() => {});
+  }
+
+  res.json({
+    status: 'true',
+    verified: true,
+    allPickedUp,
+    pickedCount,
+    totalStops: siblings.length,
+  });
 }));
 
 router.post('/api/delivery/orders/:id/verify-delivery', ...guard, asyncHandler(async (req, res) => {
@@ -1480,14 +1649,25 @@ router.post('/api/delivery/orders/:id/verify-delivery', ...guard, asyncHandler(a
   await orderSms.ensureColumns();
   const id = parseInt(req.params.id, 10);
   const otp = String(req.body?.deliveryOtp || '').trim();
+  const orderRow = await db.queryOne(
+    DB,
+    `SELECT id, COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number, delivery_otp
+     FROM dbo.commerza_orders WHERE id = @id AND assigned_delivery_user_id = @uid`,
+    { id, uid: req.user.uid }
+  );
+  if (!orderRow) return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   const expectedOtp = await orderSms.storedDeliveryOtp(id);
   if (!expectedOtp || otp !== expectedOtp) {
     return res.status(400).json({ status: 'false', message: 'Invalid Customer Delivery OTP' });
   }
+  const parentNo = String(orderRow.parent_order_number);
   await db.exec(
     DB,
-    `UPDATE dbo.commerza_orders SET delivery_otp_verified_at = NOW(), updated_at = NOW() WHERE id = @id AND assigned_delivery_user_id = @uid`,
-    { id, uid: req.user.uid }
+    `UPDATE dbo.commerza_orders
+     SET delivery_otp_verified_at = NOW(), updated_at = NOW()
+     WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
+       AND assigned_delivery_user_id = @uid`,
+    { parentNo, uid: req.user.uid }
   );
   res.json({ status: 'true', verified: true });
 }));
@@ -1498,46 +1678,57 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
   const id = parseInt(req.params.id, 10);
   const existing = await db.queryOne(
     DB,
-    'SELECT id, pmid, delivery_otp_verified_at FROM dbo.commerza_orders WHERE id = @id AND assigned_delivery_user_id = @uid',
+    `SELECT id, pmid, COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number, delivery_otp_verified_at
+     FROM dbo.commerza_orders WHERE id = @id AND assigned_delivery_user_id = @uid`,
     { id, uid: req.user.uid }
   );
   if (!existing) {
     return res.status(404).json({ status: 'false', message: 'Active order not found for this rider' });
   }
+  const parentNo = String(existing.parent_order_number);
   if (!existing.delivery_otp_verified_at) {
     const providedOtp = String(req.body?.deliveryOtp || '').trim();
     const expectedOtp = await orderSms.storedDeliveryOtp(id);
     if (!providedOtp || !expectedOtp || providedOtp !== expectedOtp) {
       return res.status(400).json({ status: 'false', message: 'Customer Delivery OTP verification is required to complete delivery' });
     }
-    await db.exec(DB, 'UPDATE dbo.commerza_orders SET delivery_otp_verified_at = NOW() WHERE id = @id', { id });
+    await db.exec(
+      DB,
+      `UPDATE dbo.commerza_orders SET delivery_otp_verified_at = NOW()
+       WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo AND assigned_delivery_user_id = @uid`,
+      { parentNo, uid: req.user.uid }
+    );
   }
   const isCodCollected = Boolean(req.body?.isCodCollected);
-  await db.exec(
+  const updatedSiblings = await db.query(
     DB,
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = 'delivered',
+         rider_stage = 'delivered',
          payment_mode = COALESCE(NULLIF(payment_mode, ''), CASE WHEN lower(COALESCE(payment_status, '')) = 'paid' THEN 'PREPAID' ELSE 'COD' END),
          cod_collected = @cod,
          cod_collected_amount = CASE WHEN @cod THEN total_amount ELSE 0 END,
          payment_status = CASE WHEN @cod THEN 'cod_paid' ELSE payment_status END,
          updated_at = NOW()
-     WHERE id = @id AND assigned_delivery_user_id = @uid`,
-    { id, uid: req.user.uid, cod: isCodCollected }
+     WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
+       AND assigned_delivery_user_id = @uid
+       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'
+     RETURNING id, pmid, order_number`,
+    { parentNo, uid: req.user.uid, cod: isCodCollected }
   );
-  await require('../lib/referralCashback').settleReferralCashback(id);
-  orderSms.notifyDelivered(id);
-  orderEmails.notifyOrderStatus(id, 'delivered');
-  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
-  if (row) {
-    emitShopOrderEvent(row.pmid, 'order_updated', { id: row.id, fulfillmentStatus: 'delivered' });
-    fcmPush.notifyCustomerOrderStatus(
-      id,
-      `Order #${row.order_number} Delivered!`,
-      'Your order has been delivered. Thank you for shopping with Commerzaa!'
-    ).catch(() => {});
+  for (const s of updatedSiblings) {
+    await require('../lib/referralCashback').settleReferralCashback(s.id);
+    orderSms.notifyDelivered(s.id);
+    orderEmails.notifyOrderStatus(s.id, 'delivered');
+    emitShopOrderEvent(s.pmid, 'order_updated', { id: s.id, parentOrderNumber: parentNo, fulfillmentStatus: 'delivered' });
   }
-  res.json({ status: 'true', data: formatOrderForApp(row) });
+  fcmPush.notifyCustomerOrderStatus(
+    id,
+    `Order #${parentNo} Delivered!`,
+    'Your order has been delivered. Thank you for shopping with Commerzaa!'
+  ).catch(() => {});
+  const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
+  res.json({ status: 'true', data: await formatOrderWithStops(row) });
 }));
 
 // Register / refresh delivery rider device FCM token for free push notifications
@@ -1628,7 +1819,8 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
   const key = String(req.params.orderNumber || '').trim();
   const row = await db.queryOne(
     DB,
-    `SELECT o.id, o.order_number, o.fulfillment_status, o.delivery_method, o.assigned_at, o.updated_at,
+    `SELECT o.id, o.order_number, COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) AS parent_order_number,
+    o.fulfillment_status, COALESCE(o.rider_stage, '') AS rider_stage, o.delivery_method, o.assigned_at, o.updated_at,
     o.delivery_otp, o.pmid, o.customer_clid,
     o.customer_name, o.delivery_address, o.customer_latitude, o.customer_longitude,
     pm.companyname AS shop_name,
@@ -1650,7 +1842,10 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
        LIMIT 1
      ) w ON TRUE
      LEFT JOIN dbo.commerza_partner_staff du ON du.id = o.assigned_delivery_user_id
-     WHERE o.order_number = @key OR CAST(o.id AS TEXT) = @key
+     WHERE o.order_number = @key
+        OR COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) = @key
+        OR CAST(o.id AS TEXT) = @key
+     ORDER BY o.id ASC
      LIMIT 1`,
     { key }
   );
@@ -1663,19 +1858,75 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
     return res.status(404).json({ status: 'false', message: 'Order not found' });
   }
 
+  const parentNo = String(row.parent_order_number || row.order_number);
+  const stopRows = await db.query(
+    DB,
+    `SELECT o.id, o.order_number, o.pmid, o.fulfillment_status, o.delivery_fee, o.pickup_verified_at,
+            o.dispatch_tier, o.dispatch_started_at,
+            pm.companyname AS shop_name,
+            COALESCE(NULLIF(w.address, ''), pm.address) AS shop_address,
+            COALESCE(w.latitude, sd.latitude) AS shop_latitude,
+            COALESCE(w.longitude, sd.longitude) AS shop_longitude
+     FROM dbo.commerza_orders o
+     LEFT JOIN portal_master pm ON pm.pmid = o.pmid
+     LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN LATERAL (
+       SELECT latitude, longitude, address
+       FROM dbo.commerza_warehouses wh
+       WHERE wh.pmid = o.pmid AND wh.is_active = TRUE
+       ORDER BY wh.is_primary DESC, wh.id ASC
+       LIMIT 1
+     ) w ON TRUE
+     WHERE COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) = @parentNo
+       AND lower(COALESCE(o.fulfillment_status, '')) <> 'cancelled'
+     ORDER BY o.id ASC`,
+    { parentNo }
+  );
+  const acceptedShopCount = stopRows.filter((s) =>
+    ['accepted', 'preparing', 'out_for_delivery', 'delivered'].includes(String(s.fulfillment_status || '').toLowerCase())
+  ).length;
+  const allShopsAccepted = stopRows.length > 0 && acceptedShopCount === stopRows.length;
+  const dispatchTier = Math.max(...stopRows.map((s) => Number(s.dispatch_tier || 0)), 0);
+
   const rLat = row.rider_latitude != null ? Number(row.rider_latitude) : null;
   const rLng = row.rider_longitude != null ? Number(row.rider_longitude) : null;
   const cLat = row.customer_latitude != null ? Number(row.customer_latitude) : null;
   const cLng = row.customer_longitude != null ? Number(row.customer_longitude) : null;
+  const stops = stopRows.map((s) => ({
+    orderId: String(s.id),
+    orderNumber: s.order_number,
+    pmid: Number(s.pmid),
+    shopName: s.shop_name || `Store #${s.pmid}`,
+    shopAddress: s.shop_address || '',
+    latitude: s.shop_latitude != null ? Number(s.shop_latitude) : null,
+    longitude: s.shop_longitude != null ? Number(s.shop_longitude) : null,
+    fulfillmentStatus: s.fulfillment_status,
+    deliveryFee: Number(s.delivery_fee || 0),
+    pickupVerifiedAt: s.pickup_verified_at || null,
+  }));
+  const waypointCoords = stops
+    .filter((s) => s.latitude != null && s.longitude != null)
+    .map((s) => `${s.latitude},${s.longitude}`);
+  const googleMapsRouteUrl = (rLat != null && rLng != null && cLat != null && cLng != null)
+    ? `https://www.google.com/maps/dir/?api=1&origin=${rLat},${rLng}&destination=${cLat},${cLng}${waypointCoords.length ? `&waypoints=${encodeURIComponent(waypointCoords.join('|'))}` : ''}&travelmode=two_wheeler`
+    : null;
 
   res.json({
     status: 'true',
     data: {
       orderId: String(row.id),
       orderNumber: row.order_number,
+      parentOrderNumber: parentNo,
+      isMultiStore: stops.length > 1,
+      totalShopCount: stops.length,
+      acceptedShopCount,
+      allShopsAccepted,
+      dispatchTier,
+      stops,
       fulfillmentStatus: row.fulfillment_status,
+      riderStage: row.rider_stage || '',
       deliveryMethod: row.delivery_method,
-      deliveryOtp: (isOwner && row.fulfillment_status !== 'delivered' && row.fulfillment_status !== 'cancelled')
+      deliveryOtp: (isOwner && String(row.fulfillment_status || '').toLowerCase() === 'out_for_delivery')
         ? orderSms.deliveryOtpFor(row)
         : null,
       assignedAt: row.assigned_at,
@@ -1705,9 +1956,7 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
             googleMapsUrl: (rLat != null && rLng != null)
                 ? `https://www.google.com/maps/search/?api=1&query=${rLat},${rLng}`
                 : null,
-    googleMapsDirectionsUrl: (rLat != null && rLng != null && cLat != null && cLng != null)
-    ? `https://www.google.com/maps/dir/?api=1&origin=${rLat},${rLng}&destination=${cLat},${cLng}&travelmode=two_wheeler`
-    : null,
+            googleMapsDirectionsUrl: googleMapsRouteUrl,
           }
         : null,
     },

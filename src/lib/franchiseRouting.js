@@ -89,10 +89,16 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
   const conflict = matches.length > 1;
   const invalidWarehouse = !validWarehousePin;
   const franchise = matches.length === 1 ? matches[0] : null;
-  const requiresAdminReview = conflict || invalidWarehouse;
-  const routingMode = requiresAdminReview ? 'admin_review' : (franchise ? 'town_franchise' : 'direct_to_shop');
-  const routingStatus = requiresAdminReview ? 'franchise_escalated' : (franchise ? 'awaiting_franchise_approval' : 'sent_to_shop');
-  const quickOrder = String(storeQuote.deliveryMethod || '').toLowerCase() === 'local';
+  const quickOrder = String(storeQuote.deliveryMethod || orderRow.delivery_method || '').toLowerCase() === 'local';
+  // Local delivery (within 5 km by road) bypasses Town Franchise approval and goes directly to the partner shop.
+  // We still store franchiseId (when uniquely matched) so Tier 2 rider dispatch can notify that franchise's riders after 5 minutes.
+  const requiresAdminReview = !quickOrder && (conflict || invalidWarehouse);
+  const routingMode = quickOrder
+    ? 'direct_to_shop'
+    : (requiresAdminReview ? 'admin_review' : (franchise ? 'town_franchise' : 'direct_to_shop'));
+  const routingStatus = quickOrder
+    ? 'sent_to_shop'
+    : (requiresAdminReview ? 'franchise_escalated' : (franchise ? 'awaiting_franchise_approval' : 'sent_to_shop'));
   const franchiseSlaMinutes = quickOrder ? 5 : 15;
   const shopSlaMinutes = quickOrder ? 5 : 10;
   const franchiseDueAt = new Date(Date.now() + franchiseSlaMinutes * 60 * 1000);
@@ -184,11 +190,15 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
      )`,
     {
       orderId: Number(orderRow.id),
-      action: invalidWarehouse ? 'warehouse_pincode_missing' : (conflict ? 'territory_conflict' : (franchise ? 'routed_to_franchise' : 'routed_direct_to_shop')),
+      action: quickOrder
+        ? 'local_direct_to_shop'
+        : (invalidWarehouse ? 'warehouse_pincode_missing' : (conflict ? 'territory_conflict' : (franchise ? 'routed_to_franchise' : 'routed_direct_to_shop'))),
       status: routingStatus,
-      reason: invalidWarehouse
-        ? 'The selected warehouse does not have a valid six-digit pincode'
-        : (conflict ? 'More than one active franchise covers the warehouse pincode' : ''),
+      reason: quickOrder
+        ? 'Local delivery (within 5 km by road) skips franchise approval and is sent directly to the partner shop'
+        : (invalidWarehouse
+          ? 'The selected warehouse does not have a valid six-digit pincode'
+          : (conflict ? 'More than one active franchise covers the warehouse pincode' : '')),
       metadata: JSON.stringify({ warehouseId: warehouse.id, warehousePincode: warehousePin }),
     }
   );
