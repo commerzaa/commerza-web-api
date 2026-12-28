@@ -49,6 +49,7 @@ const {
 } = require('../lib/businessPackages');
 const coupons = require('../lib/packageCoupons');
 const { readBuyerArea, effectiveAreaSql, sameArea, areaLabel } = require('../lib/packageArea');
+const { needsLevelReview, readExtraLevels, levelOptions } = require('../lib/marketerLevels');
 const { completePincodeArea } = require('../lib/pincodeArea');
 
 const router = express.Router();
@@ -879,7 +880,9 @@ router.post('/api/member/business-packages/purchase', ...memberGuard, asyncHandl
   let autoApproved = false;
   let autoNote = '';
   // A purchase whose area admin already accepted goes on as usual (E-Wallet: activated now; cash: pending for admin).
-  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending' && (!areaConflict || acceptedAreaRequest)) {
+  // Bulk Marketers packages below State level wait for admin, who gives the marketer its higher levels on approval.
+  const needsAdminLevels = needsLevelReview(type.name, chosenArea?.area_level || pkg.area_level);
+  if ((paymentMode === 'ewallet' || freeByCoupon) && reserved.status === 'pending' && (!areaConflict || acceptedAreaRequest) && !needsAdminLevels) {
     try {
       const out = await approvePendingRequest(Number(reserved.id), freeByCoupon
         ? { by: 'Auto (100% coupon)', body: { paymentMode: 'cash', amount: 0, notes: `Nothing to pay: coupon ${couponCode}` } }
@@ -1247,6 +1250,12 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
   if (businessType) { where.push('lower(r.business_type) = lower(@btype)'); params.btype = businessType; }
   // kind=upgrade: only upgrades of an active package; kind=new: only first purchases.
   const kind = String(req.query.kind || '').toLowerCase();
+  // packageId + packageType: one package of one business type (package ids repeat between the types' tables).
+  if (/^\d+$/.test(String(req.query.packageId || '')) && String(req.query.packageType || '').trim()) {
+    where.push('r.package_id = @pkgId AND lower(r.business_type) = lower(@pkgType)');
+    params.pkgId = Number(req.query.packageId);
+    params.pkgType = String(req.query.packageType).trim();
+  }
   if (kind === 'upgrade') where.push('r.upgrade_from_id IS NOT NULL');
   if (kind === 'new') where.push('r.upgrade_from_id IS NULL');
   // areaConflict=1: only requests whose area already had another member (admin alert).
@@ -1259,7 +1268,7 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     params.like = `%${search}%`;
   }
   const whereSql = where.join(' AND ');
-  const [rows, total, counts, upgradesPending, types, areaAlertsPending] = await Promise.all([
+  const [rows, total, counts, upgradesPending, types, areaAlertsPending, packageRows] = await Promise.all([
     // Upgrades also carry the package they replace (its name and current expiry).
     db.query(DB, `SELECT r.*, o.package_name AS upgrade_from_name, o.expires_at AS upgrade_from_expires_at,
                          p.area_level AS pkg_area_level, p.area_state AS pkg_area_state, p.area_zone AS pkg_area_zone,
@@ -1273,6 +1282,8 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND upgrade_from_id IS NOT NULL"),
     sellableTypes(),
     db.scalar(DB, "SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests WHERE status = 'pending' AND area_conflict"),
+    db.query(DB, `SELECT DISTINCT package_id, package_name, business_type FROM dbo.commerza_member_package_requests
+                  WHERE status <> 'paying' AND package_id IS NOT NULL ORDER BY business_type, package_name`),
   ]);
   const extraRegnos = [...new Set(
     rows.flatMap((r) => [Number(r.purchased_by_regno || 0), Number(r.direct_member_regno || 0)]).filter((n) => n > 0)
@@ -1301,6 +1312,7 @@ router.get('/api/admin/member-package-requests', ...adminGuard, asyncHandler(asy
     // Pending requests for an area another member already holds: admin must decide.
     areaAlertsPending: Number(areaAlertsPending || 0),
     businessTypes: types.map((t) => t.name),
+    packages: packageRows.map((p) => ({ id: Number(p.package_id), name: p.package_name || '', businessType: p.business_type })),
     paymentModes: Object.entries(P.PAYMENT_MODES).map(([value, label]) => ({ value, label })),
   });
 }));
@@ -1479,6 +1491,15 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
     if (clash) return fail(409, `${clash}. Reject this request with a reason.`);
   }
 
+  // Bulk Marketers: the higher levels admin gives this marketer (a district package also earning as State / Zone).
+  let extraLevels = null;
+  if (row.area === 'partner' && row.package_id) {
+    const own = row.area_level ? row : await db.queryOne(DB, 'SELECT area_level, area_state, area_district FROM commerza_packages WHERE id = @id', { id: row.package_id });
+    const read = await readExtraLevels(row.business_type, { level: own?.area_level, state: own?.area_state, district: own?.area_district }, body);
+    if (read.error) return fail(400, read.error);
+    extraLevels = read.levels;
+  }
+
   let commission = null;
   let done;
   try {
@@ -1606,11 +1627,12 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
              subscription_id = @subId, prime_payment_id = @payId, franchise_id = @frId,
              collected_mode = @collected, payment_reference = @ref, paid_on = COALESCE(@paidOn::date, CURRENT_DATE),
              payment_notes = @notes, reviewed_by = @by, reviewed_at = NOW(),
-             starts_at = NOW(), expires_at = NOW() + (@days::int * INTERVAL '1 day'), updated_at = NOW()
+             starts_at = NOW(), expires_at = NOW() + (@days::int * INTERVAL '1 day'), updated_at = NOW(),
+             extra_levels = @extraLevels::jsonb
          WHERE id = @id
          RETURNING *`,
         {
-          id, pmid: acct.pmid, subId: subscriptionId, payId: primePaymentId, frId: franchiseId,
+          id, extraLevels: extraLevels ? JSON.stringify(extraLevels) : null, pmid: acct.pmid, subId: subscriptionId, payId: primePaymentId, frId: franchiseId,
           collected: pay.mode === 'member_ewallet' ? 'ewallet' : pay.mode, ref: pay.referenceNo, paidOn: pay.paidOn,
           notes: pay.notes || remark, by, days: effectiveDays,
           invoiceId: invoice ? Number(invoice.id) : null, invoiceNumber: invoice?.invoice_number || '',
@@ -1679,6 +1701,109 @@ const rejectRequest = asyncHandler(async (req, res) => {
   });
 });
 
+const BM_AREA_SQL = `p.area_level AS pkg_area_level, p.area_state AS pkg_area_state, p.area_zone AS pkg_area_zone,
+                     p.area_district AS pkg_area_district, p.area_taluk AS pkg_area_taluk, p.area_pincodes AS pkg_area_pincodes`;
+
+/**
+ * Bulk Marketers dashboard: every Bulk Marketers package request with its area and the other levels admin gave it.
+ * ?status=pending|approved|rejected|cancelled|all (approved also accepts active|expired; default active) &level= &packageId= &state= &search= &page= &limit=
+ * Returns { marketers, counts, summary: { total, byLevel }, packages, states, pagination }.
+ */
+router.get('/api/admin/bulk-marketers', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const { page, limit, offset } = parsePagination(req.query, 25, 100);
+  const STATUSES = ['active', 'expired', 'approved', 'pending', 'rejected', 'cancelled', 'all'];
+  const status = STATUSES.includes(String(req.query.status)) ? String(req.query.status) : 'active';
+  const level = ['state', 'zone', 'district', 'taluk', 'pincode'].includes(String(req.query.level)) ? String(req.query.level) : '';
+  const search = String(req.query.search || '').trim().slice(0, 100);
+  const state = String(req.query.state || '').trim().slice(0, 100);
+  const scope = "r.area = 'partner' AND lower(trim(r.business_type)) LIKE 'bulk marketer%'";
+  const base = `${scope} AND r.status = 'approved'`;
+  const live = '(r.expires_at IS NULL OR r.expires_at > NOW())';
+  const where = [scope];
+  const params = { limit, offset };
+  if (status === 'active') where.push(`r.status = 'approved'`, live);
+  else if (status === 'expired') where.push(`r.status = 'approved'`, `NOT ${live}`);
+  else if (status !== 'all') where.push('r.status = @status'), params.status = status === 'approved' ? 'approved' : status;
+  if (/^\d+$/.test(String(req.query.packageId || ''))) { where.push('r.package_id = @pkgId'); params.pkgId = Number(req.query.packageId); }
+  // The level of the marketer's own package (levels admin gave on top are not counted here).
+  if (level) where.push(`COALESCE(r.area_level, p.area_level) = @level`), params.level = level;
+  if (state) { where.push('COALESCE(r.area_state, p.area_state) ILIKE @state'); params.state = state; }
+  if (search) {
+    where.push(`(r.member_login ILIKE @like OR r.member_name ILIKE @like OR r.member_mobile ILIKE @like OR r.member_email ILIKE @like
+                 OR r.package_name ILIKE @like OR COALESCE(r.area_pincodes, p.area_pincodes, '') ILIKE @like
+                 OR COALESCE(r.area_district, p.area_district, '') ILIKE @like OR COALESCE(r.area_taluk, p.area_taluk, '') ILIKE @like)`);
+    params.like = `%${search}%`;
+  }
+  const whereSql = where.join(' AND ');
+  const from = 'FROM dbo.commerza_member_package_requests r LEFT JOIN dbo.commerza_packages p ON p.id = r.package_id';
+  const [rows, total, everyone, packageRows, countRows] = await Promise.all([
+    db.query(DB, `SELECT r.*, ${BM_AREA_SQL} ${from} WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
+    db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${whereSql}`, params),
+    db.query(DB, `SELECT COALESCE(r.area_level, p.area_level) AS level, COALESCE(r.area_state, p.area_state) AS state, r.extra_levels
+                  ${from} WHERE ${base} AND ${live}`),
+    db.query(DB, `SELECT DISTINCT r.package_id, r.package_name ${from} WHERE ${scope} ORDER BY r.package_name`),
+    db.query(DB, `SELECT r.status, COUNT(*)::int AS n ${from} WHERE ${scope} GROUP BY r.status`),
+  ]);
+  const counts = { pending: 0, approved: 0, rejected: 0, cancelled: 0 };
+  for (const c of countRows) if (c.status in counts) counts[c.status] = Number(c.n);
+  const byLevel = { state: 0, zone: 0, district: 0, taluk: 0, town: 0 };
+  for (const m of everyone) {
+    const own = m.level === 'pincode' ? 'town' : m.level;
+    if (own in byLevel) byLevel[own] += 1;
+  }
+  res.json({
+    status: 'true',
+    marketers: rows.map(requestOut),
+    counts,
+    summary: { total: everyone.length, byLevel },
+    packages: packageRows.map((p) => ({ id: Number(p.package_id), name: p.package_name || '' })),
+    states: [...new Set(everyone.map((m) => m.state).filter(Boolean))].sort(),
+    pagination: buildPagination(page, limit, Number(total || 0)),
+  });
+}));
+
+// Edit the other levels of an approved Bulk Marketers package (also after approval). Only commissions set from now on use it.
+router.put('/api/admin/member-package-requests/:id/extra-levels', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const id = posId(req.params.id);
+  const row = await db.queryOne(
+    DB,
+    `SELECT r.*, ${BM_AREA_SQL} FROM dbo.commerza_member_package_requests r LEFT JOIN dbo.commerza_packages p ON p.id = r.package_id
+     WHERE r.id = @id AND r.area = 'partner'`,
+    { id }
+  );
+  if (!row || row.status !== 'approved') return conflict(res, 'Only an approved Bulk Marketers package can be edited.');
+  const own = row.area_level ? { level: row.area_level, state: row.area_state, district: row.area_district }
+    : { level: row.pkg_area_level, state: row.pkg_area_state, district: row.pkg_area_district };
+  if (!needsLevelReview(row.business_type, own.level)) return bad(res, 'This package has no other levels to set.');
+  const read = await readExtraLevels(row.business_type, own, req.body || {});
+  if (read.error) return bad(res, read.error);
+  const saved = await db.queryOne(
+    DB,
+    `UPDATE dbo.commerza_member_package_requests SET extra_levels = @extra::jsonb, updated_at = NOW() WHERE id = @id RETURNING *`,
+    { id, extra: read.levels ? JSON.stringify(read.levels) : null }
+  );
+  res.json({
+    status: 'true',
+    message: read.levels ? 'Levels saved. They apply to commissions set from now on.' : 'Extra levels removed. Only its own level earns now.',
+    request: requestOut({ ...row, ...saved }),
+  });
+}));
+
+// Approve dialog of a Bulk Marketers request: choices for the levels admin can give, and who is already active in the area.
+router.get('/api/admin/member-package-requests/:id/level-options', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureSchemas();
+  const row = await db.queryOne(
+    DB,
+    `SELECT r.id, r.business_type, ${effectiveAreaSql()}
+     FROM dbo.commerza_member_package_requests r JOIN dbo.commerza_packages p ON p.id = r.package_id
+     WHERE r.id = @id AND r.area = 'partner'`,
+    { id: posId(req.params.id) }
+  );
+  if (!row || !needsLevelReview(row.business_type, row.area_level)) return res.json({ status: 'true', zones: [], taluks: [], holders: [] });
+  res.json({ status: 'true', ...(await levelOptions(Number(row.id), { level: row.area_level, state: row.area_state, district: row.area_district })) });
+}));
 router.post('/api/admin/member-package-requests/:id/approve', ...adminGuard, approveRequest);
 router.post('/api/admin/member-package-requests/:id/reject', ...adminGuard, rejectRequest);
 

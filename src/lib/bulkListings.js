@@ -18,6 +18,7 @@ const MAX_MONEY = 99999999;
 const posId = (v) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : 0; };
 const text = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
+const round4 = (n) => Math.round(Number(n) * 10000) / 10000;
 
 let ready = null;
 function ensureBulkSchema() {
@@ -81,11 +82,11 @@ function readSplit(body) {
   for (const level of SPLIT_LEVELS) {
     const n = Number(body[level] ?? 0);
     if (!Number.isFinite(n) || n < 0 || n > 100) return { error: `The ${level} share must be between 0 and 100%` };
-    split[level] = round2(n);
-    given = round2(given + split[level]);
+    split[level] = round4(n);
+    given = round4(given + split[level]);
   }
   if (given > 100) return { error: `The commission split adds up to ${given}%. It cannot be more than 100%` };
-  split.commerzaa = round2(100 - given);
+  split.commerzaa = round4(100 - given);
   return { split };
 }
 

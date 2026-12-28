@@ -255,16 +255,16 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
   let rows; let total;
   if (byProduct) {
     const [keys, n] = await Promise.all([
-      db.query(DB, `SELECT ${groupKey} AS k, MAX(l.id) AS last ${from} WHERE ${whereSql} GROUP BY 1 ORDER BY last DESC LIMIT @limit OFFSET @offset`, params),
+      db.query(DB, `SELECT ${groupKey} AS k, MAX(l.updated_at) AS last, MAX(l.id) AS lastid ${from} WHERE ${whereSql} GROUP BY 1 ORDER BY last DESC NULLS LAST, lastid DESC LIMIT @limit OFFSET @offset`, params),
       db.scalar(DB, `SELECT COUNT(DISTINCT ${groupKey})::int ${from} WHERE ${whereSql}`, params),
     ]);
     total = n;
     rows = keys.length
-      ? await db.query(DB, `${select} WHERE ${whereSql} AND ${groupKey} = ANY(@keys::text[]) ORDER BY l.id DESC LIMIT 5000`, { ...params, keys: keys.map((k) => k.k) })
+      ? await db.query(DB, `${select} WHERE ${whereSql} AND ${groupKey} = ANY(@keys::text[]) ORDER BY l.updated_at DESC NULLS LAST, l.id DESC LIMIT 5000`, { ...params, keys: keys.map((k) => k.k) })
       : [];
   } else {
     [rows, total] = await Promise.all([
-      db.query(DB, `${select} WHERE ${whereSql} ORDER BY l.id DESC LIMIT @limit OFFSET @offset`, params),
+      db.query(DB, `${select} WHERE ${whereSql} ORDER BY l.updated_at DESC NULLS LAST, l.id DESC LIMIT @limit OFFSET @offset`, params),
       db.scalar(DB, `SELECT COUNT(*)::int ${from} WHERE ${whereSql}`, params),
     ]);
   }

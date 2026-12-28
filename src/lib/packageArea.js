@@ -117,4 +117,4 @@ function areaLabel(a) {
   return a.area_level === 'pincode' ? `Pincode ${pinList(a.area_pincodes).join(', ')}, ${names}` : names;
 }
 
-module.exports = { readPackageArea, readBuyerArea, effectiveAreaSql, effectiveLevelSql, sameArea, areaLabel };
+module.exports = { readPincodes, readPackageArea, readBuyerArea, effectiveAreaSql, effectiveLevelSql, sameArea, areaLabel };

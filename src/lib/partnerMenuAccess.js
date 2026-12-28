@@ -52,6 +52,8 @@ const RULES = [
   { prefix: '/api/partner/bulk-orders', read: ['bulk.orders'], write: ['bulk.orders'] },
   // Bulk Commission: what the shop itself earned from completed bulk orders.
   { prefix: '/api/partner/bulk-commissions', read: ['bulk.commission'], write: [] },
+  // Area Network: orders and commission of the Bulk Marketers inside this marketer's State / Zone / District / Taluk / Pincode.
+  { prefix: '/api/partner/bulk-area', read: ['bulk.area'], write: [] },
   // Orders placed for the shop's own bulk products (the listing seller's view).
   { prefix: '/api/partner/bulk-orders/received', read: ['products.bulk_orders'], write: ['products.bulk_orders'] },
   { prefix: '/api/partner/franchise-session', read: ['franchise.panel'], write: ['franchise.panel'] },

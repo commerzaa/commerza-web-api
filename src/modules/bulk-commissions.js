@@ -28,7 +28,11 @@ const { adminAccess } = require('../lib/adminAccess');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { text, posId } = require('../lib/bulkListings');
-const { LEVELS, STEPS, STEP_SQL, TOTAL_COMMISSION_SQL, lockSettlement, viewCommission, setCommission, reverseCommission, memberBalance } = require('../lib/bulkCommission');
+const { LEVELS, STEPS, STEP_SQL, TOTAL_COMMISSION_SQL, EARNING_PACKAGE_SQL, lockSettlement, viewCommission, setCommission, reverseCommission, memberBalance } = require('../lib/bulkCommission');
+const { effectiveAreaSql, areaLabel } = require('../lib/packageArea');
+const { zonesOf, districtName, sameName } = require('../lib/locationDirectory');
+const { taluksOfPincodes } = require('../lib/bulkDeliveryArea');
+const { lookupPincode } = require('../lib/deliveryPricing');
 const { ensureNotificationSchema } = require('../lib/partnerNotifications');
 const { __ensure: ensureOrderSchema, PAY_MODES } = require('./bulk-orders');
 
@@ -51,7 +55,7 @@ function listWhere(base, q, params) {
   const search = text(q.search, 100);
   if (search) {
     where.push(`(o.order_no ILIKE @like OR o.product_name ILIKE @like OR c.receiver_name ILIKE @like OR pm.companyname ILIKE @like
-                 OR c.buyer_pincode ILIKE @like OR c.buyer_area ILIKE @like)`);
+                 OR c.buyer_pincode ILIKE @like OR c.buyer_area ILIKE @like OR tpm.companyname ILIKE @like)`);
     params.like = `%${search}%`;
   }
   return where;
@@ -67,6 +71,8 @@ const entryOut = (r) => ({
   sharePercent: Number(r.share_percent),
   sharedBy: Number(r.shared_by),
   amount: Number(r.amount),
+  orderTotal: Number(r.total_amount),
+  takenBy: r.taken_by || '',
   buyerPincode: r.buyer_pincode,
   buyerArea: r.buyer_area,
   status: r.status,
@@ -116,6 +122,191 @@ router.get('/api/partner/bulk-commissions', auth, requireType('merchant'), partn
     },
     pagination: buildPagination(page, limit, total),
   });
+}));
+
+// ----------------------------------------------------------------------------- Area network
+
+const pinsOf = (a) => String(a.area_pincodes || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+/**
+ * The marketers inside this marketer's own area(s) (its package's level: State > Zone > District > Taluk > Pincode), itself
+ * included. Returns { mine: [rows], members: [rows] }; members carry name and the area_* columns.
+ */
+async function areaNetwork(pmid) {
+  const rows = await db.query(
+    DB,
+    `SELECT r.pmid, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name, ${effectiveAreaSql()}
+     FROM dbo.commerza_member_package_requests r
+     JOIN dbo.commerza_packages p ON p.id = r.package_id
+     JOIN portal_master pm ON pm.pmid = r.pmid AND pm.active = true
+     WHERE ${EARNING_PACKAGE_SQL} AND COALESCE(r.area_level, p.area_level) IS NOT NULL ORDER BY r.id`
+  );
+  const mine = rows.filter((r) => Number(r.pmid) === pmid);
+  if (!mine.length) return { mine, members: [] };
+  const zoneCache = new Map();
+  const districtsOfZone = async (v) => {
+    const key = `${v.area_state}|${v.area_zone}`;
+    if (!zoneCache.has(key)) zoneCache.set(key, (await zonesOf(v.area_state)).find((z) => sameName(z.name, v.area_zone))?.districts || []);
+    return zoneCache.get(key);
+  };
+  const districtOf = async (c) => {
+    if (c.area_district) return c.area_district;
+    const pin = pinsOf(c)[0];
+    if (!pin) return '';
+    const place = await lookupPincode(pin);
+    return place?.valid ? districtName(place.state, place.district) : '';
+  };
+  const covers = async (v, c) => {
+    if (!sameName(c.area_state, v.area_state)) return false;
+    switch (v.area_level) {
+      case 'state': return true;
+      case 'zone': {
+        if (c.area_level === 'state') return false;
+        if (c.area_level === 'zone') return sameName(c.area_zone, v.area_zone);
+        const d = await districtOf(c);
+        return Boolean(d) && (await districtsOfZone(v)).some((x) => sameName(x, d));
+      }
+      case 'district': {
+        if (c.area_level === 'state' || c.area_level === 'zone') return false;
+        const d = await districtOf(c);
+        return Boolean(d) && sameName(d, v.area_district);
+      }
+      case 'taluk':
+        if (c.area_level === 'taluk') return sameName(c.area_taluk, v.area_taluk) && sameName(c.area_district, v.area_district);
+        if (c.area_level === 'pincode') {
+          const found = await taluksOfPincodes(pinsOf(c));
+          return [...found.values()].some((list) => list.some((t) => sameName(t, v.area_taluk)));
+        }
+        return false;
+      case 'pincode': return c.area_level === 'pincode' && pinsOf(c).some((p) => pinsOf(v).includes(p));
+      default: return false;
+    }
+  };
+  const members = [];
+  for (const c of rows) {
+    for (const v of mine) {
+      if (Number(c.pmid) === pmid || await covers(v, c)) { members.push(c); break; }
+    }
+  }
+  return { mine, members };
+}
+
+/**
+ * Orders (Bulk Product List) taken by the marketers inside this marketer's area, and the commission of them.
+ *   GET /api/partner/bulk-area  ?marketer=<pmid>&step=&search=&page=&limit=
+ *   -> areas [label], marketers [{ pmid, name, area, level, orders, value, commission, mine }],
+ *      summary { marketers, orders, value, commission, commissionSet, myShare },
+ *      orders [...], pagination
+ * The buyer's mobile number stays with the marketer who took the order.
+ */
+async function areaReport(me, query) {
+  const { page, limit, offset } = parsePagination(query, 25, 100);
+  const { mine, members } = await areaNetwork(me);
+  const byPmid = new Map();
+  for (const m of members) if (!byPmid.has(Number(m.pmid))) byPmid.set(Number(m.pmid), m);
+  const ids = [...byPmid.keys()];
+  const empty = { status: 'true', areas: mine.map((a) => areaLabel(a)), marketers: [], summary: { marketers: 0, orders: 0, value: 0, commission: 0, commissionSet: 0, myShare: 0 }, orders: [], pagination: buildPagination(page, limit, 0) };
+  if (!ids.length) return empty;
+
+  const FROM_SQL = `FROM dbo.commerza_bulk_orders o
+    LEFT JOIN LATERAL (SELECT COALESCE(SUM(amount), 0) AS paid FROM dbo.commerza_bulk_order_payments WHERE order_id = o.id) p ON true
+    LEFT JOIN LATERAL (SELECT COALESCE(SUM(amount) FILTER (WHERE pmid = @me), 0) AS mine, COALESCE(SUM(amount), 0) AS given
+                       FROM dbo.commerza_bulk_commissions WHERE order_id = o.id AND status = 'earned') c ON true
+    LEFT JOIN portal_master tpm ON tpm.pmid = o.pmid`;
+  const BASE = `o.source = 'listing' AND o.status <> 'cancelled' AND o.pmid = ANY(@ids::bigint[])`;
+  const params = { ids, me };
+  const where = [BASE];
+  const marketer = Number(query.marketer);
+  if (marketer && byPmid.has(marketer)) { where.push('o.pmid = @marketer'); params.marketer = marketer; }
+  if (STEPS.includes(query.step)) { where.push(`${STEP_SQL} = @step`); params.step = query.step; }
+  const search = text(query.search, 100);
+  if (search) {
+    where.push('(o.order_no ILIKE @like OR o.product_name ILIKE @like OR tpm.companyname ILIKE @like OR o.customer_name ILIKE @like)');
+    params.like = `%${search}%`;
+  }
+  const sql = where.join(' AND ');
+  const [rows, total, perMarketer, sum] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT o.id, o.order_no, o.pmid, o.product_name, o.qty, o.unit_code, o.total_amount, o.status, o.created_at, o.customer_name,
+              tpm.companyname AS taken_by, ${TOTAL_COMMISSION_SQL} AS commission_total, ${STEP_SQL} AS step,
+              p.paid, c.mine AS my_share, c.given AS commission_set
+       ${FROM_SQL} WHERE ${sql} ORDER BY o.id DESC LIMIT @limit OFFSET @offset`,
+      { ...params, limit, offset }
+    ),
+    db.scalar(DB, `SELECT COUNT(*)::int ${FROM_SQL} WHERE ${sql}`, params),
+    db.query(
+      DB,
+      `SELECT o.pmid, COUNT(*)::int AS orders, COALESCE(SUM(o.total_amount), 0) AS value, COALESCE(SUM(${TOTAL_COMMISSION_SQL}), 0) AS commission
+       ${FROM_SQL} WHERE ${BASE} GROUP BY o.pmid`,
+      { ids, me }
+    ),
+    db.queryOne(
+      DB,
+      `SELECT COUNT(*)::int AS orders, COALESCE(SUM(o.total_amount), 0) AS value, COALESCE(SUM(${TOTAL_COMMISSION_SQL}), 0) AS commission,
+              COALESCE(SUM(c.given), 0) AS commission_set, COALESCE(SUM(c.mine), 0) AS my_share
+       ${FROM_SQL} WHERE ${BASE}`,
+      { ids, me }
+    ),
+  ]);
+  const stat = new Map(perMarketer.map((r) => [Number(r.pmid), r]));
+  const marketers = ids.map((id) => {
+    const m = byPmid.get(id);
+    const s = stat.get(id);
+    return {
+      pmid: id, name: m.name || `Shop #${id}`, area: areaLabel(m), level: m.area_level, mine: id === me,
+      orders: Number(s?.orders || 0), value: round2(s?.value), commission: round2(s?.commission),
+    };
+  }).sort((a, b) => b.orders - a.orders || a.name.localeCompare(b.name));
+  return {
+    status: 'true',
+    areas: mine.map((a) => areaLabel(a)),
+    marketers,
+    summary: {
+      marketers: ids.length, orders: Number(sum?.orders || 0), value: round2(sum?.value), commission: round2(sum?.commission),
+      commissionSet: round2(sum?.commission_set), myShare: round2(sum?.my_share),
+    },
+    orders: rows.map((r) => ({
+      id: Number(r.id), orderNo: r.order_no, marketerPmid: Number(r.pmid), takenBy: r.taken_by || '', productName: r.product_name,
+      qty: Number(r.qty), unitCode: r.unit_code, total: Number(r.total_amount), paid: round2(Math.min(Number(r.paid), Number(r.total_amount))),
+      status: r.status, step: r.step, customerName: r.customer_name || '', createdAt: r.created_at,
+      commission: Number(r.commission_total), commissionSet: Number(r.commission_set) > 0, myShare: round2(r.my_share),
+    })),
+    pagination: buildPagination(page, limit, Number(total || 0)),
+  };
+}
+
+router.get('/api/partner/bulk-area', auth, requireType('merchant'), partnerMenuAccess, withSchema, asyncHandler(async (req, res) => {
+  res.json(await areaReport(Number(req.user.pmid), req.query));
+}));
+
+/** Admin: the same report for any Bulk Marketer (?pmid=), and the marketers to pick from (?search=). */
+router.get('/api/admin/bulk-area/marketers', auth, requireType('admin'), adminAccess, withSchema, asyncHandler(async (req, res) => {
+  const params = {};
+  let like = '';
+  const search = text(req.query.search, 100);
+  if (search) { like = 'AND (pm.companyname ILIKE @like OR r.member_name ILIKE @like OR pm.mobileno ILIKE @like)'; params.like = `%${search}%`; }
+  const rows = await db.query(
+    DB,
+    `SELECT DISTINCT ON (r.pmid) r.pmid, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name, pm.mobileno AS mobile, ${effectiveAreaSql()}
+     FROM dbo.commerza_member_package_requests r
+     JOIN dbo.commerza_packages p ON p.id = r.package_id
+     JOIN portal_master pm ON pm.pmid = r.pmid AND pm.active = true
+     WHERE ${EARNING_PACKAGE_SQL} AND COALESCE(r.area_level, p.area_level) IS NOT NULL ${like}
+     ORDER BY r.pmid, r.id LIMIT 200`,
+    params
+  );
+  res.json({
+    status: 'true',
+    marketers: rows.map((r) => ({ pmid: Number(r.pmid), name: r.name || `Shop #${r.pmid}`, mobile: r.mobile || '', level: r.area_level, area: areaLabel(r) }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  });
+}));
+
+router.get('/api/admin/bulk-area', auth, requireType('admin'), adminAccess, withSchema, asyncHandler(async (req, res) => {
+  const pmid = posId(req.query.pmid);
+  if (!pmid) return res.status(400).json({ status: 'false', message: 'Choose a marketer' });
+  res.json(await areaReport(pmid, req.query));
 }));
 
 router.get('/api/admin/bulk-commissions', auth, requireType('admin'), adminAccess, withSchema, asyncHandler(async (req, res) => {
