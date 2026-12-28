@@ -26,7 +26,8 @@
  */
 const crypto = require('crypto');
 const db = require('../db');
-const { effectiveAreaSql } = require('./packageArea');
+const { effectiveAreaSql, areaLabel } = require('./packageArea');
+const { extraAreaRows } = require('./marketerLevels');
 const { lookupPincode } = require('./deliveryPricing');
 const { zonesOf, districtName, sameName } = require('./locationDirectory');
 const { taluksOfPlace, taluksOfPincodes, allAreaRows } = require('./bulkDeliveryArea');
@@ -87,6 +88,9 @@ const COMMISSION_SCHEMA_SQL = `
 const EARNING_PACKAGE_SQL = `r.area = 'partner' AND lower(trim(r.business_type)) LIKE 'bulk marketer%' AND r.status = 'approved'
          AND (r.expires_at IS NULL OR r.expires_at > NOW())`;
 
+/** true: levels admin gave a marketer on top of its package also earn that level's share (old behaviour). */
+const EXTRA_LEVELS_EARN = false;
+
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 
 /** Commission of the whole order in rupees (alias o). */
@@ -134,15 +138,33 @@ async function buyerPlace(o, needsZone) {
     zones = (await zonesOf(place.state)).filter((z) => z.districts.some((d) => sameName(d, district))).map((z) => z.name);
     if (!zones.length) throw new Error(`Could not find the zone of ${district}`);
   }
-  return { pincode, state: place.state, district, taluks: taluksOfPlace(place), zones };
+  return { pincode, pincodes: [pincode], state: place.state, district, taluks: taluksOfPlace(place), zones };
+}
+
+/**
+ * The area of the Bulk Marketer who took the order, from its package rows (own level + levels admin gave):
+ * { pincode, pincodes, state, district, taluks, zones }, or null when it has none.
+ */
+function takerPlace(rows) {
+  if (!rows.length) return null;
+  const first = (k) => rows.map((r) => r[k]).find(Boolean) || '';
+  const pincodes = [...new Set(rows.flatMap((r) => String(r.area_pincodes || '').split(',')).filter(Boolean))];
+  return {
+    pincode: pincodes[0] || '',
+    pincodes,
+    state: first('area_state'),
+    district: first('area_district'),
+    taluks: [...new Set(rows.map((r) => r.area_taluk).filter(Boolean))],
+    zones: [...new Set(rows.map((r) => r.area_zone).filter(Boolean))],
+  };
 }
 
 /** Active merchants per area level for the order's buyer, without the product's own seller. Returns { place, holders }. */
 async function holdersFor(o) {
-  const [packages, seller] = await Promise.all([
+  const [rows, seller] = await Promise.all([
     db.query(
       DB,
-      `SELECT r.pmid, r.member_regno, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name,
+      `SELECT r.pmid, r.member_regno, r.extra_levels, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name,
               ${effectiveAreaSql()}
        FROM dbo.commerza_member_package_requests r
        JOIN dbo.commerza_packages p ON p.id = r.package_id
@@ -152,21 +174,28 @@ async function holdersFor(o) {
     ),
     db.queryOne(DB, 'SELECT member_regno FROM dbo.commerza_bulk_listings WHERE id = @id', { id: o.listing_id }),
   ]);
-  const place = await buyerPlace(o, packages.some((p) => p.area_level === 'zone'));
-  const inState = (p) => sameName(p.area_state, place.state);
-  const inDistrict = (p) => inState(p) && sameName(p.area_district, place.district);
+  // A marketer also holds the higher levels admin gave it when approving its package (lib/marketerLevels.js).
+  const packages = rows.flatMap((p) => [p, ...extraAreaRows(p)]);
+  // The levels follow the area of the Bulk Marketer who took the order (its package's level plus the levels admin gave it):
+  // State / Zone / District / Taluk / Town holders of that area share their cuts. A taker without a marketer package
+  // falls back to the buyer's address.
+  const place = takerPlace(packages.filter((p) => Number(p.pmid) === Number(o.pmid))) || await buyerPlace(o, packages.some((p) => p.area_level === 'zone'));
+  const inState = (p) => Boolean(place.state) && sameName(p.area_state, place.state);
+  const inDistrict = (p) => inState(p) && Boolean(place.district) && sameName(p.area_district, place.district);
   const covers = {
     state: inState,
     zone: (p) => inState(p) && place.zones.some((z) => sameName(z, p.area_zone)),
     district: inDistrict,
     taluk: (p) => inDistrict(p) && place.taluks.some((t) => sameName(t, p.area_taluk)),
-    town: (p) => String(p.area_pincodes || '').split(',').includes(place.pincode),
+    town: (p) => String(p.area_pincodes || '').split(',').some((pin) => pin && place.pincodes.includes(pin)),
   };
   const isSeller = (h) => h.pmid === Number(o.supplier_pmid)
     || (seller?.member_regno != null && h.regno != null && Number(h.regno) === Number(seller.member_regno));
   const holders = {};
   for (const level of AREA_LEVELS) {
-    const found = packages.filter((p) => p.area_level === (level === 'town' ? 'pincode' : level) && covers[level](p))
+    // Receivers: marketers whose OWN package is this level (State package -> State share ...). The levels admin gave a
+    // marketer on top (extra_levels) only describe the area of the taker above; they do not earn a share themselves.
+    const found = (EXTRA_LEVELS_EARN ? packages : rows).filter((p) => p.area_level === (level === 'town' ? 'pincode' : level) && covers[level](p))
       .map((p) => ({ pmid: Number(p.pmid), name: p.name, regno: p.member_regno }));
     const seen = new Set();
     holders[level] = found.filter((h) => {
@@ -195,11 +224,11 @@ const meet = (x, y) => !x || !y || x.some((v) => y.some((w) => sameName(v, w)));
  * when the listing does not exist.
  */
 async function marketersFor(listingId) {
-  const [l, packages] = await Promise.all([
+  const [l, rows] = await Promise.all([
     db.queryOne(DB, 'SELECT * FROM dbo.commerza_bulk_listings WHERE id = @id', { id: listingId }),
     db.query(
       DB,
-      `SELECT r.pmid, r.member_regno, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name, pm.pincode::text AS shop_pincode,
+      `SELECT r.pmid, r.member_regno, r.extra_levels, COALESCE(NULLIF(pm.companyname, ''), r.member_name) AS name, pm.pincode::text AS shop_pincode,
               ${effectiveAreaSql()}
        FROM dbo.commerza_member_package_requests r
        JOIN dbo.commerza_packages p ON p.id = r.package_id
@@ -208,8 +237,17 @@ async function marketersFor(listingId) {
     ),
   ]);
   if (!l) return null;
+  const packages = rows.flatMap((p) => [p, ...extraAreaRows(p)]); // + the higher levels admin gave a marketer
   const out = Object.fromEntries(SHARED_LEVELS.map((level) => [level, []]));
-  const add = (level, p) => { if (!out[level].some((h) => h.pmid === Number(p.pmid))) out[level].push({ pmid: Number(p.pmid), name: p.name || `Shop #${p.pmid}` }); };
+  // area = where the marketer holds this level ("Kerala", "Malappuram, Kerala"); ownLevel = set when admin gave it this level.
+  const add = (level, p) => {
+    if (out[level].some((h) => h.pmid === Number(p.pmid))) return;
+    out[level].push({
+      pmid: Number(p.pmid), name: p.name || `Shop #${p.pmid}`,
+      area: level === 'merchant' ? '' : areaLabel(p.area_level ? p : null).replace(/^All India$/, ''),
+      ownLevel: p.extra_of || null,
+    });
+  };
   // A listing can deliver to several areas: a shop earns when its area meets any of them.
   const spots = l.area_level ? allAreaRows(l) : [null]; // null = All India
   for (const spot of spots) {
@@ -446,7 +484,7 @@ async function setCommission(orderId, key) {
       const note = {
         pmid: r.pmid,
         title: `${rupees(r.amount)} bulk commission added to your member wallet`,
-        message: `${what}. Taken by ${r.pmid === Number(o.pmid) ? 'you' : taker}, buyer area ${w.area}. Your share: ${r.levels.join(' + ')}. Member wallet balance: ${rupees(balances.get(r.regno))}. Withdraw it in the Member Portal.`,
+        message: `${what}. Taken by ${r.pmid === Number(o.pmid) ? 'you' : taker}, area ${w.area}. Your share: ${r.levels.join(' + ')}. Member wallet balance: ${rupees(balances.get(r.regno))}. Withdraw it in the Member Portal.`,
       };
       await notifyPartner(t, { ...note, type: 'bulk_commission', link: '/bulk/commission' });
       mails.push({ ...note, name: r.name });
@@ -496,5 +534,5 @@ async function reverseCommission(t, orderId) {
 }
 
 module.exports = {
-  LEVELS, STEPS, STEP_SQL, TOTAL_COMMISSION_SQL, COMMISSION_SCHEMA_SQL, lockSettlement, viewCommission, marketersFor, setCommission, reverseCommission, memberBalance, shareOut,
+  LEVELS, STEPS, STEP_SQL, TOTAL_COMMISSION_SQL, COMMISSION_SCHEMA_SQL, EARNING_PACKAGE_SQL, lockSettlement, viewCommission, marketersFor, setCommission, reverseCommission, memberBalance, shareOut,
 };

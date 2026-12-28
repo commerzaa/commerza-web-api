@@ -106,6 +106,9 @@ function ensureBusinessPackageSchema() {
       -- The member continued although another member already holds that area: never auto-approved, admin decides.
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict BOOLEAN NOT NULL DEFAULT false;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS area_conflict_note VARCHAR(500) NOT NULL DEFAULT '';
+      -- Bulk Marketers: the higher levels admin gave this marketer on approval, e.g. a Malappuram district package also
+      -- earning as State "Kerala" and Zone "South Zone": { state, zone, district } (names). NULL = own level only.
+      ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS extra_levels JSONB;
       -- Area request: the area of a package already has a member, so the buyer asks admin first (no payment).
       -- pending -> accepted (the member may now buy the package; used once bought) | rejected | cancelled.
       CREATE TABLE IF NOT EXISTS dbo.commerza_package_area_requests (
@@ -182,6 +185,10 @@ function requestOut(row) {
       ? [row.area_taluk, row.area_district, row.area_zone, row.area_state]
       : [row.pkg_area_taluk, row.pkg_area_district, row.pkg_area_zone, row.pkg_area_state]).filter(Boolean),
     areaPincodes: String((row.area_level ? row.area_pincodes : row.pkg_area_pincodes) || '').split(',').filter(Boolean),
+    areaState: (row.area_level ? row.area_state : row.pkg_area_state) || '',
+    areaDistrict: (row.area_level ? row.area_district : row.pkg_area_district) || '',
+    /** Bulk Marketers: the higher levels admin gave this marketer on approval ({ state, zone, district }). */
+    extraLevels: row.extra_levels || {},
     /** The member continued although another member already holds this area; admin decides. */
     areaConflict: Boolean(row.area_conflict),
     areaConflictNote: row.area_conflict_note || '',

@@ -60,6 +60,8 @@ const ROUTE_ROLES = {
   // Bulk Orders the seller chose to manage through Commerzaa (read only)
   'GET /api/admin/bulk-orders': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-commissions': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-area': ['finance', 'moderator', 'support'],
+  'GET /api/admin/bulk-area/marketers': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-settlements': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-settlements/attention': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-settlements/:id/commission': ['finance', 'moderator', 'support'],
@@ -83,6 +85,9 @@ const ROUTE_ROLES = {
   'GET /api/admin/member-package-requests': ['finance'],
   'POST /api/admin/member-package-requests/:id/approve': ['finance'],
   'POST /api/admin/member-package-requests/:id/reject': ['finance'],
+  'GET /api/admin/member-package-requests/:id/level-options': ['finance'],
+  'PUT /api/admin/member-package-requests/:id/extra-levels': ['finance'],
+  'GET /api/admin/bulk-marketers': ['finance'],
   'GET /api/admin/topups': ['finance'],
   'PATCH /api/admin/topups/:id/review': ['finance'],
 
