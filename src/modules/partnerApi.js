@@ -4839,6 +4839,82 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
   res.json({ status: 'true', message: 'Special offer removed' });
 }));
 
+// ---- Storefront Razorpay Order & Config ----------------------------------------------------
+function getRazorpayConfig() {
+  const keyId = String(config.app.razorpayKeyId || '').trim();
+  const keySecret = String(config.app.razorpayKeySecret || '').trim();
+  return { keyId, keySecret, enabled: Boolean(keyId && keySecret) };
+}
+
+router.get('/api/storefront/razorpay/config', (_req, res) => {
+  const { keyId, enabled } = getRazorpayConfig();
+  res.json({ status: 'true', enabled, keyId: enabled ? keyId : '' });
+});
+
+router.post('/api/storefront/razorpay/order', optionalAuth, asyncHandler(async (req, res) => {
+  const { keyId, keySecret, enabled } = getRazorpayConfig();
+  if (!enabled) {
+    return res.status(503).json({
+      status: 'false',
+      code: 'RAZORPAY_NOT_CONFIGURED',
+      message: 'Razorpay keys are not configured in backend .env',
+    });
+  }
+  const b = req.body || {};
+  const items = Array.isArray(b.items) ? b.items : [];
+  const pincode = String(b.pincode || '').trim();
+  if (items.length === 0 || !pincode) {
+    return res.status(400).json({ status: 'false', message: 'Order items and pincode are required' });
+  }
+  const quote = await calculateStoreDeliveryQuotes({
+    items,
+    pincode,
+    city: b.city,
+    state: b.state,
+    latitude: b.latitude,
+    longitude: b.longitude,
+    deliveryMethod: b.deliveryMethod || 'auto',
+    cod: false,
+  });
+  if (quote.unavailableItems.length > 0) {
+    return res.status(400).json({
+      status: 'false',
+      message: `Some items cannot be ordered: ${quote.unavailableItems.map((it) => `${it.name} (${it.reason})`).join(', ')}`,
+    });
+  }
+  if (quote.stores.length === 0) {
+    return res.status(400).json({ status: 'false', message: 'Order items are required' });
+  }
+  const unavailableStores = quote.stores.filter((store) => store.deliveryMethod === 'unavailable');
+  if (unavailableStores.length > 0) {
+    return res.status(400).json({
+      status: 'false',
+      code: 'DELIVERY_UNAVAILABLE',
+      message: unavailableStores[0].deliveryUnavailableReason || 'Delivery is unavailable for one or more shops',
+    });
+  }
+  const grandTotal = Number(quote.totalGrandTotal || 0);
+  if (!(grandTotal > 0)) {
+    return res.status(400).json({ status: 'false', message: 'Order total must be greater than zero' });
+  }
+
+  const Razorpay = require('razorpay');
+  const client = new Razorpay({ key_id: keyId, key_secret: keySecret });
+  const rzpOrder = await client.orders.create({
+    amount: Math.round(grandTotal * 100),
+    currency: 'INR',
+    receipt: String(b.orderNumber || `CMZ-${Date.now()}`).slice(0, 40),
+    notes: { pincode, source: 'commerzaa-website' },
+  });
+  res.json({
+    status: 'true',
+    keyId,
+    razorpayOrderId: rzpOrder.id,
+    amount: rzpOrder.amount,
+    currency: rzpOrder.currency || 'INR',
+  });
+}));
+
 // ---- Storefront Customer Order Placement (Public: Website / App / Customer / Merchant / Franchise)
 router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res) => {
   await ensureDispatchSchema();
@@ -4938,6 +5014,33 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     }
   }
 
+  // Verify Razorpay payment signature if provided
+  let verifiedRazorpay = null;
+  if (b.razorpayPayment && typeof b.razorpayPayment === 'object') {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = b.razorpayPayment;
+    const { keySecret, enabled } = getRazorpayConfig();
+    if (!enabled) {
+      return res.status(503).json({ status: 'false', message: 'Razorpay is not configured on the server' });
+    }
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ status: 'false', message: 'Incomplete Razorpay payment verification payload' });
+    }
+    const crypto = require('crypto');
+    const expectedSig = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${String(razorpay_order_id)}|${String(razorpay_payment_id)}`)
+      .digest('hex');
+    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return res.status(400).json({ status: 'false', message: 'Invalid Razorpay payment signature' });
+    }
+    verifiedRazorpay = {
+      orderId: String(razorpay_order_id),
+      paymentId: String(razorpay_payment_id),
+    };
+  }
+
   // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
   const sharersBySprid = await sharePoints.shareRefsFromItems(items)
     .catch((e) => { console.error('shareRefsFromItems:', e.message); return new Map(); });
@@ -4991,6 +5094,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       shiprocketQuoteExpiresAt: storeQuote.shiprocketQuoteExpiresAt,
       deliveryFee: storeQuote.deliveryFee,
       etaText: storeQuote.etaText,
+      ...(verifiedRazorpay ? { razorpayOrderId: verifiedRazorpay.orderId, razorpayPaymentId: verifiedRazorpay.paymentId } : {}),
     };
 
     const created = await db.tx(DB, async (t) => {
@@ -5030,8 +5134,9 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
           breakdown: JSON.stringify(breakdown),
           sub: shopSubtotal,
           total: totalAmount,
-          // Online payments are not taken by this endpoint; the shop confirms settlement separately.
-          payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending',
+          payStatus: verifiedRazorpay
+            ? 'paid'
+            : (String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending'),
           items: JSON.stringify(storeQuote.items),
         }
       );
