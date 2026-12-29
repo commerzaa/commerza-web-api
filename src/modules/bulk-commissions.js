@@ -340,7 +340,7 @@ router.get('/api/admin/bulk-commissions', auth, requireType('admin'), adminAcces
     status: 'true',
     commissions: rows.map((r) => ({
       ...entryOut(r),
-      /** null = Commerzaa (its own share, or a level with nobody). */
+      /** null = ZzOON (its own share, or a level with nobody). */
       receiver: r.pmid == null ? null : {
         pmid: Number(r.pmid),
         name: r.receiver_now,

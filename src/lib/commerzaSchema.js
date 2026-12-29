@@ -6,7 +6,7 @@ let initialized = false;
 let initPromise = null;
 
 /**
- * Ensures extension tables for Commerzaa delivery settings, shipments,
+ * Ensures extension tables for ZzOON delivery settings, shipments,
  * unified marketplace orders, and disputes exist in `dbo` (shopping DB).
  * Does not modify any legacy table definitions.
  */
@@ -1561,7 +1561,7 @@ async function _runEnsureCommerzaSchema() {
       {
         code: 'STARTER',
         name: 'Starter Shop Plan',
-        description: 'Ideal for local neighbourhood shops starting online on Commerzaa.',
+        description: 'Ideal for local neighbourhood shops starting online on ZzOON.',
         price: 999,
         duration_days: 365,
         max_products: 25,

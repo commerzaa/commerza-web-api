@@ -50,7 +50,7 @@ async function sendToTokens(tokens, title, body, data = {}) {
       const payload = {
         message: {
           token,
-          notification: { title: String(title || 'Commerzaa'), body: String(body || '') },
+          notification: { title: String(title || 'ZzOON'), body: String(body || '') },
           data: stringData,
           android: { priority: 'high' },
         },

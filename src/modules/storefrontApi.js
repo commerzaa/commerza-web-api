@@ -3,13 +3,15 @@ const express = require('express');
 const db = require('../db');
 const asyncHandler = require('../middleware/asyncHandler');
 const { parsePagination, buildPagination } = require('../lib/pagination');
-const { readLimiter } = require('../lib/rateLimiters');
+const { readLimiter, writeLimiter } = require('../lib/rateLimiters');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalSchema');
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { sellingPrice } = require('../lib/productPrice');
 const { storefrontOffer } = require('../lib/productOffers');
+const { listOfferNotifications } = require('../lib/offerNotifications');
+const webPush = require('../lib/webPush');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const orderEmails = require('../lib/orderEmails');
@@ -314,6 +316,29 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
   });
 
   res.json({ status: 'true', parentCategories, categories });
+}));
+
+/** Newly approved offers, newest first (the bell in the website header; open pages also get 'offer.new' live). */
+router.get('/api/storefront/offer-notifications', readLimiter, asyncHandler(async (_req, res) => {
+  await ensureCommerzaSchema();
+  res.json({ status: 'true', notifications: await listOfferNotifications() });
+}));
+
+/** Browser notifications while the website is closed: key '' = switched off on this server. */
+router.get('/api/storefront/web-push/key', readLimiter, (_req, res) => {
+  res.json({ status: 'true', publicKey: webPush.isConfigured() ? webPush.publicKey() : '' });
+});
+
+router.post('/api/storefront/web-push/subscribe', writeLimiter, asyncHandler(async (req, res) => {
+  const sub = webPush.readSubscription(req.body);
+  if (!sub) return res.status(400).json({ status: 'false', message: 'This browser cannot receive notifications.' });
+  await webPush.subscribe(sub);
+  res.json({ status: 'true', message: 'Notifications are on.' });
+}));
+
+router.post('/api/storefront/web-push/unsubscribe', writeLimiter, asyncHandler(async (req, res) => {
+  await webPush.unsubscribe(req.body?.endpoint);
+  res.json({ status: 'true', message: 'Notifications are off.' });
 }));
 
 router.get('/api/storefront/brands', readLimiter, asyncHandler(async (req, res) => {

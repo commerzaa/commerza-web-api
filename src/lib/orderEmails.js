@@ -155,9 +155,9 @@ async function sendCustomerWelcomeEmail({ email, name, phone, loginId, referralC
   try {
     const target = validEmail(email);
     if (!target || !mailer.isConfigured()) return false;
-    const subject = 'Welcome to Commerzaa — Your account is ready';
+    const subject = 'Welcome to ZzOON — Your account is ready';
     const messageHtml = `
-<p style="margin:0 0 14px">Your Commerzaa customer account has been created and your email address is verified.</p>
+<p style="margin:0 0 14px">Your ZzOON customer account has been created and your email address is verified.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin:0 0 16px;font-size:14px;line-height:22px">
   <tr><td><strong>Name:</strong> ${esc(name)}</td></tr>
   <tr><td><strong>Registered Mobile:</strong> +91 ${esc(phone)}</td></tr>
@@ -169,10 +169,10 @@ async function sendCustomerWelcomeEmail({ email, name, phone, loginId, referralC
     return await sendNotice({
       toList: [target],
       subject,
-      heading: 'Welcome to Commerzaa!',
+      heading: 'Welcome to ZzOON!',
       name,
       messageHtml,
-      text: `Hi ${name},\n\nWelcome to Commerzaa! Your account (+91 ${phone}, ${target}) is ready. Order updates, delivery OTPs, and booking confirmations will be sent to this email.\n`,
+      text: `Hi ${name},\n\nWelcome to ZzOON! Your account (+91 ${phone}, ${target}) is ready. Order updates, delivery OTPs, and booking confirmations will be sent to this email.\n`,
     });
   } catch (e) {
     console.error('[order-emails] sendCustomerWelcomeEmail:', e.message);
@@ -244,11 +244,11 @@ async function notifyOrderPlaced(orders, { paymentMethod = '', clid = null } = {
     }).join('');
 
     const subject = list.length > 1
-      ? `Order Confirmed (${orderNums}) — Commerzaa`
-      : `Order #${first.order_number} Confirmed — Commerzaa`;
+      ? `Order Confirmed (${orderNums}) — ZzOON`
+      : `Order #${first.order_number} Confirmed — ZzOON`;
 
     const messageHtml = `
-<p style="margin:0 0 14px">Thank you for shopping with Commerzaa! Your order has been received and sent to the store.</p>
+<p style="margin:0 0 14px">Thank you for shopping with ZzOON! Your order has been received and sent to the store.</p>
 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin:0 0 14px;font-size:13.5px;line-height:21px">
   <div><strong>Order Reference:</strong> ${esc(orderNums)}</div>
   <div><strong>Payment:</strong> ${esc(payLabel)}</div>
@@ -282,7 +282,7 @@ ${storeBlocks}
       heading: 'Order Placed Successfully',
       name: first.customer_name || resolved.registeredName,
       messageHtml,
-      text: `Hi ${first.customer_name || 'Customer'},\nYour Commerzaa order (${orderNums}) totaling ${money(grandTotal)} has been placed (${payLabel}).\nDelivery to: ${first.delivery_address} - ${first.delivery_pincode}.\n`,
+      text: `Hi ${first.customer_name || 'Customer'},\nYour ZzOON order (${orderNums}) totaling ${money(grandTotal)} has been placed (${payLabel}).\nDelivery to: ${first.delivery_address} - ${first.delivery_pincode}.\n`,
     });
   } catch (e) {
     console.error('[order-emails] notifyOrderPlaced:', e.message);
@@ -360,7 +360,7 @@ async function notifyOrderStatus(orderId, status, extra = {}) {
     if (resolved.recipients.length === 0) return false;
 
     const orderNumber = order.order_number || `CMZ-${order.id}`;
-    const storeName = order.store_name || 'Commerzaa Store';
+    const storeName = order.store_name || 'ZzOON Store';
     const riderName = extra.riderName || order.assigned_delivery_name || '';
     const riderPhone = extra.riderPhone || order.assigned_delivery_phone || '';
     const awbCode = extra.awbCode || order.awb_code || '';
@@ -382,26 +382,26 @@ async function notifyOrderStatus(orderId, status, extra = {}) {
       ready_for_pickup: ['is Ready for Pickup', 'Ready for Pickup',
         `Your order #${orderNumber} is ready. Please collect it from ${storeName} and pay at the counter if you have not paid yet.`],
       delivered: ['Collected', 'Order Collected',
-        `You have collected your order #${orderNumber} from ${storeName}. Thank you for shopping with Commerzaa!`],
+        `You have collected your order #${orderNumber} from ${storeName}. Thank you for shopping with ZzOON!`],
     }[cleanStatus];
     if (pickupText) {
-      subject = `Order #${orderNumber} ${pickupText[0]} — Commerzaa`;
+      subject = `Order #${orderNumber} ${pickupText[0]} — ZzOON`;
       heading = pickupText[1];
       summaryText = pickupText[2];
     } else if (cleanStatus === 'accepted') {
       subject = riderName
-        ? `Delivery Partner Assigned for Order #${orderNumber} — Commerzaa`
-        : `Order #${orderNumber} Accepted — Commerzaa`;
+        ? `Delivery Partner Assigned for Order #${orderNumber} — ZzOON`
+        : `Order #${orderNumber} Accepted — ZzOON`;
       heading = riderName ? 'Delivery Partner Assigned' : 'Order Accepted by Store';
       summaryText = riderName
         ? `Your order #${orderNumber} from ${storeName} has been accepted and assigned to delivery partner ${riderName}${riderPhone ? ` (${riderPhone})` : ''}.`
         : `Great news! ${storeName} has accepted your order #${orderNumber} and will begin preparing it shortly.`;
     } else if (cleanStatus === 'preparing') {
-      subject = `Order #${orderNumber} is Being Prepared — Commerzaa`;
+      subject = `Order #${orderNumber} is Being Prepared — ZzOON`;
       heading = 'Preparing Your Order';
       summaryText = `${storeName} is packing your order #${orderNumber} for dispatch.`;
     } else if (cleanStatus === 'shipped') {
-      subject = `Order #${orderNumber} Shipped — Commerzaa`;
+      subject = `Order #${orderNumber} Shipped — ZzOON`;
       heading = 'Order Shipped';
       summaryText = `Your order #${orderNumber} from ${storeName} has been shipped${courierName ? ` via ${courierName}` : ''}.`;
       if (awbCode || trackingUrl) {
@@ -415,7 +415,7 @@ async function notifyOrderStatus(orderId, status, extra = {}) {
       const otp = await orderSms.ensureDeliveryOtp(id);
       subject = otp
         ? `Order #${orderNumber} Out for Delivery — Delivery OTP: ${otp}`
-        : `Order #${orderNumber} is Out for Delivery — Commerzaa`;
+        : `Order #${orderNumber} is Out for Delivery — ZzOON`;
       heading = 'Out for Delivery';
       summaryText = `Your order #${orderNumber} from ${storeName} is out for delivery${riderName ? ` with ${riderName}${riderPhone ? ` (${riderPhone})` : ''}` : ''}.`;
       if (otp) {
@@ -426,11 +426,11 @@ async function notifyOrderStatus(orderId, status, extra = {}) {
         </div>`;
       }
     } else if (cleanStatus === 'delivered') {
-      subject = `Order #${orderNumber} Delivered — Commerzaa`;
+      subject = `Order #${orderNumber} Delivered — ZzOON`;
       heading = 'Order Delivered!';
-      summaryText = `Your Commerzaa order #${orderNumber} from ${storeName} has been delivered successfully. Thank you for shopping with Commerzaa!`;
+      summaryText = `Your ZzOON order #${orderNumber} from ${storeName} has been delivered successfully. Thank you for shopping with ZzOON!`;
     } else if (cleanStatus === 'cancelled') {
-      subject = `Order #${orderNumber} Cancelled — Commerzaa`;
+      subject = `Order #${orderNumber} Cancelled — ZzOON`;
       heading = 'Order Cancelled';
       const refundNote = String(order.payment_status || '') === 'refund_pending'
         ? ' Your online payment refund has been queued and will be processed shortly.'
@@ -487,7 +487,7 @@ async function notifyOrderRefunded(orderId) {
     if (resolved.recipients.length === 0) return false;
 
     const orderNumber = order.order_number || `CMZ-${order.id}`;
-    const subject = `Refund Processed for Order #${orderNumber} — Commerzaa`;
+    const subject = `Refund Processed for Order #${orderNumber} — ZzOON`;
     const messageHtml = `
 <p style="margin:0 0 14px">Your refund for order <strong>#${esc(orderNumber)}</strong> has been recorded.</p>
 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;font-size:13.5px;line-height:22px">
@@ -521,7 +521,7 @@ async function notifyBookingCreated(booking) {
     if (resolved.recipients.length === 0) return false;
 
     const ref = booking.booking_number || `BK-${booking.id}`;
-    const subject = `Service Booking Received (${ref}) — Commerzaa`;
+    const subject = `Service Booking Received (${ref}) — ZzOON`;
     const priceText = Number(booking.starting_price || 0) > 0
       ? `${money(booking.starting_price)} ${booking.price_unit || ''}`.trim()
       : 'Upon inspection';
@@ -634,7 +634,7 @@ async function notifyFranchiseShipmentUpdate(shipment, event = 'status') {
     const statusLabel = String(shipment.status || 'booked').replace(/_/g, ' ');
     const awb = shipment.awb || `#${shipment.id}`;
     const subject = event === 'created'
-      ? `Shipment Booking Confirmed (${awb}) — Commerzaa`
+      ? `Shipment Booking Confirmed (${awb}) — ZzOON`
       : `Shipment ${awb} Update — ${statusLabel.charAt(0).toUpperCase() + statusLabel.slice(1)}`;
     const heading = event === 'created' ? 'Shipment Booked' : 'Shipment Status Update';
     const messageHtml = `
@@ -665,9 +665,9 @@ async function sendDeliveryPartnerWelcomeEmail({ email, name, phone, hubName, ve
   try {
     const target = validEmail(email);
     if (!target || !mailer.isConfigured()) return false;
-    const subject = 'Welcome to Commerzaa Delivery Partner — Registration Confirmed';
+    const subject = 'Welcome to ZzOON Delivery Partner — Registration Confirmed';
     const messageHtml = `
-<p style="margin:0 0 14px">Your Commerzaa Delivery Partner account has been registered and your email address is verified.</p>
+<p style="margin:0 0 14px">Your ZzOON Delivery Partner account has been registered and your email address is verified.</p>
 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin:0 0 14px;font-size:13.5px;line-height:22px">
   <div><strong>Partner Name:</strong> ${esc(name)}</div>
   ${phone ? `<div><strong>Mobile:</strong> +91 ${esc(phone)}</div>` : ''}
@@ -682,7 +682,7 @@ async function sendDeliveryPartnerWelcomeEmail({ email, name, phone, hubName, ve
       heading: 'Delivery Partner Account Ready',
       name,
       messageHtml,
-      text: `Hi ${name},\nYour Commerzaa Delivery Partner account (${target}) is ready. Sign in with your email or mobile and password.\n`,
+      text: `Hi ${name},\nYour ZzOON Delivery Partner account (${target}) is ready. Sign in with your email or mobile and password.\n`,
     });
   } catch (e) {
     console.error('[order-emails] sendDeliveryPartnerWelcomeEmail:', e.message);
@@ -695,17 +695,17 @@ async function sendDeliveryPartnerPasswordResetConfirmEmail({ email, name }) {
   try {
     const target = validEmail(email);
     if (!target || !mailer.isConfigured()) return false;
-    const subject = 'Commerzaa Delivery Partner — Password Reset Successful';
+    const subject = 'ZzOON Delivery Partner — Password Reset Successful';
     const messageHtml = `
-<p style="margin:0 0 14px">Your Commerzaa Delivery Partner account password has been updated.</p>
-<p style="margin:0 0 14px;color:#475569;font-size:14px">For your security, any previous login sessions were signed out. If you did not make this change, contact Commerzaa support immediately.</p>`;
+<p style="margin:0 0 14px">Your ZzOON Delivery Partner account password has been updated.</p>
+<p style="margin:0 0 14px;color:#475569;font-size:14px">For your security, any previous login sessions were signed out. If you did not make this change, contact ZzOON support immediately.</p>`;
     return await sendNotice({
       toList: [target],
       subject,
       heading: 'Password Updated',
       name,
       messageHtml,
-      text: `Hi ${name || 'Partner'},\nYour Commerzaa Delivery Partner password has been updated. All previous sessions have been signed out.\n`,
+      text: `Hi ${name || 'Partner'},\nYour ZzOON Delivery Partner password has been updated. All previous sessions have been signed out.\n`,
     });
   } catch (e) {
     console.error('[order-emails] sendDeliveryPartnerPasswordResetConfirmEmail:', e.message);
@@ -718,7 +718,7 @@ async function sendDeliveryPartnerProfileEmailUpdated({ email, previousEmail = '
   try {
     const targets = [validEmail(email), validEmail(previousEmail)].filter(Boolean);
     if (targets.length === 0 || !mailer.isConfigured()) return false;
-    const subject = 'Commerzaa Delivery Partner — Registered Email Updated';
+    const subject = 'ZzOON Delivery Partner — Registered Email Updated';
     const messageHtml = `
 <p style="margin:0 0 14px">Your delivery partner profile contact details have been updated.</p>
 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;font-size:13.5px;line-height:22px">

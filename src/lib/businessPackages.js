@@ -80,7 +80,7 @@ function ensureBusinessPackageSchema() {
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_place VARCHAR(100);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_address VARCHAR(300);
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS franchise_id INTEGER;
-      -- Commerzaa tax invoice issued at approval (commerza_company_invoices, CGPL/26-27/01 ...).
+      -- ZzOON tax invoice issued at approval (commerza_company_invoices, CGPL/26-27/01 ...).
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_id INTEGER;
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS invoice_number VARCHAR(40) NOT NULL DEFAULT '';
       ALTER TABLE dbo.commerza_member_package_requests ADD COLUMN IF NOT EXISTS purchased_by_regno BIGINT;

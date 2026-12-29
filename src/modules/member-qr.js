@@ -111,7 +111,7 @@ function renderMemberHtml(member) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Member ${esc(member.memberId)} - Commerzaa</title>
+  <title>Member ${esc(member.memberId)} - ZzOON</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f6f9; margin: 0; padding: 24px; color: #1f2937; }
     .card { max-width: 480px; margin: 0 auto; background: #fff; border-radius: 14px; box-shadow: 0 4px 20px rgba(0,0,0,.08); overflow: hidden; }
@@ -127,7 +127,7 @@ function renderMemberHtml(member) {
   <div class="card">
     <div class="hdr">
       <h1>${esc(member.fullName || member.memberId)}</h1>
-      <p>Commerzaa Member ID: ${esc(member.memberId)}</p>
+      <p>ZzOON Member ID: ${esc(member.memberId)}</p>
     </div>
     <table>
       ${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('')}

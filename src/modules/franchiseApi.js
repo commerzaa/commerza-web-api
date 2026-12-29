@@ -1481,7 +1481,7 @@ router.get('/api/franchise/bags/:id/manifest', ...guard, asyncHandler(async (req
   const pdf = new PDFDocument({ margin: 42, size: 'A4' });
   pdf.on('error', (error) => { if (!res.headersSent) res.status(500).end(); else res.destroy(error); });
   pdf.pipe(res);
-  pdf.fontSize(20).text('Commerzaa Franchise Manifest');
+  pdf.fontSize(20).text('ZzOON Franchise Manifest');
   pdf.moveDown(0.5).fontSize(11);
   pdf.text(`Bag: ${bag.bag_code}`);
   pdf.text(`Direction: ${bag.direction || '-'}`);

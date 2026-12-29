@@ -27,6 +27,7 @@ const { readPackageTax } = require('../lib/packageTax');
 const { readPackageArea } = require('../lib/packageArea');
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
 const priceRequests = require('../lib/productPriceRequests');
+const { announceOffers } = require('../lib/offerNotifications');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 const orderEmails = require('../lib/orderEmails');
@@ -2154,6 +2155,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
     { remark: cleanRemark, ids: targetIds }
   ).catch(() => { });
   announceProducts({ sprids: targetIds });
+  if (action === 'approve') await announceOffers(targetIds);
 
   res.json({
     status: 'true',
@@ -2185,6 +2187,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
     { sprid, remark: action === 'reject' ? String(remark) : '' }
   );
   announceProducts({ sprids: [sprid] });
+  if (action === 'approve') await announceOffers([sprid]);
 
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
 }));
@@ -2253,11 +2256,12 @@ router.post('/api/admin/product-price-requests/:id/approve', ...guard, asyncHand
       if (done.error) return { code: 400, message: done.error };
     }
     await t.exec("UPDATE dbo.commerza_product_price_requests SET status = 'approved', reviewed_by = @by, reviewed_at = NOW() WHERE id = @id", { id, by });
-    return { kind: r.kind, pmid: r.pmid };
+    return { kind: r.kind, pmid: r.pmid, sprid: r.sprid };
   });
   if (out.code) return res.status(out.code).json({ status: 'false', message: out.message });
   announceProducts({ pmids: [out.pmid] });
-  res.json({ status: 'true', message: out.kind === 'price' ? 'Price change approved: the new price is live.' : 'Offer approved: it runs on its dates.' });
+  if (out.kind === 'offer') await announceOffers([out.sprid]);
+  res.json({ status: 'true', message: out.kind === 'price' ? 'Price change approved: the new price is live.' : 'Offer approved: it runs on its dates. Customers see a notification on the website.' });
 }));
 
 router.post('/api/admin/product-price-requests/:id/reject', ...guard, asyncHandler(async (req, res) => {
@@ -2394,7 +2398,7 @@ router.get('/api/admin/orders/:id/invoice', ...guard, asyncHandler(async (req, r
   res.json({ status: 'true', invoice: out.invoice, html: out.html });
 }));
 
-// ---- Commerzaa company tax invoices (CGPL/26-27/01 ...; src/lib/companyInvoice.js) ----------------
+// ---- ZzOON company tax invoices (CGPL/26-27/01 ...; src/lib/companyInvoice.js) ----------------
 const companyInvoice = require('../lib/companyInvoice');
 const ciStates = () => Array.from({ length: 38 }, (_, i) => orderInvoice.findState(String(i + 1))).filter(Boolean);
 const ciView = (row) => ({ ...companyInvoice.normalize(row), createdBy: row.created_by, createdAt: row.created_at, cancelReason: row.cancel_reason, cancelledAt: row.cancelled_at, pmid: row.pmid });
@@ -4901,7 +4905,7 @@ router.get('/api/admin/website/orders', ...guard, asyncHandler(async (req, res) 
               o.subtotal, o.total_amount, o.payment_status, o.fulfillment_status,
               o.items_json, o.created_at, r.routing_mode, r.routing_status, r.routed_at,
               r.reviewed_at, r.review_note, r.sla_due_at,
-              COALESCE(pm.companyname, 'Commerzaa Store') AS shop_name,
+              COALESCE(pm.companyname, 'ZzOON Store') AS shop_name,
               COALESCE(pm.pincode, '') AS shop_pincode,
               fs.awb AS franchise_awb,
               fs.status AS franchise_shipment_status,

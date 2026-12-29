@@ -634,7 +634,7 @@ async function sendMail({ to, subject, html }) {
     return false;
   }
   const from = (config.app && (config.app.CompanySendMailEmailId || config.app.SMPT_Username)) || '';
-  await transport.sendMail({ from: `Commerzaa <${from}>`, to: recipients.join(','), subject, html });
+  await transport.sendMail({ from: `ZzOON <${from}>`, to: recipients.join(','), subject, html });
   return true;
 }
 

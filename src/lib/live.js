@@ -22,7 +22,8 @@
  *
  * Website visitors who are not signed in send { type: 'guest' } instead of auth and get only the public channel
  * 'catalog': 'catalog.changed' {} once products, shops or categories change (catalogActivity() below), so open
- * storefront pages reload the product list. It carries no data, only "reload". At most MAX_GUESTS_PER_IP guest
+ * storefront pages reload the product list. It carries no data, only "reload". The same channel gets 'offer.new' (public
+ * offer notification with the shop's name and logo, lib/offerNotifications.js). At most MAX_GUESTS_PER_IP guest
  * connections per address.
  *
  * Admin panel: triggers in database/admin_live_triggers.sql send NOTIFY cmz_admin_live '<area>' when a table the panel

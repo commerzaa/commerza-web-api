@@ -1,14 +1,17 @@
 'use strict';
 /**
- * The printed look shared by every invoice: Commerzaa's own tax invoices (companyInvoice.js, CGPL/26-27/01) and the
- * shop order invoices (orderInvoice.js, 14/26-27/0002). Laid out like Commerzaa's tax invoice PDF.
+ * The printed look shared by every invoice: ZzOON's own tax invoices (companyInvoice.js, CGPL/26-27/01) and the
+ * shop order invoices (orderInvoice.js, 14/26-27/0002). Laid out like ZzOON's tax invoice PDF.
  */
 
+const fs = require('fs');
+const path = require('path');
+
 const env = (k, d) => (process.env[k] && String(process.env[k]).trim()) || d;
+/** The ZzOON logo inside the page itself, so it needs no image file. COMPANY_INVOICE_LOGO_URL replaces it. */
+const LOGO_DATA_URI = `data:image/png;base64,${fs.readFileSync(path.join(__dirname, '..', 'assets', 'email-logo.png')).toString('base64')}`;
 const BRAND = {
-  brand: env('COMPANY_INVOICE_BRAND', 'COMMERZAA'),
-  tagline: env('COMPANY_INVOICE_TAGLINE', 'CONNECTING STORES & INSTANT DELIVERY'),
-  logoUrl: env('COMPANY_INVOICE_LOGO_URL', ''),
+  logoUrl: env('COMPANY_INVOICE_LOGO_URL', LOGO_DATA_URI),
 };
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -26,24 +29,12 @@ const ddmmyyyy = (d) => {
 };
 const pct = (r) => `${round2(r)}%`;
 
-/** Navy square "C" mark, drawn inline so the page needs no image file. */
-const MARK_SVG = `<svg class="mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <rect width="64" height="64" fill="#0b1d4a"/>
-  <path d="M44 20.5A16 16 0 1 0 44 43.5" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round"/>
-  <path d="M22 26l9 5 8-8M31 31l2 11M22 38l11 4 9-7" fill="none" stroke="#fff" stroke-width="1.1" opacity=".85"/>
-  <g fill="#fff"><circle cx="22" cy="26" r="1.8"/><circle cx="31" cy="31" r="1.8"/><circle cx="39" cy="23" r="1.8"/>
-  <circle cx="33" cy="42" r="1.8"/><circle cx="22" cy="38" r="1.8"/><circle cx="42" cy="35" r="1.8"/></g>
-</svg>`;
-
 const CSS = `
   *{box-sizing:border-box}
   body{margin:0;background:#eef0f4;font-family:'Open Sans',Arial,Helvetica,sans-serif;color:#3a3a3a;font-size:14px}
   .page{position:relative;width:210mm;min-height:297mm;margin:16px auto;background:#fff;padding:12mm 13mm 12mm;overflow:hidden}
-  .logo{display:flex;justify-content:center;align-items:center;gap:26px}
-  .brand{text-align:center}
-  .brand .w{font-family:Montserrat,'Arial Black',Arial,sans-serif;font-weight:900;font-size:56px;line-height:.95;color:#38b6ff;letter-spacing:-1px}
-  .brand .t{font-family:Montserrat,Arial,sans-serif;font-weight:800;font-size:12.5px;color:#111;margin-top:4px}
-  .mark{width:60px;height:60px;display:block;object-fit:contain}
+  .logo{display:flex;justify-content:center}
+  .logo img{height:88px;max-width:100%;display:block;object-fit:contain}
   .head{display:flex;justify-content:space-between;gap:24px;margin-top:30px}
   .co{letter-spacing:2px;line-height:1.3;font-size:14px;max-width:60%}
   .co .n{font-weight:700;letter-spacing:3.5px;font-size:15px;color:#333;text-transform:uppercase}
@@ -83,7 +74,7 @@ const CSS = `
   .note{margin:10px 0 0 10px;letter-spacing:.5px;font-size:12px;color:#555}
   .foot{border-top:1.5px solid #333;margin:44px 0 0 10px;padding-top:12px;text-align:center;letter-spacing:1.5px;line-height:1.3}
   .page.compact .head{margin-top:14px}
-  .page.compact .brand .w{font-size:46px}
+  .page.compact .logo img{height:72px}
   .page.compact{padding-top:9mm;padding-bottom:8mm}
   .page.compact .sd{margin-top:22px}
   .page.compact .tot,.page.compact .words,.page.compact .cg,.page.compact .foot{break-inside:avoid}
@@ -102,7 +93,7 @@ const CSS = `
   @media print{body{background:#fff}.page{margin:0;width:auto;min-height:auto}.bar{display:none}@page{size:A4;margin:0}
     .to{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
   @media screen and (max-width:820px){.page,.bar{width:auto;margin:8px}.page{padding:16px;min-height:0}
-    .brand .w{font-size:34px}.head{flex-direction:column}.co{max-width:none}.ti{text-align:left}.to{margin-left:0}
+    .logo img{height:60px}.head{flex-direction:column}.co{max-width:none}.ti{text-align:left}.to{margin-left:0}
     .sd{padding-left:0}table{font-size:12px}th,td{padding-left:4px;padding-right:4px}td.r{padding-right:4px}}
 `;
 
@@ -114,13 +105,9 @@ function head(title) {
 <style>${CSS}</style>`;
 }
 
-/** The COMMERZAA word mark, tagline and square mark at the top of the page. */
+/** The logo at the top of the page. */
 function logoBlock() {
-  const mark = BRAND.logoUrl ? `<img src="${esc(BRAND.logoUrl)}" alt="" class="mark">` : MARK_SVG;
-  return `<div class="logo">
-    <div class="brand"><div class="w">${esc(BRAND.brand)}</div><div class="t">${esc(BRAND.tagline)}</div></div>
-    ${mark}
-  </div>`;
+  return `<div class="logo"><img src="${esc(BRAND.logoUrl)}" alt="ZzOON"></div>`;
 }
 
 const PRINT_BAR = '<div class="bar"><button onclick="window.print()">Print / Save PDF</button></div>';

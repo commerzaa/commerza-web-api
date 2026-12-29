@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Email OTP verification for every Commerzaa website (storefront, partners portal, admin back office, panels).
+ * Email OTP verification for every ZzOON website (storefront, partners portal, admin back office, panels).
  * Codes are emailed from the Gmail account in .env (GMAIL_USER, see src/lib/mailer.js).
  *
  *   POST /api/SendEmailOTP    { Email, Purpose?, Name?, Account? }   Purpose: signup | login | reset | verify | transaction (default verify)

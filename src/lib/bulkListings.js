@@ -67,7 +67,7 @@ function ensureBulkSchema() {
   return ready;
 }
 
-/** Levels admin can share a listing's commission with; Commerzaa keeps whatever is not given to them. */
+/** Levels admin can share a listing's commission with; ZzOON keeps whatever is not given to them. */
 const SPLIT_LEVELS = ['state', 'zone', 'district', 'taluk', 'town', 'merchant'];
 
 /**

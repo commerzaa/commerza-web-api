@@ -9,7 +9,7 @@
  *                                                         franchisePincode?, franchiseBranch?, franchisePlace?,
  *                                                         franchiseAddress? }
  *   POST     /api/member/business-packages/:id/cancel   withdraw a pending request (E-Wallet amount refunded)
- *   GET      /api/member/business-packages/:id/invoice  { html } Commerzaa tax invoice of an approved request
+ *   GET      /api/member/business-packages/:id/invoice  { html } ZzOON tax invoice of an approved request
  *
  * Partner (partner token)
  *   GET      /api/partner/my-packages                   the member's requests, so the panel can show pending ones
@@ -1077,7 +1077,7 @@ router.post('/api/member/business-packages/area-request/:id/cancel', ...memberGu
 // ---- Partner --------------------------------------------------------------------------------------------------
 
 /**
- * The Commerzaa tax invoice of an approved, paid package request, as a row of commerza_company_invoices.
+ * The ZzOON tax invoice of an approved, paid package request, as a row of commerza_company_invoices.
  * Requests approved before invoices existed get theirs now (dated today, next CGPL number), so every paid
  * package can be downloaded. Returns null for requests not approved yet and for free packages.
  */
@@ -1617,7 +1617,7 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
         }
       }
 
-      // Commerzaa's tax invoice (CGPL/26-27/NN) for what was paid, numbered in this same transaction.
+      // ZzOON's tax invoice (CGPL/26-27/NN) for what was paid, numbered in this same transaction.
       const invoice = await companyInvoice.createPackageInvoice(t, { ...row, pmid: acct.pmid }, m, pay.amount, by);
 
       return t.queryOne(

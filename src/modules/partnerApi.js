@@ -1472,7 +1472,7 @@ router.post('/api/partner/packages/purchase-from-wallet', ...guard, asyncHandler
   if (!pkg) return res.status(404).json({ status: 'false', message: 'Package not found' });
   const { packageType, isPrime } = await partnerPackageScope(pmid);
   if (isPrime || await getPartnerPrimeApplication(pmid)) {
-    return res.status(400).json({ status: 'false', message: 'Prime Sellers use Prime Seller packages, which Commerza activates when your payment is recorded.' });
+    return res.status(400).json({ status: 'false', message: 'Prime Sellers use Prime Seller packages, which ZzOON activates when your payment is recorded.' });
   }
   if (packageType && String(pkg.package_type || '').toLowerCase() !== packageType.toLowerCase()) {
     return res.status(400).json({ status: 'false', message: `This package is for ${pkg.package_type} partners. Choose a ${packageType} package.` });
@@ -4021,6 +4021,8 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     }
     return { uploadId, products: out, replaced, newSubcategories: newSubs, offers: rows.filter((r) => r.offer).length };
   });
+  // Live at once, so their offers are announced to customers too.
+  if (created.offers) await require('../lib/offerNotifications').announceOffers(created.products.map((p) => p.sprid));
 
   res.status(201).json({
     status: 'true',

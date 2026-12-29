@@ -4,22 +4,22 @@
  *
  *   source 'listing' - a product from the Bulk Product List (another seller's approved bulk listing); the bulk price
  *                      and unit come from the listing and the quantity must reach its minimum order.
- *   source 'direct'  - a new product not listed in Commerzaa; the Bulk Seller types the product, unit and price
+ *   source 'direct'  - a new product not listed in ZzOON; the Bulk Seller types the product, unit and price
  *                      (where it is bought from is optional).
  *
- * Commission (new products only): the Bulk Seller states Commerzaa's commission as a percent of the order total or a
- * fixed amount; commissionAmount is what it comes to. Commerzaa bulk products carry the listing's own commission and split
+ * Commission (new products only): the Bulk Seller states ZzOON's commission as a percent of the order total or a
+ * fixed amount; commissionAmount is what it comes to. ZzOON bulk products carry the listing's own commission and split
  * (listing_commission, listing_split; not shown to the Bulk Seller). Once fully paid, the Bulk Seller sends all the cash to
  * admin, who pays the product's shop and sets the commission: see lib/bulkCommission.js ("Settlement").
  *
  * The customer is the shop the Bulk Seller visits and takes the order from (customer_* columns: shop name, contact
- * person, mobile, address). customer_pmid is set when it is a shop registered on Commerzaa (picked from
+ * person, mobile, address). customer_pmid is set when it is a shop registered on ZzOON (picked from
  * GET /api/partner/bulk-orders/shops); its name, mobile and address then come from that shop's profile. Otherwise the
  * Bulk Seller types the shop.
  *
  * Pending payment: dueDate is when the balance should be paid; required while a balance is left (not paid / part paid).
  * pendingDays = days since the order while a balance is left; overdueDays = days past dueDate while a balance is left.
- *   managed_by_commerza - always true for new and edited orders: every bulk order is managed through Commerzaa and
+ *   managed_by_commerza - always true for new and edited orders: every bulk order is managed through ZzOON and
  *                      admin sees it (Admin → Bulk Sellers → Bulk Orders).
  *
  * Payments: an order is paid in one go or in parts (e.g. ₹10,000 order, ₹5,000 now, rest later). Every payment is a
@@ -29,7 +29,7 @@
  *   GET    /api/partner/bulk-orders                 ?search=&payment=unpaid|partial|paid|pending|overdue&status=&page=&limit=
  *                                                    -> orders, summary { orders, value, collected, pending, pendingOrders,
  *                                                       overdueOrders, oldestPendingDays, commission }
- *   GET    /api/partner/bulk-orders/shops           ?search=  shops registered on Commerzaa to take an order from
+ *   GET    /api/partner/bulk-orders/shops           ?search=  shops registered on ZzOON to take an order from
  *   GET    /api/partner/bulk-orders/:id             order + payments
  *   POST   /api/partner/bulk-orders                 { source, listingId? | supplier*, productName, unitCode, pricePerUnit,
  *                                                    qty, commissionType?, commissionValue?, customer*, dueDate (required while a balance is left), notes, payment?: { amount, mode,
@@ -43,7 +43,7 @@
  *   PATCH  /api/partner/bulk-orders/:id/due-date    { dueDate: 'YYYY-MM-DD' | '' }  when the pending balance should be paid
  *   POST   /api/partner/bulk-orders/:id/payments    { amount, mode, reference?, note?, paidAt? }
  *   DELETE /api/partner/bulk-orders/:id/payments/:paymentId
- *   POST   /api/partner/bulk-orders/:id/cash-sent   { mode, reference? }  all the cash of a fully paid Commerzaa product order
+ *   POST   /api/partner/bulk-orders/:id/cash-sent   { mode, reference? }  all the cash of a fully paid ZzOON product order
  *                                                    was sent to admin; locks the order
  *   DELETE /api/partner/bulk-orders/:id/cash-sent    not sent after all (until admin confirms it)
  *
@@ -210,7 +210,7 @@ function orderOut(r) {
     notes: r.notes || '',
     managedByCommerza: Boolean(r.managed_by_commerza),
     status: r.status,
-    /** Cash of a Commerzaa product order sent to admin; once sent, the order is locked. */
+    /** Cash of a ZzOON product order sent to admin; once sent, the order is locked. */
     cash: { sentAt: r.cash_sent_at || null, receivedAt: r.cash_received_at || null, mode: r.cash_mode || '', reference: r.cash_reference || '' },
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -248,7 +248,7 @@ function readPayment(b, balance) {
   return { values: { amount, mode, reference: text(b.reference, 100), note: text(b.note, 300), paidAt: paidAt.value } };
 }
 
-/** Shops registered on Commerzaa (alias pm), with their profile details. */
+/** Shops registered on ZzOON (alias pm), with their profile details. */
 const SHOP_SQL = `
   SELECT pm.pmid, COALESCE(pm.companyname, '') AS name, COALESCE(pm.mobileno, '') AS mobile,
          COALESCE(pm.address, '') AS address, COALESCE(pm.areaname, '') AS area, COALESCE(pm.pincode::text, '') AS pincode,
@@ -294,7 +294,7 @@ async function readOrder(b, req, current = null) {
   const qty = Number(b.qty);
   if (!(qty > 0)) return { error: 'Enter the quantity' };
   if (qty > MAX_QTY) return { error: 'The quantity is too large' };
-  // A shop registered on Commerzaa: name, mobile and address come from its profile.
+  // A shop registered on ZzOON: name, mobile and address come from its profile.
   const customerPmid = posId(b.customerPmid);
   let shop = null;
   if (customerPmid && customerPmid === Number(req.user.pmid)) {
@@ -302,7 +302,7 @@ async function readOrder(b, req, current = null) {
   }
   if (customerPmid) {
     shop = await db.queryOne(DB, `${SHOP_SQL} AND pm.pmid = @id`, { id: customerPmid });
-    if (!shop) return { error: 'This shop is not registered on Commerzaa any more. Choose another shop.' };
+    if (!shop) return { error: 'This shop is not registered on ZzOON any more. Choose another shop.' };
   }
   const customerName = shop ? text(shop.name, 200) : text(b.customerName, 200);
   if (!customerName) return { error: 'Choose or enter the shop' };
@@ -320,7 +320,7 @@ async function readOrder(b, req, current = null) {
     customerContact: text(b.customerContact, 200),
     customerAddress: shop ? text(shopAddress(shop), 500) : text(b.customerAddress, 500),
     notes: text(b.notes, 1000),
-    managed: true, // every bulk order is managed through Commerzaa
+    managed: true, // every bulk order is managed through ZzOON
     listingId: null, supplierPmid: null,
     commissionType: '', commissionValue: 0,
     listingCommission: null, listingSplit: null,
@@ -524,7 +524,7 @@ router.get('/api/partner/bulk-orders/received', ...partnerGuard, withSchema, asy
   res.json({ status: 'true', ...out, orders });
 }));
 
-/** Shops registered on Commerzaa that a Bulk Seller can take an order from (not their own). Before /:id. */
+/** Shops registered on ZzOON that a Bulk Seller can take an order from (not their own). Before /:id. */
 router.get('/api/partner/bulk-orders/shops', ...partnerGuard, withSchema, asyncHandler(async (req, res) => {
   const params = { me: Number(req.user.pmid) };
   let where = 'AND pm.pmid <> @me';
@@ -795,7 +795,7 @@ router.delete('/api/partner/bulk-orders/:id/payments/:paymentId', ...partnerGuar
   res.json({ status: 'true', message: 'Payment removed', order: orderOut(row), payments: (await paymentsOf(current.id)).map(paymentOut) });
 }));
 
-/** The Bulk Marketer sent all the collected cash of a Commerzaa product order to admin (or undoes that). */
+/** The Bulk Marketer sent all the collected cash of a ZzOON product order to admin (or undoes that). */
 const cashSent = (sent) => asyncHandler(async (req, res) => {
   const pmid = Number(req.user.pmid);
   const id = posId(req.params.id);
@@ -804,7 +804,7 @@ const cashSent = (sent) => asyncHandler(async (req, res) => {
   const result = await db.tx(DB, async (t) => {
     if (!(await lockOrder(t, id, pmid))) return { notFound: true };
     const o = await lockSettlement(t, id);
-    if (!o) return { error: 'Only orders of Commerzaa products that are not cancelled are sent to admin' };
+    if (!o) return { error: 'Only orders of ZzOON products that are not cancelled are sent to admin' };
     if (sent && o.step === 'collect') return { error: 'Collect the full payment first' };
     if (o.step !== (sent ? 'send' : 'receive')) return { error: sent ? 'The cash of this order was already sent' : 'Admin has already confirmed this cash' };
     await t.exec(
@@ -824,7 +824,7 @@ router.delete('/api/partner/bulk-orders/:id/cash-sent', ...partnerGuard, withSch
 // ----------------------------------------------------------------------------- Admin
 
 router.get('/api/admin/bulk-orders', ...adminGuard, withSchema, asyncHandler(async (req, res) => {
-  const base = 'true'; // every bulk order is managed through Commerzaa
+  const base = 'true'; // every bulk order is managed through ZzOON
   const out = await listOrders(base, {}, req.query);
   const listed = await db.query(
     DB,

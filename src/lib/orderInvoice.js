@@ -2,17 +2,17 @@
 /**
  * GST tax invoice for a storefront / shop order (dbo.commerza_orders).
  *
- * - Prices on Commerza include GST, so each line's taxable value is backed out of the price:
+ * - Prices on ZzOON include GST, so each line's taxable value is backed out of the price:
  *   taxable = amount × 100 / (100 + rate).
  * - The GST rate is the one kept on the order item when it was placed (items_json[].gstRate, from the product's HSN);
  *   older orders fall back to the product's current HSN / rate.
  * - Within the seller's state the tax is split CGST + SGST; to another state it is IGST. The seller's state comes
  *   from the first two digits of its GSTIN (else the shop's state), the buyer's from the delivery address.
  * - The delivery charge is part of the same supply, so it takes the GST rate of the main item (highest value).
- * - Every order invoice is a TAX INVOICE with CGST + SGST (or IGST) lines, in Commerzaa's invoice format.
+ * - Every order invoice is a TAX INVOICE with CGST + SGST (or IGST) lines, in ZzOON's invoice format.
  * - Invoice numbers are given the first time the invoice is opened, in order per shop and financial year:
  *   <shop id>/<FY e.g. 26-27>/<0001>, e.g. 14/26-27/0002. Restarts at 0001 every 1 April.
- * - Printed in the same layout as Commerzaa's own tax invoice (invoiceLayout.js): CGST @ x% / SGST @ x% lines (or IGST)
+ * - Printed in the same layout as ZzOON's own tax invoice (invoiceLayout.js): CGST @ x% / SGST @ x% lines (or IGST)
  *   under the items.
  *
  * Shown to the shop (partner panel → Orders) and to the customer (website → My Orders) as the same printable page.
@@ -187,7 +187,7 @@ async function buildInvoice(order, shop) {
   }
 
   return {
-    // Always a tax invoice in Commerzaa's format: GST (from each product's HSN) shown inside the GST-inclusive price.
+    // Always a tax invoice in ZzOON's format: GST (from each product's HSN) shown inside the GST-inclusive price.
     type: 'TAX INVOICE',
     registered,
     invoiceNumber: order.invoice_number || null,
@@ -196,7 +196,7 @@ async function buildInvoice(order, shop) {
     orderDate: order.created_at,
     paymentStatus: order.payment_status,
     seller: {
-      name: String(shop.companyname || 'Commerzaa Store'),
+      name: String(shop.companyname || 'ZzOON Store'),
       address: [shop.address, shop.city, shop.state, shop.pincode].map((v) => String(v || '').trim()).filter(Boolean).join(', '),
       phone: String(shop.mobileno || ''),
       email: String(shop.comemailid || ''),
@@ -317,7 +317,7 @@ function amountInWords(n) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-// ---- Printable page (same look as Commerzaa's tax invoice: invoiceLayout.js) ----------------
+// ---- Printable page (same look as ZzOON's tax invoice: invoiceLayout.js) ----------------
 const L = require('./invoiceLayout');
 
 const stateText = (s) => (s ? `${s.name} (${s.code})` : '-');

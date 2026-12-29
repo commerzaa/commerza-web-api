@@ -351,7 +351,7 @@ router.post('/api/MerchantTransferCashback', auth, asyncHandler(async (req, res)
         const s = shopMap[Number(r.mid || 0)] || {};
         return {
           ...r,
-          merchantname: s.companyname || (r.mid ? `Shop #${r.mid}` : 'Commerzaa'),
+          merchantname: s.companyname || (r.mid ? `Shop #${r.mid}` : 'ZzOON'),
           address: s.address || '',
           merchantmobile: s.mobileno || '',
         };

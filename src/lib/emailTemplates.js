@@ -45,8 +45,8 @@ function render(str, data = {}) {
 function globals() {
   const site = config.app.CompanyURL || config.app.CompanyDomain || '';
   return {
-    company: process.env.MAIL_FROM_NAME || config.app.CompanyName || 'Commerzaa',
-    logo_url: require('./mailer').LOGO_SRC, // embedded Commerzaa logo (or MAIL_LOGO_URL)
+    company: process.env.MAIL_FROM_NAME || config.app.CompanyName || 'ZzOON',
+    logo_url: require('./mailer').LOGO_SRC, // embedded ZzOON logo (or MAIL_LOGO_URL)
     site_url: site,
     site_label: site.replace(/^https?:\/\//, '').replace(/\/$/, ''),
     support_email: process.env.SUPPORT_EMAIL || config.app.CompanySupportEmailId || process.env.GMAIL_USER || '',
@@ -66,7 +66,7 @@ const frame = (content) => `<!DOCTYPE html>
 <tr><td align="center">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;overflow:hidden">
 <tr><td style="padding:24px 32px;border-bottom:1px solid #eceef1">
-{{#if logo_url}}<img src="{{logo_url}}" alt="{{company}}" height="36" style="display:block;height:36px;border:0">{{else}}<strong style="font-size:20px;color:{{brand_color}}">{{company}}</strong>{{/if}}
+{{#if logo_url}}<img src="{{logo_url}}" alt="{{company}}" height="44" style="display:block;height:44px;border:0">{{else}}<strong style="font-size:20px;color:{{brand_color}}">{{company}}</strong>{{/if}}
 </td></tr>
 <tr><td style="padding:32px">${content}</td></tr>
 <tr><td style="padding:20px 32px;background:#fafbfc;font-size:12px;line-height:18px;color:#6e6e73">

@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Commerzaa's own tax invoices (Commerza Global Pvt Ltd billing a business, e.g. a package or service).
+ * ZzOON's own tax invoices (Commerza Global Pvt Ltd billing a business, e.g. a package or service).
  * Not the shop-to-customer order invoices; those are in orderInvoice.js.
  *
  * Numbering: CGPL/26-27/01, CGPL/26-27/02, ... Restarts at 01 every financial year (1 April, IST),
@@ -20,7 +20,7 @@ const DB = 'shopping';
 
 const env = (k, d) => (process.env[k] && String(process.env[k]).trim()) || d;
 const COMPANY = {
-  brand: env('COMPANY_INVOICE_BRAND', 'COMMERZAA'),
+  brand: env('COMPANY_INVOICE_BRAND', 'ZzOON'),
   tagline: env('COMPANY_INVOICE_TAGLINE', 'CONNECTING STORES & INSTANT DELIVERY'),
   name: env('COMPANY_INVOICE_NAME', 'COMMERZA GLOBAL PRIVATE LIMITED'),
   address: env('COMPANY_INVOICE_ADDRESS', 'Pee Vees Building,18/448, Opp: Bharat Pump, Thrissur Road, Valanchery, Malappuram, Kerala - 676552'),
@@ -325,7 +325,7 @@ function normalize(row) {
 const ADDRESS_LINES = env('COMPANY_INVOICE_ADDRESS_LINES', 'Pee Vees Building,18/448|Opp: Bharat Pump, Thrissur Road|Valanchery, Malappuram,|Kerala - 676552')
   .split('|').map((l) => l.trim()).filter(Boolean);
 
-/** Printable A4 page laid out like Commerzaa's tax invoice PDF (CGPL/26-27/01). */
+/** Printable A4 page laid out like ZzOON's tax invoice PDF (CGPL/26-27/01). */
 function renderCompanyInvoiceHtml(row, { preview = false, compact = false } = {}) {
   const inv = normalize(row);
   const c = COMPANY;

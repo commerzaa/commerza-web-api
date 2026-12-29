@@ -18,7 +18,7 @@
  *   town      - merchants with an active Bulk Marketers package for that pincode
  *   merchant  - the merchant who took the order, when it has an active Bulk Marketers package
  * Several merchants at one level share the level's percentage equally. The product's own seller never earns on it.
- * A level with nobody goes to Commerzaa, which also keeps the rest.
+ * A level with nobody goes to ZzOON, which also keeps the rest.
  *
  * Entries (dbo.commerza_bulk_commissions) are what each one earned per level. Each merchant's total of the order is credited
  * to the income wallet of the member who owns the shop (affiliate member_performance.availablecommissionwallet, statement
@@ -65,7 +65,7 @@ const COMMISSION_SCHEMA_SQL = `
         id SERIAL PRIMARY KEY,
         order_id INT NOT NULL REFERENCES dbo.commerza_bulk_orders(id) ON DELETE CASCADE,
         level VARCHAR(20) NOT NULL,                        -- state | zone | district | taluk | town | merchant | commerzaa
-        pmid BIGINT,                                       -- the merchant who earns; NULL = Commerzaa
+        pmid BIGINT,                                       -- the merchant who earns; NULL = ZzOON
         member_regno BIGINT,                               -- the member whose wallet got it
         receiver_name VARCHAR(200) NOT NULL DEFAULT '',
         share_percent NUMERIC(6,2) NOT NULL,               -- the level's percent of the commission
@@ -277,13 +277,13 @@ async function marketersFor(listingId) {
   return out;
 }
 
-/** Splits `total` rupees. Returns entries adding up to exactly `total`; the last one is Commerzaa's own share. */
+/** Splits `total` rupees. Returns entries adding up to exactly `total`; the last one is ZzOON's own share. */
 function shareOut(total, split, holders) {
   const entries = [];
   let givenPercent = 0;
   let givenPaise = 0;
   const add = (level, percent, sharedBy, h, paise) => {
-    entries.push({ level, percent, sharedBy, pmid: h?.pmid ?? null, regno: h?.regno ?? null, name: h?.name || 'Commerzaa', amount: paise / 100 });
+    entries.push({ level, percent, sharedBy, pmid: h?.pmid ?? null, regno: h?.regno ?? null, name: h?.name || 'ZzOON', amount: paise / 100 });
     givenPaise += paise;
   };
   for (const level of SHARED_LEVELS) {
@@ -291,7 +291,7 @@ function shareOut(total, split, holders) {
     if (!(percent > 0)) continue;
     givenPercent += percent;
     const list = holders[level] || [];
-    const paise = Math.floor(total * percent + 1e-6); // total * 100 paise * percent / 100; rounding goes to Commerzaa
+    const paise = Math.floor(total * percent + 1e-6); // total * 100 paise * percent / 100; rounding goes to ZzOON
     if (!list.length) add(level, percent, 1, null, paise); // nobody at this level
     else list.forEach((h) => add(level, percent, list.length, h, Math.floor(paise / list.length)));
   }

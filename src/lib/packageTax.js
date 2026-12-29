@@ -2,7 +2,7 @@
 /**
  * HSN / SAC code and GST rate of a business package (commerza_packages, commerza_franchise_packages,
  * commerza_prime_packages). Admin sets both on Package Plans; the request snapshots them at purchase
- * (commerza_member_package_requests.hsn_code / gst_rate) and the Commerzaa tax invoice issued at approval
+ * (commerza_member_package_requests.hsn_code / gst_rate) and the ZzOON tax invoice issued at approval
  * prints them (companyInvoice.createPackageInvoice). Package prices include GST.
  *
  * Packages are services, so the code is usually a 6-digit SAC (998599 = other support services);

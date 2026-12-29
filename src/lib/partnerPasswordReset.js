@@ -72,12 +72,12 @@ async function sendResetEmail(to, name, link) {
   }
   const from = (config.app && (config.app.CompanySendMailEmailId || config.app.SMPT_Username)) || '';
   await transport.sendMail({
-    from: `Commerzaa Partners <${from}>`,
+    from: `ZzOON Partners <${from}>`,
     to,
-    subject: 'Reset your Commerzaa partner password',
+    subject: 'Reset your ZzOON partner password',
     text: `Hi ${name || 'Partner'},\n\nUse this link to set a new password (valid for ${TOKEN_TTL_MINUTES} minutes):\n${link}\n\nIf you didn't ask for this, ignore this email — your password stays the same.`,
     html: `<p>Hi ${escapeHtml(name || 'Partner')},</p>
-<p>Use the button below to set a new password for your Commerzaa partner account. The link is valid for ${TOKEN_TTL_MINUTES} minutes and can be used once.</p>
+<p>Use the button below to set a new password for your ZzOON partner account. The link is valid for ${TOKEN_TTL_MINUTES} minutes and can be used once.</p>
 <p><a href="${escapeHtml(link)}" style="display:inline-block;background:#0071e3;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600">Reset password</a></p>
 <p style="color:#64748b;font-size:13px">If you didn't ask for this, ignore this email — your password stays the same.</p>`,
   });

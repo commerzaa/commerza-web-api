@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Commerzaa Shop QR & Merchant Cashback Distribution:
+ * ZzOON Shop QR & Merchant Cashback Distribution:
  *
  *   Total Approved CP (e.g. 100.00 CP on ₹1,000 bill @ 10%):
  *     - 50% Self Cashback (gross) -> minus 5% Admin Charge -> minus 5% TDS on remaining (45.125% net)

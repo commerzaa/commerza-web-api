@@ -18,7 +18,7 @@ const ROUTE_ROLES = {
   // Same staff as the order list: its filter dropdowns and each order's GST invoice.
   'GET /api/admin/orders/filter-options': STAFF,
   'GET /api/admin/orders/:id/invoice': STAFF,
-  // Commerzaa company tax invoices (finance; super_admin can call every route)
+  // ZzOON company tax invoices (finance; super_admin can call every route)
   'GET /api/admin/company-invoices/meta': ['finance'],
   'GET /api/admin/company-invoices/customers': ['finance'],
   'GET /api/admin/company-invoices': ['finance'],
@@ -57,7 +57,7 @@ const ROUTE_ROLES = {
   'GET /api/admin/bulk-sellers': ['finance', 'moderator', 'support'],
   'POST /api/admin/bulk-sellers/:id/approve': ['finance'],
   'POST /api/admin/bulk-sellers/:id/reject': ['finance'],
-  // Bulk Orders the seller chose to manage through Commerzaa (read only)
+  // Bulk Orders the seller chose to manage through ZzOON (read only)
   'GET /api/admin/bulk-orders': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-commissions': ['finance', 'moderator', 'support'],
   'GET /api/admin/bulk-area': ['finance', 'moderator', 'support'],

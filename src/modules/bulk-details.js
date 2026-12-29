@@ -33,7 +33,7 @@
  *   POST   /api/admin/bulk-listings/:id/approve    { split: { state, zone, ... }, commissionPerUnit (as shown to admin), note? }
  *   GET    /api/admin/bulk-listings/:id/marketers  { levels: { state: [{ pmid, name }], ... } } active Bulk Marketers in its delivery area
  *   PATCH  /api/admin/bulk-listings/:id/commission { split, commissionPerUnit }  change the split of an approved product (new orders only)
- *                                               split = percent of the commission per level; Commerzaa keeps the rest.
+ *                                               split = percent of the commission per level; ZzOON keeps the rest.
  *                                               Only recorded on the listing, nothing is paid out; sellers never see it
  *   PATCH  /api/admin/bulk-listings/:id           { minQty, pricePerUnit, availableQty, commissionType, commissionValue }  admin edit, any status
  *   POST   /api/admin/bulk-listings/:id/reject    { reason }

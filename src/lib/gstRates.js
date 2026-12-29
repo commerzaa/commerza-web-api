@@ -9,7 +9,7 @@
  * looked up by the longest matching HSN prefix: an 8-digit or 4-digit entry wins over the 2-digit chapter default.
  * Apparel, made-up textiles and footwear depend on the price of one piece: 5 % up to ₹2,500, 18 % above.
  *
- * The table covers the common goods sold on Commerza. Have the accountant check it; to change a rate, change the
+ * The table covers the common goods sold on ZzOON. Have the accountant check it; to change a rate, change the
  * entry here (products already saved keep their rate until they are edited and saved again).
  */
 

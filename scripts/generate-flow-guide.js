@@ -13,7 +13,7 @@ function page(title, subtitle='') {
   c.push(textCmd(title, 28, 811, 18, '#FFFFFF', true));
   if(subtitle)c.push(textCmd(subtitle,28,777,9,'#D8E7FF'));
   c.push(`${rgb('#D5E0EF')} RG 28 34 m 567 34 l S`);
-  c.push(textCmd('COMMERZAA  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER',28,19,7,'#55708E'));
+  c.push(textCmd('ZzOON  |  CODE BASED PROCESS GUIDE  |  INTERNAL WORKFLOW EXPLAINER',28,19,7,'#55708E'));
   pages.push(c); return c;
 }
 function textCmd(s,x,y,size=10,color='#20324A',bold=false){return `BT /${bold?'F2':'F1'} ${size} Tf ${rgb(color)} rg 1 0 0 1 ${x} ${y} Tm (${esc(s)}) Tj ET`;}
@@ -36,7 +36,7 @@ function section(c,title,body,x=34,y=742,w=526){c.push(textCmd(title,x,y,12,'#08
 
 // Cover
 {
- let c=page('Commerzaa: registrations, wallets and orders','A plain language guide to what the projects currently do');
+ let c=page('ZzOON: registrations, wallets and orders','A plain language guide to what the projects currently do');
  c.push(textCmd('One customer journey, from joining to the doorstep',36,735,21,'#082B62',true));
  cartoon(c,100,657,'person',1.2); cartoon(c,297,657,'shop',1.2); cartoon(c,495,657,'rider',1.2);
  bubble(c,100,574,'MEMBER','joins + signs in');bubble(c,297,574,'PARTNER','shop accepts order');bubble(c,495,574,'RIDER','picks and delivers');
@@ -193,7 +193,7 @@ function makePdf(){
  const pagesId=add(''); const pageIds=[];
  for(const c of pages){const content=streamFor(c);const contentId=add(`<< /Length ${Buffer.byteLength(content,'ascii')} >>\nstream\n${content}endstream`);const pid=add(`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${font1} 0 R /F2 ${font2} 0 R >> >> /Contents ${contentId} 0 R >>`);pageIds.push(pid);}
  objs[pagesId-1]=`<< /Type /Pages /Kids [${pageIds.map(i=>`${i} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
- const rootId=add(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);let out='%PDF-1.4\n%Commerzaa\n';const offsets=[0];
+ const rootId=add(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);let out='%PDF-1.4\n%ZzOON\n';const offsets=[0];
  for(let i=0;i<objs.length;i++){offsets.push(Buffer.byteLength(out,'ascii'));out+=`${i+1} 0 obj\n${objs[i]}\nendobj\n`;}
  const xref=Buffer.byteLength(out,'ascii');out+=`xref\n0 ${objs.length+1}\n0000000000 65535 f \n`;for(let i=1;i<offsets.length;i++)out+=`${String(offsets[i]).padStart(10,'0')} 00000 n \n`;
  out+=`trailer\n<< /Size ${objs.length+1} /Root ${rootId} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;return Buffer.from(out,'ascii');

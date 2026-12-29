@@ -93,7 +93,7 @@ router.post('/api/DirectIncome', auth, asyncHandler(async (req, res) => {
             COALESCE(d.tds_amt, 0) AS tds_amt,
             COALESCE(d.income, 0) AS income,
             COALESCE(d.remark, '') AS remark,
-            COALESCE(NULLIF(split_part(d.remark, '|', 1), ''), 'Commerzaa') AS merchantname
+            COALESCE(NULLIF(split_part(d.remark, '|', 1), ''), 'ZzOON') AS merchantname
        FROM dbo.directincomes d
        LEFT JOIN dbo.member_master mf ON lower(mf.loginid) = lower(d.fromid)
        LEFT JOIN dbo.member_master mt ON lower(mt.loginid) = lower(d.toid)
@@ -133,9 +133,9 @@ router.post('/api/ReferralIncome', auth, asyncHandler(async (req, res) => {
               COALESCE(d.admin_amt, 0) AS admin_amt,
               COALESCE(d.tds_amt, 0) AS tds_amt,
               COALESCE(d.income, 0) AS income,
-              COALESCE(NULLIF(split_part(d.remark, '|', 1), ''), 'Commerzaa') AS merchantname,
+              COALESCE(NULLIF(split_part(d.remark, '|', 1), ''), 'ZzOON') AS merchantname,
               ''::text AS merchantmobile,
-              COALESCE(NULLIF(NULLIF(mf.cityname, ''), '0'), NULLIF(mf.statename, ''), 'Commerzaa') AS merchantaddress,
+              COALESCE(NULLIF(NULLIF(mf.cityname, ''), '0'), NULLIF(mf.statename, ''), 'ZzOON') AS merchantaddress,
               COALESCE(d.comm_per, 20) AS comm_per,
               COALESCE(d.remark, '') AS remark,
               CASE WHEN d.status THEN 'Credited In Wallet' ELSE 'Pending' END AS status
@@ -354,7 +354,7 @@ router.post('/api/AffiliateIncome', auth, asyncHandler(async (req, res) => {
               COALESCE(sp.admin_share_amount, 0) AS adminshare,
               COALESCE(sp.generation_pool_amount, 0) AS generationpool,
               COALESCE(h.buyer_member_regno, 0) AS buyer_member_regno,
-              COALESCE(pm.companyname, 'Commerzaa') AS merchantname,
+              COALESCE(pm.companyname, 'ZzOON') AS merchantname,
               COALESCE(pm.mobileno, '') AS merchantmobile,
               COALESCE(h.status, sp.status, 'pending') AS status,
               sp.created_at AS date,

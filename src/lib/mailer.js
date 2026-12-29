@@ -1,12 +1,12 @@
 'use strict';
 /**
  * Central email service: one Gmail SMTP account sends every mail (OTP, promotions/ads, notices) for all
- * Commerzaa websites (storefront, partners, admin back office, member/franchise/merchant panels).
+ * ZzOON websites (storefront, partners, admin back office, member/franchise/merchant panels).
  *
  * .env:
  *   GMAIL_USER=yourname@gmail.com
  *   GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx     (Google Account -> Security -> 2-Step Verification -> App passwords)
- *   MAIL_FROM_NAME=Commerzaa                    (display name on every mail)
+ *   MAIL_FROM_NAME=ZzOON                    (display name on every mail)
  *   MAIL_FORCE_GMAIL=true                       (default true: legacy modules that build their own SMTP
  *                                                transport, or post to the old SendGrid relay, are routed
  *                                                through Gmail too, whatever host/password they read)
@@ -29,12 +29,12 @@ const config = require('../config');
 const env = process.env;
 const GMAIL_USER = String(env.GMAIL_USER || '').trim();
 const GMAIL_APP_PASSWORD = String(env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
-const FROM_NAME = String(env.MAIL_FROM_NAME || config.app.CompanyName || 'Commerzaa').trim();
+const FROM_NAME = String(env.MAIL_FROM_NAME || config.app.CompanyName || 'ZzOON').trim();
 const FORCE_GMAIL = String(env.MAIL_FORCE_GMAIL || 'true').toLowerCase() !== 'false';
 
-// Commerzaa logo, embedded in each mail as an inline attachment (src="cid:commerzaa-logo") so it shows without
+// ZzOON logo, embedded in each mail as an inline attachment (src="cid:zzoon-logo") so it shows without
 // being hosted anywhere. MAIL_LOGO_URL (a public https URL) is used instead when set.
-const LOGO_CID = 'commerzaa-logo';
+const LOGO_CID = 'zzoon-logo';
 const LOGO_FILE = path.join(__dirname, '..', 'assets', 'email-logo.png');
 const LOGO_SRC = String(env.MAIL_LOGO_URL || '').trim() || `cid:${LOGO_CID}`;
 
@@ -93,7 +93,18 @@ function withLogo(msg) {
   if (typeof msg.html !== 'string' || !msg.html.includes(`cid:${LOGO_CID}`)) return msg;
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
   if (attachments.some((a) => a && a.cid === LOGO_CID)) return msg;
-  return { ...msg, attachments: [...attachments, { filename: 'commerzaa-logo.png', path: LOGO_FILE, cid: LOGO_CID }] };
+  return { ...msg, attachments: [...attachments, { filename: 'zzoon-logo.png', path: LOGO_FILE, cid: LOGO_CID }] };
+}
+
+/**
+ * The older mails (welcome, forgot password, listings, KYC, orders ...) each carry their own <img height='45'> logo of a
+ * previous brand. Puts the ZzOON logo there instead, on white because some of those headers are dark.
+ */
+const OLD_LOGO = /<img\b(?=[^>]*\bheight=['"]45(?:px)?['"])(?=[^>]*\bborder=['"]0['"])[^>]*>/gi;
+function replaceOldLogo(msg) {
+  if (typeof msg.html !== 'string') return msg;
+  const logo = `<img src="${LOGO_SRC}" alt="ZzOON" height="45" border="0" style="height:45px;margin:15px 10px;padding:5px 8px;background:#ffffff;border-radius:6px">`;
+  return { ...msg, html: msg.html.replace(OLD_LOGO, logo) };
 }
 
 async function sendMail({ fromName, ...msg }) {
@@ -231,7 +242,7 @@ if (isConfigured() && FORCE_GMAIL) {
   nodemailer.createTransport = function gmailOnlyTransport() {
     return {
       sendMail(msg, cb) {
-        const p = transport().then((t) => t.sendMail(normaliseFrom(msg || {})));
+        const p = transport().then((t) => t.sendMail(normaliseFrom(withLogo(replaceOldLogo(msg || {})))));
         if (typeof cb === 'function') { p.then((info) => cb(null, info), cb); return undefined; }
         return p;
       },

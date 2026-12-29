@@ -172,8 +172,8 @@ function formatOrderForApp(row) {
     deliveryOtp: orderSms.deliveryOtpFor(row),
     merchant: {
       id: String(row.pmid || 0),
-      name: row.shop_name || 'Commerzaa Store',
-      shopName: row.shop_name || 'Commerzaa Store',
+      name: row.shop_name || 'ZzOON Store',
+      shopName: row.shop_name || 'ZzOON Store',
       phone: row.shop_phone || '',
       address: row.shop_address || '',
       landmark: row.shop_pincode ? `Pincode ${row.shop_pincode}` : '',
@@ -314,7 +314,7 @@ router.post('/api/delivery/auth/login', authLimiter, asyncHandler(async (req, re
       vehicleNumber: user.vehicle_number || '',
       licenseNumber: user.license_number || '',
       isAvailable: Boolean(user.is_available),
-      hubName: user.hub_name || 'Commerzaa Hub',
+      hubName: user.hub_name || 'ZzOON Hub',
       hubAddress: user.hub_address || '',
       hubPhone: user.hub_phone || '',
       totalDeliveries: Number(user.total_deliveries || 0),
@@ -411,7 +411,7 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
     email,
     name: fullName,
     phone,
-    hubName: hub?.hub_name || 'Commerzaa Hub',
+    hubName: hub?.hub_name || 'ZzOON Hub',
     vehicleType,
     vehicleNumber,
   });
@@ -433,7 +433,7 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
       vehicleNumber: created.vehicle_number || '',
       licenseNumber: created.license_number || '',
       isAvailable: false,
-      hubName: hub?.hub_name || 'Commerzaa Hub',
+      hubName: hub?.hub_name || 'ZzOON Hub',
       hubAddress: hub?.hub_address || '',
       hubPhone: hub?.hub_phone || '',
       totalDeliveries: 0,
@@ -604,7 +604,7 @@ router.get('/api/delivery/profile', ...guard, asyncHandler(async (req, res) => {
       vehicleNumber: user.vehicle_number || '',
       licenseNumber: user.license_number || '',
       isAvailable: Boolean(user.is_available),
-      hubName: user.hub_name || 'Commerzaa Hub',
+      hubName: user.hub_name || 'ZzOON Hub',
       hubAddress: user.hub_address || '',
       hubPhone: user.hub_phone || '',
       totalDeliveries: Number(user.total_deliveries || 0),
@@ -1806,7 +1806,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
   fcmPush.notifyCustomerOrderStatus(
     id,
     `Order #${parentNo} Delivered!`,
-    'Your order has been delivered. Thank you for shopping with Commerzaa!'
+    'Your order has been delivered. Thank you for shopping with ZzOON!'
   ).catch(() => {});
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   res.json({ status: 'true', data: await formatOrderWithStops(row) });
@@ -2013,7 +2013,7 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
       assignedAt: row.assigned_at,
       updatedAt: row.updated_at,
       shop: {
-        name: row.shop_name || 'Commerzaa Store',
+        name: row.shop_name || 'ZzOON Store',
         address: row.shop_address || '',
         latitude: Number(row.shop_latitude || 12.9716),
         longitude: Number(row.shop_longitude || 77.5946),

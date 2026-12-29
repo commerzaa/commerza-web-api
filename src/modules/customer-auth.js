@@ -651,10 +651,10 @@ router.get('/api/storefront/referrals/:code', asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const code = str(req.params.code);
   const match = /^CMZ-M-(\d+)-([A-Za-z0-9_-]+)$/.exec(code);
-  if (!match || match[2].length !== 22) return fail(res, 'This Commerzaa referral QR is invalid.', 404);
+  if (!match || match[2].length !== 22) return fail(res, 'This ZzOON referral QR is invalid.', 404);
   const regno = Number(match[1]);
   const expected = crypto.createHmac('sha256', config.jwt.secret).update(`member-referral:${regno}`).digest('base64url').slice(0, 22);
-  if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return fail(res, 'This Commerzaa referral QR is invalid.', 404);
+  if (!crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return fail(res, 'This ZzOON referral QR is invalid.', 404);
   const member = await db.queryOne('affiliate',
     `SELECT regno, loginid, COALESCE(NULLIF(username, ''), loginid) AS username,
             TRIM(CONCAT(COALESCE(fname, ''), ' ', COALESCE(lname, ''))) AS full_name
@@ -817,7 +817,7 @@ router.post('/api/CustomerOrderList', customerAuth, asyncHandler(async (req, res
       isMultiStore: Boolean(r.is_multi_store),
       dispatchTier: Number(r.dispatch_tier || 0),
       pickupVerifiedAt: r.pickup_verified_at || null,
-      shopName: str(r.shop_name) || 'Commerzaa Shop',
+      shopName: str(r.shop_name) || 'ZzOON Shop',
       customerName: str(r.customer_name),
       email: str(r.customer_email),
       phone: str(r.customer_phone),
