@@ -188,19 +188,43 @@ async function syncMissingMembers(force = false) {
 }
 
 /**
- * Walks up to maxLevels (10) parents above buyerRegno along the 10-wide Generation Tree.
- * Falls back to member_master.introregno/sponserid only if a member has no tree row.
+ * Walks up the 10-wide Generation Tree (up to `maxLevels` recipients).
+ * When `eligibleOnly` is true, checks the entire tree upward and skips free/inactive
+ * members without consuming a level slot. When `includeSelf` is true, Level 1 is
+ * `buyerRegno` (if eligible; otherwise skipped).
  */
-async function getGenerationUplineParents(buyerRegno, maxLevels = 10) {
+async function getGenerationUplineParents(
+  buyerRegno,
+  maxLevels = 10,
+  { includeSelf = false, eligibleOnly = false } = {}
+) {
   await syncMissingMembers(false);
   await placeMemberInGenerationTree(buyerRegno);
 
-  const parents = [];
-  const visited = new Set([Number(buyerRegno)]);
-  let current = Number(buyerRegno);
+  const { hasActivePaidPackage } = eligibleOnly ? require('./memberAccount') : { hasActivePaidPackage: null };
+  const isEligible = async (regno) => {
+    if (!eligibleOnly) return true;
+    const mm = await db.queryOne('affiliate', 'SELECT status FROM member_master WHERE regno = @r LIMIT 1', { r: regno });
+    if (!mm || mm.status === false) return false;
+    const pkg = await hasActivePaidPackage(regno).catch(() => ({ eligible: false }));
+    return Boolean(pkg.eligible);
+  };
 
-  for (let level = 1; level <= maxLevels; level += 1) {
-    if (!current) break;
+  const parents = [];
+  const visited = new Set();
+  let current = Number(buyerRegno);
+  if (!current) return parents;
+
+  if (includeSelf) {
+    visited.add(current);
+    if (await isEligible(current)) {
+      parents.push({ level: 1, regno: current, isSelf: true });
+    }
+  } else {
+    visited.add(current);
+  }
+
+  while (parents.length < maxLevels && current) {
     const node = await db.queryOne(
       DB,
       'SELECT gen_parent_regno FROM dbo.commerza_generation_tree WHERE regno = @r LIMIT 1',
@@ -221,7 +245,9 @@ async function getGenerationUplineParents(buyerRegno, maxLevels = 10) {
     }
     if (!parentRegno || visited.has(parentRegno)) break;
     visited.add(parentRegno);
-    parents.push({ level, regno: parentRegno });
+    if (await isEligible(parentRegno)) {
+      parents.push({ level: parents.length + 1, regno: parentRegno, isSelf: false });
+    }
     current = parentRegno;
   }
 

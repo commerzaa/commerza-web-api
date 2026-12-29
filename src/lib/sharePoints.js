@@ -634,7 +634,9 @@ async function settleOrderSharePoints(orderId) {
     if (regno && genPool > 0) {
       try {
         const perLevel = Math.round((genPool / 10) * 100) / 100;
-        const parents = perLevel > 0 ? await require('./generationTree').getGenerationUplineParents(regno, 10) : [];
+        const parents = perLevel > 0
+          ? await require('./generationTree').getGenerationUplineParents(regno, 10, { includeSelf: true, eligibleOnly: true })
+          : [];
         let paidTotal = 0;
         const opid = `PS-${row.id}`;
         const commPer = sellerOffered > 0 ? Math.round((perLevel / sellerOffered) * 10000) / 100 : 0;

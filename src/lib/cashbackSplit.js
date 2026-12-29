@@ -340,28 +340,36 @@ async function applyAffiliateCashbackSplit(opts) {
       }
     }
 
-    // 20% Generation Distribution across up to 10 upline levels ABOVE the Direct Referrer (2% of totalCp per level)
-    if (directReferrer && split.totalCp > 0) {
+    // 20% Generation Distribution (10 compressed levels @ 2% of totalCp):
+    //   - Level 1 goes to Self (if active + paid package); if buyer is a Customer or Free/inactive member, Self is skipped.
+    //   - Remaining levels walk the entire upline tree, skipping any free or inactive members, until 10 total levels are filled.
+    if (split.totalCp > 0) {
       const visited = new Set();
-      if (selfMember) visited.add(Number(selfMember.regno));
-      visited.add(Number(directReferrer.regno));
-      let current = await findUplineSponsor(tAff, directReferrer);
+      let current = selfMember || directReferrer || null;
+      const nextGenNode = async (node) => {
+        if (selfMember && node && Number(node.regno) === Number(selfMember.regno)
+          && directReferrer && Number(directReferrer.regno) !== Number(selfMember.regno)) {
+          return directReferrer;
+        }
+        return findUplineSponsor(tAff, node);
+      };
 
-      for (let level = 1; level <= split.maxGenerationLevels && current; level += 1) {
+      let level = 1;
+      while (level <= split.maxGenerationLevels && current) {
         const uRegno = Number(current.regno);
         if (visited.has(uRegno)) break;
         visited.add(uRegno);
 
         const levelPkg = current.status !== false ? await hasActivePaidPackage(uRegno) : { eligible: false };
         if (!levelPkg.eligible) {
-          current = await findUplineSponsor(tAff, current);
+          current = await nextGenNode(current);
           continue;
         }
 
         const remainingGeneration = round2(Math.max(0, split.generationPool - allocatedGenGross));
         const levelGross = Math.min(round2(split.totalCp * 0.02), remainingGeneration);
         const lvl = deductCharges ? deductAdminAndTds(levelGross) : grossPayout(levelGross);
-        if (lvl.net > 0 && current.status !== false) {
+        if (lvl.net > 0) {
           const levelTrace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-L${level}` : '';
           const levelAlready = levelTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: levelTrace });
           if (levelAlready) {
@@ -370,7 +378,8 @@ async function applyAffiliateCashbackSplit(opts) {
               level, regno: uRegno, loginid: current.loginid, gross: lvl.gross,
               adminCharge: lvl.adminCharge, tds: lvl.tdsAmount, net: lvl.net
             });
-            current = await findUplineSponsor(tAff, current);
+            level += 1;
+            current = await nextGenNode(current);
             continue;
           }
           const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
@@ -427,9 +436,10 @@ async function applyAffiliateCashbackSplit(opts) {
             tds: lvl.tdsAmount,
             net: lvl.net,
           });
+          level += 1;
         }
 
-        current = await findUplineSponsor(tAff, current);
+        current = await nextGenNode(current);
       }
     }
 
