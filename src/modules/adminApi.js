@@ -6038,50 +6038,64 @@ router.get('/api/admin/rider-rates', ...guard, asyncHandler(async (_req, res) =>
 router.post('/api/admin/rider-rates', ...guard, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const actor = String(req.user?.email || req.user?.id || 'admin');
-  const row = await db.queryOne(
-    DB,
-    `INSERT INTO dbo.rider_payment_config
-       (version, scope_type, scope_id, payer_type, payer_id, delivery_type, rider_category,
-        base_pay_paise, base_distance_m, extra_km_rate_paise, pickup_free_distance_m, pickup_km_rate_paise,
-        free_waiting_sec, waiting_rate_per_min_paise, max_waiting_pay_paise, extra_stop_rate_paise,
-        return_km_rate_paise, cancellation_arrived_paise, min_withdrawal_paise, max_open_cod_paise,
-        settlement_frequency, effective_from, effective_to, approval_status, created_by, reason)
-     VALUES
-       (@version, @scopeType, @scopeId, @payerType, @payerId, @deliveryType, @riderCategory,
-        @basePay, @baseDist, @extraKm, @pickupFree, @pickupKm,
-        @freeWait, @waitRate, @maxWait, @extraStop,
-        @returnKm, @cancelArr, @minWd, @maxCod,
-        @freq, COALESCE(@effFrom::timestamptz, NOW()), @effTo::timestamptz, 'Draft', @createdBy, @reason)
-     RETURNING *`,
-    {
-      version: Number(b.version || 1),
-      scopeType: String(b.scopeType || 'global'),
-      scopeId: String(b.scopeId || 'default'),
-      payerType: String(b.payerType || 'zzoon'),
-      payerId: Number(b.payerId || 0),
-      deliveryType: String(b.deliveryType || 'normal'),
-      riderCategory: String(b.riderCategory || 'company_managed'),
-      basePay: Math.round(Number(b.basePay || 25) * 100),
-      baseDist: Math.round(Number(b.baseDistanceKm || 2) * 1000),
-      extraKm: Math.round(Number(b.extraKmRate || 7) * 100),
-      pickupFree: Math.round(Number(b.pickupFreeKm || 2) * 1000),
-      pickupKm: Math.round(Number(b.pickupKmRate || 5) * 100),
-      freeWait: Math.round(Number(b.freeWaitingMin || 10) * 60),
-      waitRate: Math.round(Number(b.waitingRatePerMin || 1) * 100),
-      maxWait: Math.round(Number(b.maxWaitingPay || 30) * 100),
-      extraStop: Math.round(Number(b.extraStopRate || 15) * 100),
-      returnKm: Math.round(Number(b.returnKmRate || 5) * 100),
-      cancelArr: Math.round(Number(b.cancellationArrived || 15) * 100),
-      minWd: Math.round(Number(b.minWithdrawal || 100) * 100),
-      maxCod: Math.round(Number(b.maxOpenCod || 5000) * 100),
-      freq: String(b.settlementFrequency || 'daily'),
-      effFrom: b.effectiveFrom || null,
-      effTo: b.effectiveTo || null,
-      createdBy: actor,
-      reason: String(b.reason || ''),
-    }
-  );
-  await riderLedger.logAudit({ actorId: actor, actorRole: req.user?.role, action: 'CREATE_RATE_DRAFT', entityType: 'rider_payment_config', entityId: row.id, afterJson: row });
+  const scopeType = String(b.scopeType || 'global');
+  const scopeId = String(b.scopeId || 'default');
+  const deliveryType = String(b.deliveryType || 'normal');
+  const riderCategory = String(b.riderCategory || 'company_managed');
+
+  const row = await db.tx(DB, async (t) => {
+    await t.exec(
+      `UPDATE dbo.rider_payment_config
+          SET approval_status = 'Retired', updated_at = NOW()
+        WHERE scope_type = @st AND scope_id = @si
+          AND delivery_type = @dt AND rider_category = @rc
+          AND approval_status IN ('Active', 'Approved')`,
+      { st: scopeType, si: scopeId, dt: deliveryType, rc: riderCategory }
+    );
+    return t.queryOne(
+      `INSERT INTO dbo.rider_payment_config
+         (version, scope_type, scope_id, payer_type, payer_id, delivery_type, rider_category,
+          base_pay_paise, base_distance_m, extra_km_rate_paise, pickup_free_distance_m, pickup_km_rate_paise,
+          free_waiting_sec, waiting_rate_per_min_paise, max_waiting_pay_paise, extra_stop_rate_paise,
+          return_km_rate_paise, cancellation_arrived_paise, min_withdrawal_paise, max_open_cod_paise,
+          settlement_frequency, effective_from, effective_to, approval_status, created_by, approved_by, approved_at, reason)
+       VALUES
+         (@version, @scopeType, @scopeId, @payerType, @payerId, @deliveryType, @riderCategory,
+          @basePay, @baseDist, @extraKm, @pickupFree, @pickupKm,
+          @freeWait, @waitRate, @maxWait, @extraStop,
+          @returnKm, @cancelArr, @minWd, @maxCod,
+          @freq, COALESCE(@effFrom::timestamptz, NOW()), @effTo::timestamptz, 'Active', @createdBy, @createdBy, NOW(), @reason)
+       RETURNING *`,
+      {
+        version: Number(b.version || 1),
+        scopeType,
+        scopeId,
+        payerType: String(b.payerType || 'zzoon'),
+        payerId: Number(b.payerId || 0),
+        deliveryType,
+        riderCategory,
+        basePay: Math.round(Number(b.basePay || 25) * 100),
+        baseDist: Math.round(Number(b.baseDistanceKm || 2) * 1000),
+        extraKm: Math.round(Number(b.extraKmRate || 7) * 100),
+        pickupFree: Math.round(Number(b.pickupFreeKm || 2) * 1000),
+        pickupKm: Math.round(Number(b.pickupKmRate || 5) * 100),
+        freeWait: Math.round(Number(b.freeWaitingMin || 10) * 60),
+        waitRate: Math.round(Number(b.waitingRatePerMin || 1) * 100),
+        maxWait: Math.round(Number(b.maxWaitingPay || 30) * 100),
+        extraStop: Math.round(Number(b.extraStopRate || 15) * 100),
+        returnKm: Math.round(Number(b.returnKmRate || 5) * 100),
+        cancelArr: Math.round(Number(b.cancellationArrived || 15) * 100),
+        minWd: Math.round(Number(b.minWithdrawal || 100) * 100),
+        maxCod: Math.round(Number(b.maxOpenCod || 5000) * 100),
+        freq: String(b.settlementFrequency || 'daily'),
+        effFrom: b.effectiveFrom || null,
+        effTo: b.effectiveTo || null,
+        createdBy: actor,
+        reason: String(b.reason || ''),
+      }
+    );
+  });
+  await riderLedger.logAudit({ actorId: actor, actorRole: req.user?.role, action: 'SAVE_AND_ACTIVATE_RATE', entityType: 'rider_payment_config', entityId: row.id, afterJson: row });
   res.status(201).json({ status: 'true', rate: row });
 }));
 
@@ -6090,9 +6104,6 @@ router.post('/api/admin/rider-rates/:id/approve', ...guard, asyncHandler(async (
   const actor = String(req.user?.email || req.user?.id || 'admin');
   const existing = await db.queryOne(DB, 'SELECT * FROM dbo.rider_payment_config WHERE id = @id', { id });
   if (!existing) return res.status(404).json({ status: 'false', message: 'Rate config not found' });
-  if (existing.created_by === actor && String(req.user?.role || '').toLowerCase() !== 'super_admin') {
-    return res.status(403).json({ status: 'false', message: 'Maker-checker violation: creator cannot approve their own rate draft.' });
-  }
   // Retire overlapping equal-priority active configs before activating this one
   await db.tx(DB, async (t) => {
     await t.exec(
