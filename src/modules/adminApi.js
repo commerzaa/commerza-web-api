@@ -1213,6 +1213,7 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
             pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
             sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
+            COALESCE(meta.variant_name, '') AS variant_name,
             sp.cashondelivery, sp.shippingcharges, sp.replacementday, sp.procurementsla, sp.specification,
             sp.productimages, sp.isactive, sp.isverified,
             COALESCE(sp.weight_kg, meta.weight_kg) AS weight_kg,
@@ -1416,6 +1417,7 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
             pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
             sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
+            COALESCE(meta.variant_name, '') AS variant_name,
             sp.cashondelivery, sp.shippingcharges, sp.replacementday, sp.procurementsla, sp.specification,
             sp.productimages, sp.isactive, sp.isverified,
             COALESCE(sp.weight_kg, meta.weight_kg) AS weight_kg,
@@ -1457,7 +1459,7 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
               COALESCE(NULLIF(v.actualprice, 0), NULLIF(v.dap, 0), v.sellmrp, 0) AS selling_price,
               v.offer_type, CASE WHEN v.offer_type IS NOT NULL THEN v.dap::float END AS offer_price, v.offer_end_at,
               COALESCE(NULLIF(v.hsn, ''), vm.hsn_code, '') AS hsn_code, vm.gst_rate::float AS gst_rate,
-              COALESCE(vm.cashback_points, 0)::float AS cashback_points,
+              COALESCE(vm.cashback_points, 0)::float AS cashback_points, COALESCE(vm.variant_name, '') AS variant_name,
               v.isverified, v.isactive, v.productimages
        FROM ims_subproduct v
        LEFT JOIN commerza_product_meta vm ON vm.sprid = v.sprid

@@ -266,6 +266,9 @@ async function _runEnsureCommerzaSchema() {
       ADD COLUMN IF NOT EXISTS model_number VARCHAR(120) NOT NULL DEFAULT '';
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS whats_in_box TEXT NOT NULL DEFAULT '';
+    -- The variant's own name (optional), shown on the website with the product title.
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS variant_name VARCHAR(120) NOT NULL DEFAULT '';
     -- Cashback points (CP) per unit: earned by the customer whose share link brought the buyer.
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS cashback_points NUMERIC(12,2) NOT NULL DEFAULT 0;

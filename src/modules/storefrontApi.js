@@ -105,6 +105,7 @@ function mapProductRow(r, attrs = []) {
     mprid: Number(r.mprid),
     pmid: Number(r.pmid || 0),
     name: decodeText(r.producttitle || r.subprcode || 'Product'),
+    variantName: decodeText(r.variant_name || ''),
     category: decodeText(r.catname || 'General'),
     catid: r.catid ? Number(r.catid) : null,
     parentCategory: decodeText(r.groupname || ''),
@@ -378,6 +379,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
       OR COALESCE(gm.groupname, '') ILIKE @q
       OR COALESCE(sp.manufacturerdetails, '') ILIKE @q
       OR COALESCE(sp.color, '') ILIKE @q
+      OR COALESCE(pm_meta.variant_name, '') ILIKE @q
     )`);
     params.q = `%${search}%`;
   }
@@ -470,7 +472,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
               sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
               sp.specification, sp.replacementday, sp.cashondelivery,
               pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-              pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+              pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box, pm_meta.variant_name,
               COALESCE(
                 CASE
                   WHEN ab.abpid IS NOT NULL THEN
@@ -556,7 +558,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box, pm_meta.variant_name,
             COALESCE(
               CASE
                 WHEN ab.abpid IS NOT NULL THEN
@@ -602,7 +604,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
             sp.specification, sp.replacementday, sp.cashondelivery,
             pm_meta.manufacture_date, pm_meta.expiry_date, pm_meta.batch_no, pm_meta.shelf_life,
-            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box,
+            pm_meta.country_of_origin, pm_meta.warranty_period, pm_meta.model_name, pm_meta.model_number, pm_meta.whats_in_box, pm_meta.variant_name,
             COALESCE(
               CASE
                 WHEN ab.abpid IS NOT NULL THEN

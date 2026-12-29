@@ -380,7 +380,8 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(sp.breadth_cms, gm.breadth_cm, 0) AS breadth_cm,
               COALESCE(sp.height_cms, gm.height_cm, 0) AS height_cm,
               mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified,
-              COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate
+              COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate,
+              COALESCE(gm.variant_name, '') AS variant_name
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
        LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
@@ -432,7 +433,8 @@ async function calculateStoreDeliveryQuotes({
     }
     // Only fields set here are stored in the order's items_json: nothing the client sent (qty, title, sku, ...)
     // can change what the shop, the courier booking or the customer's order history show.
-    const name = String(dbMeta.producttitle || 'Item');
+    const variantName = String(dbMeta.variant_name || '').trim();
+    const name = [String(dbMeta.producttitle || 'Item'), variantName].filter(Boolean).join(' - ');
     groupedByShop.get(pmid).items.push({
       id: String(sprid),
       sprid,

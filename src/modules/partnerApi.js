@@ -3193,6 +3193,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(pm_meta.shelf_life, '') AS shelf_life,
             COALESCE(pm_meta.country_of_origin, '') AS country_of_origin,
             COALESCE(pm_meta.warranty_period, '') AS warranty_period,
+            COALESCE(pm_meta.variant_name, '') AS variant_name,
             COALESCE(pm_meta.model_name, '') AS model_name,
             COALESCE(pm_meta.model_number, '') AS model_number,
             COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
@@ -3283,6 +3284,7 @@ const MASTER_TEXT_LIMITS = [
   ['keyFeatures', 'Key features', 2000],
 ];
 const VARIANT_TEXT_LIMITS = [
+  ['variantName', 'Variant name', 120],
   ['color', 'Colour name', 50],
   ['colorHex', 'Colour code', 20],
   ['size', 'Size', 50],
@@ -3400,10 +3402,10 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
     `INSERT INTO commerza_product_meta (
        sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
        manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-       cashback_points, gst_rate
+       cashback_points, gst_rate, variant_name
      )
      VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
-       @cashbackPoints, @gstRate)`,
+       @cashbackPoints, @gstRate, @variantName)`,
     {
       sprid: nextSprid,
       pmid,
@@ -3424,6 +3426,7 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       modelName: String(v.modelName || ''),
       modelNo: String(v.modelNumber || ''),
       box: String(v.whatsInBox || ''),
+      variantName: String(v.variantName || '').trim(),
       cashbackPoints,
     }
   );
@@ -4287,24 +4290,27 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       `INSERT INTO commerza_product_meta (
          sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, reject_remark,
          manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-         cashback_points, gst_rate, updated_at
+         cashback_points, gst_rate, variant_name, updated_at
        )
-       VALUES (@sprid, @pmid, @w, @l, @br, @h, COALESCE(@hsn, ''), '', @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
-         COALESCE(@cashbackPoints::numeric, 0), @gstRate::numeric, NOW())
+       VALUES (@sprid, @pmid, @w, @l, @br, @h, COALESCE(@hsn, ''), '',
+         COALESCE(@mfgDate::text, ''), COALESCE(@expDate::text, ''), COALESCE(@batchNo::text, ''), COALESCE(@shelfLife::text, ''),
+         COALESCE(@origin::text, ''), COALESCE(@warranty::text, ''), COALESCE(@modelName::text, ''), COALESCE(@modelNo::text, ''), COALESCE(@box::text, ''),
+         COALESCE(@cashbackPoints::numeric, 0), @gstRate::numeric, COALESCE(@variantName::text, ''), NOW())
        ON CONFLICT (sprid) DO UPDATE SET
          weight_kg = COALESCE(@w, commerza_product_meta.weight_kg),
          length_cm = COALESCE(@l, commerza_product_meta.length_cm),
          breadth_cm = COALESCE(@br, commerza_product_meta.breadth_cm),
          height_cm = COALESCE(@h, commerza_product_meta.height_cm),
-         manufacture_date = COALESCE(@mfgDate, commerza_product_meta.manufacture_date),
-         expiry_date = COALESCE(@expDate, commerza_product_meta.expiry_date),
-         batch_no = COALESCE(@batchNo, commerza_product_meta.batch_no),
-         shelf_life = COALESCE(@shelfLife, commerza_product_meta.shelf_life),
-         country_of_origin = COALESCE(@origin, commerza_product_meta.country_of_origin),
-         warranty_period = COALESCE(@warranty, commerza_product_meta.warranty_period),
-         model_name = COALESCE(@modelName, commerza_product_meta.model_name),
-         model_number = COALESCE(@modelNo, commerza_product_meta.model_number),
-         whats_in_box = COALESCE(@box, commerza_product_meta.whats_in_box),
+         manufacture_date = COALESCE(@mfgDate::text, commerza_product_meta.manufacture_date),
+         expiry_date = COALESCE(@expDate::text, commerza_product_meta.expiry_date),
+         batch_no = COALESCE(@batchNo::text, commerza_product_meta.batch_no),
+         shelf_life = COALESCE(@shelfLife::text, commerza_product_meta.shelf_life),
+         country_of_origin = COALESCE(@origin::text, commerza_product_meta.country_of_origin),
+         warranty_period = COALESCE(@warranty::text, commerza_product_meta.warranty_period),
+         model_name = COALESCE(@modelName::text, commerza_product_meta.model_name),
+         model_number = COALESCE(@modelNo::text, commerza_product_meta.model_number),
+         whats_in_box = COALESCE(@box::text, commerza_product_meta.whats_in_box),
+         variant_name = COALESCE(@variantName::text, commerza_product_meta.variant_name),
          hsn_code = COALESCE(@hsn, commerza_product_meta.hsn_code),
          gst_rate = COALESCE(@gstRate::numeric, commerza_product_meta.gst_rate),
          cashback_points = COALESCE(@cashbackPoints::numeric, commerza_product_meta.cashback_points),
@@ -4319,15 +4325,17 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
         h: b.heightCm !== undefined ? Number(b.heightCm) : 10,
         hsn: gst ? gst.hsn : null,
         gstRate: gst ? gst.rate : null,
-        mfgDate: b.manufactureDate ?? '',
-        expDate: b.expiryDate ?? '',
-        batchNo: b.batchNo ?? '',
-        shelfLife: b.shelfLife ?? '',
-        origin: b.countryOfOrigin ?? '',
-        warranty: b.warrantyPeriod ?? '',
-        modelName: b.modelName ?? '',
-        modelNo: b.modelNumber ?? '',
-        box: b.whatsInBox ?? '',
+        // Not sent (null) = keep what is saved; an empty text clears it. Edit Product does not send all of these.
+        mfgDate: b.manufactureDate ?? null,
+        expDate: b.expiryDate ?? null,
+        batchNo: b.batchNo ?? null,
+        shelfLife: b.shelfLife ?? null,
+        origin: b.countryOfOrigin ?? null,
+        warranty: b.warrantyPeriod ?? null,
+        modelName: b.modelName ?? null,
+        modelNo: b.modelNumber ?? null,
+        box: b.whatsInBox ?? null,
+        variantName: b.variantName == null ? null : String(b.variantName).trim(),
         cashbackPoints,
       }
     );
