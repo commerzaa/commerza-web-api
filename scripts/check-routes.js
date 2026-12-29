@@ -7,14 +7,17 @@
 const fs = require('fs');
 const path = require('path');
 
-const src = process.argv[2] || 'C:\Users\MY ASUS\cluster\ClusterOfferAPI\ClusterOfferAPI';
+const src = process.argv[2] || '';
 const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]);
 
-// 1) legacy routes
+// 1) legacy routes (optional — only runs if legacy C# Controllers path is provided and exists)
 const legacy = new Set();
-for (const f of walk(path.join(src, 'Controllers')).filter((x) => x.endsWith('.cs'))) {
-  const t = fs.readFileSync(f, 'utf8');
-  for (const m of t.matchAll(/^(?!\s*\/\/)\s*\[Route\("([^"]+)"\)\]/gm)) legacy.add(m[1].replace(/\{(\w+)\??(:[^}]*)?\}/g, ':$1').toLowerCase());
+const legacyControllersDir = src ? path.join(src, 'Controllers') : '';
+if (legacyControllersDir && fs.existsSync(legacyControllersDir)) {
+  for (const f of walk(legacyControllersDir).filter((x) => x.endsWith('.cs'))) {
+    const t = fs.readFileSync(f, 'utf8');
+    for (const m of t.matchAll(/^(?!\s*\/\/)\s*\[Route\("([^"]+)"\)\]/gm)) legacy.add(m[1].replace(/\{(\w+)\??(:[^}]*)?\}/g, ':$1').toLowerCase());
+  }
 }
 
 // 2) express routes

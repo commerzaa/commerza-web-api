@@ -26,4 +26,13 @@ router.all('/api/AutoPayout', schedulerKey, asyncHandler(async (req, res) => {
   return res.json({ Status: false, Message: 'Something went wrong' });
 }));
 
+// Daily binary pair settlement cron endpoint (protected by schedulerKey when SCHEDULER_KEY is set)
+router.all('/api/DailyPairSettlement', schedulerKey, asyncHandler(async (req, res) => {
+  const { runDailyPairSettlement } = require('../lib/binaryPairMatching');
+  const targetDate = req.body?.date || req.query?.date || null;
+  const targetRegno = req.body?.regno || req.query?.regno || null;
+  const result = await runDailyPairSettlement(targetDate, targetRegno, 'cron');
+  return res.json({ Status: true, Message: 'Success', data: result });
+}));
+
 module.exports = router;

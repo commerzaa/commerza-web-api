@@ -14,13 +14,48 @@ function ensureFcmColumns() {
     fcmColumnsReady = db.query(
       DB,
       `ALTER TABLE dbo.tbl_customerlogin ADD COLUMN IF NOT EXISTS fcm_token TEXT;
-       ALTER TABLE dbo.commerza_partner_staff ADD COLUMN IF NOT EXISTS fcm_token TEXT;`
+       ALTER TABLE dbo.commerza_partner_staff ADD COLUMN IF NOT EXISTS fcm_token TEXT;
+       CREATE TABLE IF NOT EXISTS dbo.commerza_customer_notifications (
+         id BIGSERIAL PRIMARY KEY,
+         customer_clid BIGINT NOT NULL,
+         type VARCHAR(40) NOT NULL DEFAULT 'general',
+         title TEXT NOT NULL,
+         body TEXT NOT NULL DEFAULT '',
+         data_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+         is_read BOOLEAN NOT NULL DEFAULT FALSE,
+         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       );
+       CREATE INDEX IF NOT EXISTS idx_customer_notifications_clid_created
+         ON dbo.commerza_customer_notifications (customer_clid, created_at DESC, id DESC);`
     ).catch((e) => {
       fcmColumnsReady = null;
       throw e;
     });
   }
   return fcmColumnsReady;
+}
+
+async function saveCustomerNotification(clid, title, body, data = {}) {
+  const id = Number(clid || 0);
+  if (!Number.isInteger(id) || id <= 0) return;
+  try {
+    await ensureFcmColumns();
+    const type = String(data?.type || 'general').slice(0, 40);
+    await db.exec(
+      DB,
+      `INSERT INTO dbo.commerza_customer_notifications (customer_clid, type, title, body, data_json)
+       VALUES (@clid, @type, @title, @body, @dataJson::jsonb)`,
+      {
+        clid: id,
+        type,
+        title: String(title || 'Commerzaa'),
+        body: String(body || ''),
+        dataJson: JSON.stringify(data || {}),
+      }
+    );
+  } catch (e) {
+    console.error('[fcm] saveCustomerNotification:', e.message);
+  }
 }
 
 function isConfigured() {
@@ -72,20 +107,26 @@ async function notifyCustomerOrderStatus(orderId, title, body, data = {}) {
     await ensureFcmColumns();
     const row = await db.queryOne(
       DB,
-      `SELECT o.order_number, o.fulfillment_status, c.fcm_token
+      `SELECT o.customer_clid, o.order_number, o.fulfillment_status, c.fcm_token
        FROM dbo.commerza_orders o
-       JOIN dbo.tbl_customerlogin c ON c.clid = o.customer_clid
-       WHERE o.id = @id AND COALESCE(c.fcm_token, '') <> ''
+       LEFT JOIN dbo.tbl_customerlogin c ON c.clid = o.customer_clid
+       WHERE o.id = @id
        LIMIT 1`,
       { id: Number(orderId) }
     );
-    if (!row?.fcm_token) return 0;
-    return sendToTokens([row.fcm_token], title, body, {
+    if (!row) return 0;
+    const payload = {
+      type: 'order',
       orderId: String(orderId),
       orderNumber: row.order_number || '',
       status: row.fulfillment_status || '',
       ...data,
-    });
+    };
+    if (Number(row.customer_clid || 0) > 0) {
+      await saveCustomerNotification(row.customer_clid, title, body, payload);
+    }
+    if (!row.fcm_token) return 0;
+    return sendToTokens([row.fcm_token], title, body, payload);
   } catch (e) {
     console.error('[fcm] notifyCustomerOrderStatus:', e.message);
     return 0;
@@ -97,6 +138,7 @@ async function notifyCustomerClid(clid, title, body, data = {}) {
   if (!Number.isInteger(id) || id <= 0) return 0;
   try {
     await ensureFcmColumns();
+    await saveCustomerNotification(id, title, body, data);
     const row = await db.queryOne(
       DB,
       `SELECT fcm_token FROM dbo.tbl_customerlogin
@@ -132,6 +174,7 @@ async function notifyRiderIds(riderIds, title, body, data = {}) {
 
 module.exports = {
   ensureFcmColumns,
+  saveCustomerNotification,
   isConfigured,
   sendToTokens,
   notifyCustomerOrderStatus,

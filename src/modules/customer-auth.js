@@ -1198,4 +1198,54 @@ router.post('/api/customer/fcm-token', customerAuth, asyncHandler(async (req, re
   return res.json({ status: 'true', message: 'FCM token saved.' });
 }));
 
+// List customer in-app notifications (cashback, order updates, etc.)
+router.get('/api/customer/notifications', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  if (!clid) return fail(res, 'Customer session required.');
+  const limit = Math.min(100, Math.max(1, Number(req.query?.limit || 40)));
+  const fcmPush = require('../lib/fcmPush');
+  await fcmPush.ensureFcmColumns();
+  const [rows, unreadCount] = await Promise.all([
+    db.query(
+      'shopping',
+      `SELECT id, type, title, body, data_json AS data, is_read AS "isRead", created_at AS "createdAt"
+       FROM dbo.commerza_customer_notifications
+       WHERE customer_clid = @clid
+       ORDER BY created_at DESC, id DESC
+       LIMIT @limit`,
+      { clid, limit }
+    ),
+    db.scalar(
+      'shopping',
+      `SELECT COUNT(*)::int FROM dbo.commerza_customer_notifications
+       WHERE customer_clid = @clid AND is_read = FALSE`,
+      { clid }
+    ),
+  ]);
+  return res.json({ status: 'true', unreadCount: Number(unreadCount || 0), data: rows });
+}));
+
+// Mark one or all customer notifications as read
+router.post('/api/customer/notifications/read', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  if (!clid) return fail(res, 'Customer session required.');
+  const id = Number(req.body?.id || 0);
+  const fcmPush = require('../lib/fcmPush');
+  await fcmPush.ensureFcmColumns();
+  if (id > 0) {
+    await db.exec(
+      'shopping',
+      `UPDATE dbo.commerza_customer_notifications SET is_read = TRUE WHERE id = @id AND customer_clid = @clid`,
+      { id, clid }
+    );
+  } else {
+    await db.exec(
+      'shopping',
+      `UPDATE dbo.commerza_customer_notifications SET is_read = TRUE WHERE customer_clid = @clid AND is_read = FALSE`,
+      { clid }
+    );
+  }
+  return res.json({ status: 'true', message: 'Notifications marked as read.' });
+}));
+
 module.exports = router;
