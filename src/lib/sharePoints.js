@@ -238,11 +238,19 @@ async function creditOrderCpSplit(hold) {
     ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE regno = @regno LIMIT 1', { regno: buyerRegno })
     : null;
   if (!buyerMember) {
-    await db.tx(DB, async (t) => creditCustomerWallet(t, {
+    const creditRes = await db.tx(DB, async (t) => creditCustomerWallet(t, {
       clid, loginid: String(clid), amount: split.selfNet,
       remark: `Order CP buyer share (50%) · order ${hold.order_id}`,
       trace: `${trace}-BUYER`,
     }));
+    if (!creditRes?.alreadyCredited && split.selfNet > 0) {
+      require('./fcmPush').notifyCustomerClid(
+        clid,
+        'Order Cashback Credited!',
+        `₹${split.selfNet.toFixed(2)} buyer cashback for order #${hold.order_id} has been added to your wallet.`,
+        { type: 'cashback', amount: String(split.selfNet), orderId: String(hold.order_id) }
+      );
+    }
   }
   const result = await applyAffiliateCashbackSplit({
     pmid: Number(hold.pmid),

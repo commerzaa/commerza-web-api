@@ -92,6 +92,26 @@ async function notifyCustomerOrderStatus(orderId, title, body, data = {}) {
   }
 }
 
+async function notifyCustomerClid(clid, title, body, data = {}) {
+  const id = Number(clid || 0);
+  if (!Number.isInteger(id) || id <= 0) return 0;
+  try {
+    await ensureFcmColumns();
+    const row = await db.queryOne(
+      DB,
+      `SELECT fcm_token FROM dbo.tbl_customerlogin
+       WHERE clid = @id AND COALESCE(fcm_token, '') <> ''
+       LIMIT 1`,
+      { id }
+    );
+    if (!row?.fcm_token) return 0;
+    return sendToTokens([row.fcm_token], title, body, data);
+  } catch (e) {
+    console.error('[fcm] notifyCustomerClid:', e.message);
+    return 0;
+  }
+}
+
 async function notifyRiderIds(riderIds, title, body, data = {}) {
   const ids = [...new Set((riderIds || []).map((id) => Number(id)).filter(Number.isInteger))];
   if (ids.length === 0) return 0;
@@ -115,5 +135,6 @@ module.exports = {
   isConfigured,
   sendToTokens,
   notifyCustomerOrderStatus,
+  notifyCustomerClid,
   notifyRiderIds,
 };

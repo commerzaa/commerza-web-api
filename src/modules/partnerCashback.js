@@ -609,6 +609,14 @@ router.post('/api/partner/cashback/transfer', ...guard, requireKycApproved, asyn
     startAtSelf: !cust && targetRegno > 0,
     fromLabel: cust ? (cust.loginid || cust.username) : (custLogin?.phone || custLogin?.loginid),
   });
+  if (custLogin && split.selfNet > 0) {
+    require('../lib/fcmPush').notifyCustomerClid(
+      Number(custLogin.clid),
+      'Cashback Credited!',
+      `₹${split.selfNet.toFixed(2)} cashback from ${shopRow?.companyname || `Shop #${pmid}`} has been added to your wallet.`,
+      { type: 'cashback', amount: String(split.selfNet), orderId: String(orderId) }
+    );
+  }
   res.json({
     status: 'true',
     message: `Transferred ${cpPoints} CP (Self Net: ₹${affRes.split.selfNet.toFixed(2)}, Direct Referral: ₹${affRes.split.directCreditedAmount.toFixed(2)}, Generation: ${affRes.levelsCredited.length} level(s), Admin Pool: ${affRes.split.adminPool.toFixed(2)}).`,
@@ -1312,6 +1320,15 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       topupBalance: totalTopupBal,
       incomeBalance: totalIncomeBal,
     });
+  }
+
+  if (!wasProcessing && isCustomerRequester && memberRegno <= 0 && customerClid > 0 && split.selfNet > 0) {
+    require('../lib/fcmPush').notifyCustomerClid(
+      customerClid,
+      'QR Cashback Approved!',
+      `₹${split.selfNet.toFixed(2)} cashback from ${shopName} has been added to your wallet.`,
+      { type: 'cashback', amount: String(split.selfNet), requestId: String(id) }
+    );
   }
 
   let affRes = {
