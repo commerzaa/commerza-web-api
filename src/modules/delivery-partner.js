@@ -15,6 +15,8 @@ const orderSms = require('../lib/orderSms');
 const orderEmails = require('../lib/orderEmails');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 const fcmPush = require('../lib/fcmPush');
+const riderLedger = require('../lib/riderLedger');
+const { calculateCompletedOrderEarnings } = require('../lib/riderEarningsCalculator');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -977,13 +979,52 @@ router.get('/api/delivery/earnings', ...guard, asyncHandler(async (req, res) => 
     };
   });
 
+  const balances = await riderLedger.getRiderBalances(uid).catch(() => null);
+  const ledgerOrders = await db.query(
+    DB,
+    `SELECT assignment_id, order_number, delivery_type, base_paise, extra_delivery_paise, pickup_travel_paise,
+            waiting_paise, extra_stops_paise, incentive_paise, return_paise, tip_paise, final_paise,
+            assignment_state, earnings_status, created_at
+     FROM dbo.rider_order_earnings
+     WHERE rider_id = @uid
+     ORDER BY id DESC LIMIT 40`,
+    { uid }
+  ).catch(() => []);
+
   res.json({
     status: 'true',
     data: {
       todayEarnings: Number(stats?.today_earnings || 0),
       weeklyEarnings: Number(stats?.weekly_earnings || 0),
       monthlyEarnings: Number(stats?.monthly_earnings || 0),
-      availableWalletBalance: Number(Math.max(0, totalEarnings - totalWithdrawn).toFixed(2)),
+      availableWalletBalance: balances
+        ? Number((balances.availablePaise / 100).toFixed(2))
+        : Number(Math.max(0, totalEarnings - totalWithdrawn).toFixed(2)),
+      ledgerAvailableBalance: balances ? Number((balances.availablePaise / 100).toFixed(2)) : 0,
+      reservedBalance: balances ? Number((balances.reservedPaise / 100).toFixed(2)) : 0,
+      pendingVerificationBalance: balances ? Number((balances.pendingVerificationPaise / 100).toFixed(2)) : 0,
+      heldBalance: balances ? Number((balances.heldPaise / 100).toFixed(2)) : 0,
+      codOutstanding: balances ? Number((balances.codOutstandingPaise / 100).toFixed(2)) : Number(Math.max(0, totalCodCollected - totalCodDeposited).toFixed(2)),
+      codThreshold: balances ? Number((balances.codThresholdPaise / 100).toFixed(2)) : 5000,
+      codBlocked: Boolean(balances?.codBlocked),
+      minWithdrawal: balances ? Number((balances.minWithdrawalPaise / 100).toFixed(2)) : 100,
+      earningsBreakdown: ledgerOrders.map((e) => ({
+        assignmentId: Number(e.assignment_id),
+        orderNumber: e.order_number,
+        deliveryType: e.delivery_type,
+        baseAmount: Number(e.base_paise) / 100,
+        extraDeliveryAmount: Number(e.extra_delivery_paise) / 100,
+        pickupTravelAmount: Number(e.pickup_travel_paise) / 100,
+        waitingAmount: Number(e.waiting_paise) / 100,
+        extraStopsAmount: Number(e.extra_stops_paise) / 100,
+        incentiveAmount: Number(e.incentive_paise) / 100,
+        returnAmount: Number(e.return_paise) / 100,
+        tipAmount: Number(e.tip_paise) / 100,
+        finalAmount: Number(e.final_paise) / 100,
+        state: e.assignment_state,
+        status: e.earnings_status,
+        createdAt: e.created_at,
+      })),
       codEarnings: Number(stats?.cod_earnings || 0),
       prepaidEarnings: Number(stats?.prepaid_earnings || 0),
       totalCodCollected,
@@ -1047,6 +1088,16 @@ router.post('/api/delivery/wallet/deposit-cash', ...guard, asyncHandler(async (r
      RETURNING *`,
     { uid, pmid, amount, hubName, receiverName, receiptNumber }
   );
+
+  await riderLedger.recordCodEvent({
+    riderId: uid,
+    collectingEntityId: pmid,
+    eventType: 'REMITTED',
+    signedPaise: -Math.round(amount * 100),
+    receiptRef: receiptNumber,
+    verifiedBy: receiverName,
+    status: 'Verified',
+  }).catch(() => {});
 
   res.status(201).json({
     status: 'true',
@@ -1722,6 +1773,36 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
     orderEmails.notifyOrderStatus(s.id, 'delivered');
     emitShopOrderEvent(s.pmid, 'order_updated', { id: s.id, parentOrderNumber: parentNo, fulfillmentStatus: 'delivered' });
   }
+  const orderDetails = await db.queryOne(
+    DB,
+    'SELECT total_amount, COALESCE(delivery_distance_km, 2) AS dist_km FROM dbo.commerza_orders WHERE id = @id',
+    { id }
+  ).catch(() => null);
+  const deliveryDistM = Number(req.body?.deliveryDistanceM) || Math.round(Number(orderDetails?.dist_km || 2) * 1000);
+  await riderLedger.finalizeOrderEarning({
+    assignmentId: id,
+    orderId: id,
+    orderNumber: parentNo,
+    riderId: Number(req.user.uid),
+    outcome: 'DELIVERED',
+    deliveryDistanceM,
+    pickupDistanceM: Number(req.body?.pickupDistanceM || 0),
+    waitingSec: Number(req.body?.waitingSec || 0),
+    stopsCount: updatedSiblings.length || 1,
+    tipPaise: Math.round(Number(req.body?.tipAmount || 0) * 100),
+  }).catch(() => {});
+  if (isCodCollected) {
+    await riderLedger.recordCodEvent({
+      riderId: Number(req.user.uid),
+      collectingEntityId: Number(existing.pmid || 1),
+      orderId: id,
+      orderNumber: parentNo,
+      eventType: 'COLLECTED',
+      signedPaise: Math.round(Number(orderDetails?.total_amount || 0) * 100),
+      receiptRef: `ORD-${id}`,
+      status: 'Verified',
+    }).catch(() => {});
+  }
   fcmPush.notifyCustomerOrderStatus(
     id,
     `Order #${parentNo} Delivered!`,
@@ -1961,6 +2042,160 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
         : null,
     },
   });
+}));
+
+// ---- ZZOON Spec Endpoints: Offer Estimate, Ledger, COD, Withdrawals, Assignment Events ----
+router.get('/api/riders/me/offers/:id/earnings', ...guard, asyncHandler(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const order = await db.queryOne(
+    DB,
+    'SELECT id, order_number, COALESCE(delivery_distance_km, 2) AS dist_km FROM dbo.commerza_orders WHERE id = @id',
+    { id }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Offer order not found' });
+  const cfg = await riderLedger.resolveActiveConfig({ deliveryType: String(req.query.deliveryType || 'normal') });
+  const deliveryDistanceM = Number(req.query.deliveryDistanceM) || Math.round(Number(order.dist_km || 2) * 1000);
+  const pickupDistanceM = Number(req.query.pickupDistanceM || 0);
+  const stopsCount = Math.max(1, Number(req.query.stopsCount || 1));
+  const est = calculateCompletedOrderEarnings({ deliveryDistanceM, pickupDistanceM, stopsCount, config: cfg });
+  res.json({
+    status: 'true',
+    currency: 'INR',
+    configVersion: Number(cfg.version || 1),
+    calculationId: `EST-${id}-${Date.now()}`,
+    components: {
+      basePaise: est.basePaise,
+      extraDeliveryPaise: est.extraDeliveryPaise,
+      pickupTravelPaise: est.pickupTravelPaise,
+      extraStopsPaise: est.extraStopsPaise,
+      estimatedFinalPaise: est.finalPaise,
+    },
+  });
+}));
+
+router.post('/api/assignments/:id/events', ...guard, asyncHandler(async (req, res) => {
+  const assignmentId = parseInt(req.params.id, 10);
+  const uid = Number(req.user.uid);
+  const event = String(req.body?.event || '').trim().toUpperCase();
+  const idempotencyKey = String(req.body?.idempotencyKey || `${assignmentId}-${event}`).trim();
+  const existing = await db.queryOne(
+    DB,
+    'SELECT assignment_state FROM dbo.rider_order_earnings WHERE assignment_id = @aid AND rider_id = @uid',
+    { aid: assignmentId, uid }
+  );
+  const currentState = existing?.assignment_state || 'OFFERED';
+  const allowed = riderLedger.ALLOWED_ASSIGNMENT_TRANSITIONS[currentState];
+  if (allowed && !allowed.has(event) && currentState !== event) {
+    return res.status(409).json({ status: 'false', message: `Illegal state transition: ${currentState} -> ${event}` });
+  }
+  if (event === 'ACCEPTED') {
+    const snap = await riderLedger.snapshotOrderQuote({
+      assignmentId,
+      orderId: assignmentId,
+      orderNumber: String(req.body?.orderNumber || ''),
+      riderId: uid,
+      deliveryType: String(req.body?.deliveryType || 'normal'),
+      pickupDistanceM: Number(req.body?.pickupDistanceM || 0),
+      deliveryDistanceM: Number(req.body?.deliveryDistanceM || 2000),
+      stopsCount: Number(req.body?.stopsCount || 1),
+    });
+    return res.json({ status: 'true', idempotencyKey, data: snap });
+  }
+  if (['DELIVERED', 'CANCELLED', 'RETURNED'].includes(event)) {
+    const finalized = await riderLedger.finalizeOrderEarning({
+      assignmentId,
+      orderId: assignmentId,
+      orderNumber: String(req.body?.orderNumber || ''),
+      riderId: uid,
+      outcome: event,
+      stage: String(req.body?.stage || 'AFTER_PICKUP_CUSTOMER_UNAVAILABLE'),
+      deliveryDistanceM: Number(req.body?.deliveryDistanceM || 0),
+      pickupDistanceM: Number(req.body?.pickupDistanceM || 0),
+      waitingSec: Number(req.body?.waitingSec || 0),
+      stopsCount: Number(req.body?.stopsCount || 1),
+      returnDistanceM: Number(req.body?.returnDistanceM || 0),
+      tipPaise: Number(req.body?.tipPaise || 0),
+      incentivePaise: Number(req.body?.incentivePaise || 0),
+      returnRequired: Boolean(req.body?.returnRequired),
+      justified: req.body?.justified !== false,
+    });
+    return res.json({ status: 'true', idempotencyKey, data: finalized });
+  }
+  await db.exec(
+    DB,
+    'UPDATE dbo.rider_order_earnings SET assignment_state = @st, updated_at = NOW() WHERE assignment_id = @aid AND rider_id = @uid',
+    { st: event, aid: assignmentId, uid }
+  );
+  res.json({ status: 'true', idempotencyKey, state: event });
+}));
+
+router.get('/api/riders/me/earnings', ...guard, asyncHandler(async (req, res) => {
+  const uid = Number(req.user.uid);
+  const [balances, ledger] = await Promise.all([
+    riderLedger.getRiderBalances(uid),
+    db.query(
+      DB,
+      'SELECT * FROM dbo.rider_earnings_ledger WHERE rider_id = @uid ORDER BY id DESC LIMIT 100',
+      { uid }
+    ),
+  ]);
+  res.json({ status: 'true', balances, ledger });
+}));
+
+router.get('/api/riders/me/cod', ...guard, asyncHandler(async (req, res) => {
+  const uid = Number(req.user.uid);
+  const [balances, entries] = await Promise.all([
+    riderLedger.getRiderBalances(uid),
+    db.query(DB, 'SELECT * FROM dbo.rider_cod_ledger WHERE rider_id = @uid ORDER BY id DESC LIMIT 100', { uid }),
+  ]);
+  res.json({
+    status: 'true',
+    codOutstandingPaise: balances.codOutstandingPaise,
+    codThresholdPaise: balances.codThresholdPaise,
+    codBlocked: balances.codBlocked,
+    entries,
+  });
+}));
+
+router.post('/api/riders/me/cod-remittances', ...guard, asyncHandler(async (req, res) => {
+  const uid = Number(req.user.uid);
+  const amountPaise = Math.round(Number(req.body?.amount || 0) * 100);
+  if (amountPaise <= 0) return res.status(400).json({ status: 'false', message: 'Valid remittance amount is required' });
+  const row = await riderLedger.recordCodEvent({
+    riderId: uid,
+    collectingEntityId: Number(req.user.pmid || 1),
+    eventType: 'REMITTED',
+    signedPaise: -amountPaise,
+    receiptRef: String(req.body?.receiptRef || `REM-${Date.now()}`),
+    status: 'Pending',
+  });
+  res.status(201).json({ status: 'true', data: row });
+}));
+
+router.post('/api/riders/me/withdrawals', ...guard, asyncHandler(async (req, res) => {
+  const uid = Number(req.user.uid);
+  const amountPaise = Math.round(Number(req.body?.amount || 0) * 100);
+  const codOffsetPaise = Math.round(Number(req.body?.codOffsetAmount || 0) * 100);
+  const requestKey = String(req.body?.requestKey || `WD-${uid}-${Date.now()}`).trim();
+  const result = await riderLedger.requestSettlement({
+    riderId: uid,
+    amountPaise,
+    codOffsetPaise,
+    requestKey,
+    beneficiarySnapshot: req.body?.beneficiary || {},
+  });
+  if (!result.ok) return res.status(400).json({ status: 'false', message: result.message });
+  res.status(201).json({ status: 'true', repeated: Boolean(result.repeated), settlement: result.settlement });
+}));
+
+router.get('/api/riders/me/settlements', ...guard, asyncHandler(async (req, res) => {
+  const uid = Number(req.user.uid);
+  const rows = await db.query(
+    DB,
+    'SELECT * FROM dbo.rider_settlements WHERE rider_id = @uid ORDER BY id DESC LIMIT 50',
+    { uid }
+  );
+  res.json({ status: 'true', settlements: rows });
 }));
 
 module.exports = router;

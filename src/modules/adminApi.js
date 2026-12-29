@@ -6027,4 +6027,171 @@ router.get('/api/admin/affiliate-shares', ...guard, asyncHandler(async (req, res
   });
 }));
 
+// ---- ZZOON Rider Payment & Settlement Admin Routes ----------------------------------------
+const riderLedger = require('../lib/riderLedger');
+
+router.get('/api/admin/rider-rates', ...guard, asyncHandler(async (_req, res) => {
+  const rates = await db.query(DB, 'SELECT * FROM dbo.rider_payment_config ORDER BY id DESC LIMIT 100');
+  res.json({ status: 'true', rates });
+}));
+
+router.post('/api/admin/rider-rates', ...guard, asyncHandler(async (req, res) => {
+  const b = req.body || {};
+  const actor = String(req.user?.email || req.user?.id || 'admin');
+  const scopeType = String(b.scopeType || 'global');
+  const scopeId = String(b.scopeId || 'default');
+  const deliveryType = String(b.deliveryType || 'normal');
+  const riderCategory = String(b.riderCategory || 'company_managed');
+
+  const row = await db.tx(DB, async (t) => {
+    await t.exec(
+      `UPDATE dbo.rider_payment_config
+          SET approval_status = 'Retired', updated_at = NOW()
+        WHERE scope_type = @st AND scope_id = @si
+          AND delivery_type = @dt AND rider_category = @rc
+          AND approval_status IN ('Active', 'Approved')`,
+      { st: scopeType, si: scopeId, dt: deliveryType, rc: riderCategory }
+    );
+    return t.queryOne(
+      `INSERT INTO dbo.rider_payment_config
+         (version, scope_type, scope_id, payer_type, payer_id, delivery_type, rider_category,
+          base_pay_paise, base_distance_m, extra_km_rate_paise, pickup_free_distance_m, pickup_km_rate_paise,
+          free_waiting_sec, waiting_rate_per_min_paise, max_waiting_pay_paise, extra_stop_rate_paise,
+          return_km_rate_paise, cancellation_arrived_paise, min_withdrawal_paise, max_open_cod_paise,
+          settlement_frequency, effective_from, effective_to, approval_status, created_by, approved_by, approved_at, reason)
+       VALUES
+         (@version, @scopeType, @scopeId, @payerType, @payerId, @deliveryType, @riderCategory,
+          @basePay, @baseDist, @extraKm, @pickupFree, @pickupKm,
+          @freeWait, @waitRate, @maxWait, @extraStop,
+          @returnKm, @cancelArr, @minWd, @maxCod,
+          @freq, COALESCE(@effFrom::timestamptz, NOW()), @effTo::timestamptz, 'Active', @createdBy, @createdBy, NOW(), @reason)
+       RETURNING *`,
+      {
+        version: Number(b.version || 1),
+        scopeType,
+        scopeId,
+        payerType: String(b.payerType || 'zzoon'),
+        payerId: Number(b.payerId || 0),
+        deliveryType,
+        riderCategory,
+        basePay: Math.round(Number(b.basePay || 25) * 100),
+        baseDist: Math.round(Number(b.baseDistanceKm || 2) * 1000),
+        extraKm: Math.round(Number(b.extraKmRate || 7) * 100),
+        pickupFree: Math.round(Number(b.pickupFreeKm || 2) * 1000),
+        pickupKm: Math.round(Number(b.pickupKmRate || 5) * 100),
+        freeWait: Math.round(Number(b.freeWaitingMin || 10) * 60),
+        waitRate: Math.round(Number(b.waitingRatePerMin || 1) * 100),
+        maxWait: Math.round(Number(b.maxWaitingPay || 30) * 100),
+        extraStop: Math.round(Number(b.extraStopRate || 15) * 100),
+        returnKm: Math.round(Number(b.returnKmRate || 5) * 100),
+        cancelArr: Math.round(Number(b.cancellationArrived || 15) * 100),
+        minWd: Math.round(Number(b.minWithdrawal || 100) * 100),
+        maxCod: Math.round(Number(b.maxOpenCod || 5000) * 100),
+        freq: String(b.settlementFrequency || 'daily'),
+        effFrom: b.effectiveFrom || null,
+        effTo: b.effectiveTo || null,
+        createdBy: actor,
+        reason: String(b.reason || ''),
+      }
+    );
+  });
+  await riderLedger.logAudit({ actorId: actor, actorRole: req.user?.role, action: 'SAVE_AND_ACTIVATE_RATE', entityType: 'rider_payment_config', entityId: row.id, afterJson: row });
+  res.status(201).json({ status: 'true', rate: row });
+}));
+
+router.post('/api/admin/rider-rates/:id/approve', ...guard, asyncHandler(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const actor = String(req.user?.email || req.user?.id || 'admin');
+  const existing = await db.queryOne(DB, 'SELECT * FROM dbo.rider_payment_config WHERE id = @id', { id });
+  if (!existing) return res.status(404).json({ status: 'false', message: 'Rate config not found' });
+  // Retire overlapping equal-priority active configs before activating this one
+  await db.tx(DB, async (t) => {
+    await t.exec(
+      `UPDATE dbo.rider_payment_config
+          SET approval_status = 'Retired', updated_at = NOW()
+        WHERE id <> @id
+          AND scope_type = @st AND scope_id = @si
+          AND delivery_type = @dt AND rider_category = @rc
+          AND approval_status IN ('Active', 'Approved')`,
+      { id, st: existing.scope_type, si: existing.scope_id, dt: existing.delivery_type, rc: existing.rider_category }
+    );
+    await t.exec(
+      `UPDATE dbo.rider_payment_config
+          SET approval_status = 'Active', approved_by = @ab, approved_at = NOW(), updated_at = NOW()
+        WHERE id = @id`,
+      { id, ab: actor }
+    );
+  });
+  await riderLedger.logAudit({ actorId: actor, actorRole: req.user?.role, action: 'APPROVE_RATE', entityType: 'rider_payment_config', entityId: id, beforeJson: existing });
+  res.json({ status: 'true', message: 'Rate configuration approved and activated.' });
+}));
+
+router.get('/api/admin/rider-settlements', ...guard, asyncHandler(async (req, res) => {
+  const state = String(req.query.state || 'all').trim().toUpperCase();
+  const where = state && state !== 'ALL' ? 'WHERE s.state = @state' : '';
+  const rows = await db.query(
+    DB,
+    `SELECT s.*, st.full_name AS rider_name, st.phone AS rider_phone
+       FROM dbo.rider_settlements s
+       LEFT JOIN dbo.commerza_partner_staff st ON st.id = s.rider_id
+       ${where}
+       ORDER BY s.id DESC LIMIT 200`,
+    { state }
+  );
+  res.json({ status: 'true', settlements: rows });
+}));
+
+router.post('/api/admin/rider-settlements/:id/approve', ...guard, asyncHandler(async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const action = String(req.body?.action || 'approve').toLowerCase();
+  const actor = String(req.user?.email || req.user?.id || 'finance');
+  const result = await riderLedger.approveOrRejectSettlement({
+    settlementId: id,
+    action: action === 'reject' ? 'reject' : 'approve',
+    approverId: actor,
+    utrNumber: String(req.body?.utrNumber || '').trim(),
+    failureReason: String(req.body?.failureReason || '').trim(),
+  });
+  if (!result.ok) return res.status(result.code || 400).json({ status: 'false', message: result.message });
+  await riderLedger.logAudit({ actorId: actor, actorRole: req.user?.role, action: `SETTLEMENT_${action.toUpperCase()}`, entityType: 'rider_settlements', entityId: id, afterJson: result.settlement });
+  res.json({ status: 'true', settlement: result.settlement });
+}));
+
+router.get('/api/admin/rider-reports', ...guard, asyncHandler(async (_req, res) => {
+  const [earningsSummary, codSummary, recentEarnings, codPending] = await Promise.all([
+    db.queryOne(
+      DB,
+      `SELECT
+         COUNT(*)::int AS total_orders,
+         COALESCE(SUM(final_paise), 0)::bigint AS total_rider_earnings_paise,
+         COALESCE(SUM(waiting_paise), 0)::bigint AS total_waiting_paise,
+         COALESCE(SUM(incentive_paise), 0)::bigint AS total_incentive_paise
+       FROM dbo.rider_order_earnings`
+    ),
+    db.queryOne(
+      DB,
+      `SELECT
+         COALESCE(SUM(CASE WHEN signed_paise > 0 THEN signed_paise ELSE 0 END), 0)::bigint AS total_cod_collected_paise,
+         COALESCE(SUM(CASE WHEN signed_paise < 0 THEN -signed_paise ELSE 0 END), 0)::bigint AS total_cod_remitted_paise,
+         COALESCE(SUM(signed_paise), 0)::bigint AS total_cod_outstanding_paise
+       FROM dbo.rider_cod_ledger WHERE status = 'Verified'`
+    ),
+    db.query(
+      DB,
+      `SELECT e.*, st.full_name AS rider_name, st.phone AS rider_phone
+         FROM dbo.rider_order_earnings e
+         LEFT JOIN dbo.commerza_partner_staff st ON st.id = e.rider_id
+         ORDER BY e.id DESC LIMIT 100`
+    ),
+    db.query(
+      DB,
+      `SELECT c.*, st.full_name AS rider_name
+         FROM dbo.rider_cod_ledger c
+         LEFT JOIN dbo.commerza_partner_staff st ON st.id = c.rider_id
+         ORDER BY c.id DESC LIMIT 100`
+    ),
+  ]);
+  res.json({ status: 'true', earningsSummary, codSummary, recentEarnings, codLedger: codPending });
+}));
+
 module.exports = router;
