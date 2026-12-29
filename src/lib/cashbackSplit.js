@@ -14,6 +14,7 @@
  *     - 10% Base Admin Pool (+ any unallocated Direct Referral & unused Generation Pool)
  */
 const db = require('../db');
+const { hasActivePaidPackage } = require('./memberAccount');
 
 const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
@@ -222,28 +223,28 @@ async function applyAffiliateCashbackSplit(opts) {
       if (already) {
         processId = Number(await tAff.scalar('SELECT processid FROM dbo.money_statements WHERE traceno = @trace ORDER BY processid DESC LIMIT 1', { trace }) || 0);
       } else {
-      const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
-        regno: selfMember.regno,
-        loginid: selfMember.loginid,
-        gross: split.selfGross,
-        adminCharge: split.adminCharge,
-        tds: split.tdsAmount,
-        net: split.selfNet,
-      });
-      processId = await insertMoneyStatement(tAff, {
-        regno: selfMember.regno,
-        crAmount: split.selfNet,
-        adminCharge: split.adminCharge,
-        tds: split.tdsAmount,
-        oldBal,
-        balance: newBal,
-        remarks: deductCharges
-          ? `Merchant Cashback (${opts.shopName || 'Shop'}) · Order ${orderNo} · 50% Self (${split.selfGross} minus 5% Admin & 5% TDS)`
-          : `Cashback Recipient Share 50% (${opts.shopName || 'Shop'}) · From ${opts.fromLabel || 'member'} · ${orderNo}`,
-        refNo: trace || orderNo,
-        typeId: opts.counterpartyRegno,
-        transactionType: opts.transactionType,
-      });
+        const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
+          regno: selfMember.regno,
+          loginid: selfMember.loginid,
+          gross: split.selfGross,
+          adminCharge: split.adminCharge,
+          tds: split.tdsAmount,
+          net: split.selfNet,
+        });
+        processId = await insertMoneyStatement(tAff, {
+          regno: selfMember.regno,
+          crAmount: split.selfNet,
+          adminCharge: split.adminCharge,
+          tds: split.tdsAmount,
+          oldBal,
+          balance: newBal,
+          remarks: deductCharges
+            ? `Merchant Cashback (${opts.shopName || 'Shop'}) · Order ${orderNo} · 50% Self (${split.selfGross} minus 5% Admin & 5% TDS)`
+            : `Cashback Recipient Share 50% (${opts.shopName || 'Shop'}) · From ${opts.fromLabel || 'member'} · ${orderNo}`,
+          refNo: trace || orderNo,
+          typeId: opts.counterpartyRegno,
+          transactionType: opts.transactionType,
+        });
       }
     }
 
@@ -261,76 +262,81 @@ async function applyAffiliateCashbackSplit(opts) {
       opts.fromLabel || selfMember?.loginid || selfMember?.username || directReferrer?.loginid || `M${selfRegno}`
     );
 
-    // 20% Direct Referral Payout (minus 5% Admin Charge & 5% TDS)
-    if (directReferrer && directReferrer.status !== false && split.directNet > 0) {
+    // 20% Direct Referral Payout (minus 5% Admin Charge & 5% TDS; requires active paid package)
+    const directPkg = directReferrer && directReferrer.status !== false
+      ? await hasActivePaidPackage(directReferrer.regno)
+      : { eligible: false };
+    if (directReferrer && directReferrer.status !== false && directPkg.eligible && split.directNet > 0) {
       const dRegno = Number(directReferrer.regno);
       const directTrace = opts.idempotencyPrefix ? `${opts.idempotencyPrefix}-DR` : '';
       const directAlready = directTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: directTrace });
       if (directAlready) {
         unallocatedDirectToAdmin = 0;
-        directCredited = { regno: dRegno, loginid: directReferrer.loginid, gross: split.directGross,
-          adminCharge: split.directAdminCharge, tds: split.directTdsAmount, net: split.directNet };
+        directCredited = {
+          regno: dRegno, loginid: directReferrer.loginid, gross: split.directGross,
+          adminCharge: split.directAdminCharge, tds: split.directTdsAmount, net: split.directNet
+        };
       } else {
-      const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
-        regno: dRegno,
-        loginid: directReferrer.loginid,
-        gross: split.directGross,
-        adminCharge: split.directAdminCharge,
-        tds: split.directTdsAmount,
-        net: split.directNet,
-        extraColumn: 'directincome',
-      });
-      await tAff.exec(
-        'UPDATE dbo.member_performance SET referralincome = COALESCE(referralincome, 0) + @net WHERE regno = @r',
-        { r: dRegno, net: split.directNet }
-      );
+        const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
+          regno: dRegno,
+          loginid: directReferrer.loginid,
+          gross: split.directGross,
+          adminCharge: split.directAdminCharge,
+          tds: split.directTdsAmount,
+          net: split.directNet,
+          extraColumn: 'directincome',
+        });
+        await tAff.exec(
+          'UPDATE dbo.member_performance SET referralincome = COALESCE(referralincome, 0) + @net WHERE regno = @r',
+          { r: dRegno, net: split.directNet }
+        );
 
-      const dirRemark = `Direct Referral 20% (${opts.shopName || 'Shop'}) · From ${fromLoginId} · Order ${orderNo}`;
-      await insertMoneyStatement(tAff, {
-        regno: dRegno,
-        crAmount: split.directNet,
-        adminCharge: split.directAdminCharge,
-        tds: split.directTdsAmount,
-        oldBal,
-        balance: newBal,
-        remarks: dirRemark,
-        refNo: directTrace || `${orderNo}-DR`,
-        typeId: opts.counterpartyRegno,
-        transactionType: opts.transactionType,
-      });
+        const dirRemark = `Direct Referral 20% (${opts.shopName || 'Shop'}) · From ${fromLoginId} · Order ${orderNo}`;
+        await insertMoneyStatement(tAff, {
+          regno: dRegno,
+          crAmount: split.directNet,
+          adminCharge: split.directAdminCharge,
+          tds: split.directTdsAmount,
+          oldBal,
+          balance: newBal,
+          remarks: dirRemark,
+          refNo: directTrace || `${orderNo}-DR`,
+          typeId: opts.counterpartyRegno,
+          transactionType: opts.transactionType,
+        });
 
-      await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('directincomes.diid'))");
-      const nextDi = await tAff.queryOne('SELECT COALESCE(MAX(diid), 0) + 1 AS id FROM dbo.directincomes');
-      await tAff.exec(
-        `INSERT INTO dbo.directincomes
+        await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('directincomes.diid'))");
+        const nextDi = await tAff.queryOne('SELECT COALESCE(MAX(diid), 0) + 1 AS id FROM dbo.directincomes');
+        await tAff.exec(
+          `INSERT INTO dbo.directincomes
            (diid, opid, fromid, toid, amount, income, level, type, date, remark, payid, status, active, isskip,
             kit_price, comm_per, tds_amt, tds_per, admin_amt, admin_per, member_active, incometype)
          VALUES
            (@diid, @opid, @fromid, @toid, @gross, @net, 1, 'Cashback Direct Referral', NOW(), @remark, 0, true, true, false,
             @totalCp, 20, @tds, 5, @adm, 5, 1, 2)`,
-        {
-          diid: Number(nextDi?.id || 1),
-          opid: orderNo.slice(0, 30),
-          fromid: fromLoginId.slice(0, 30),
-          toid: String(directReferrer.loginid || '').slice(0, 30),
-          gross: split.directGross,
-          net: split.directNet,
-          remark: `${opts.shopName || 'Shop'} | ${orderNo}`.slice(0, 75),
-          totalCp: split.totalCp,
-          tds: split.directTdsAmount,
-          adm: split.directAdminCharge,
-        }
-      );
+          {
+            diid: Number(nextDi?.id || 1),
+            opid: orderNo.slice(0, 30),
+            fromid: fromLoginId.slice(0, 30),
+            toid: String(directReferrer.loginid || '').slice(0, 30),
+            gross: split.directGross,
+            net: split.directNet,
+            remark: `${opts.shopName || 'Shop'} | ${orderNo}`.slice(0, 75),
+            totalCp: split.totalCp,
+            tds: split.directTdsAmount,
+            adm: split.directAdminCharge,
+          }
+        );
 
-      unallocatedDirectToAdmin = 0;
-      directCredited = {
-        regno: dRegno,
-        loginid: directReferrer.loginid,
-        gross: split.directGross,
-        adminCharge: split.directAdminCharge,
-        tds: split.directTdsAmount,
-        net: split.directNet,
-      };
+        unallocatedDirectToAdmin = 0;
+        directCredited = {
+          regno: dRegno,
+          loginid: directReferrer.loginid,
+          gross: split.directGross,
+          adminCharge: split.directAdminCharge,
+          tds: split.directTdsAmount,
+          net: split.directNet,
+        };
       }
     }
 
@@ -346,6 +352,12 @@ async function applyAffiliateCashbackSplit(opts) {
         if (visited.has(uRegno)) break;
         visited.add(uRegno);
 
+        const levelPkg = current.status !== false ? await hasActivePaidPackage(uRegno) : { eligible: false };
+        if (!levelPkg.eligible) {
+          current = await findUplineSponsor(tAff, current);
+          continue;
+        }
+
         const remainingGeneration = round2(Math.max(0, split.generationPool - allocatedGenGross));
         const levelGross = Math.min(round2(split.totalCp * 0.02), remainingGeneration);
         const lvl = deductCharges ? deductAdminAndTds(levelGross) : grossPayout(levelGross);
@@ -354,8 +366,10 @@ async function applyAffiliateCashbackSplit(opts) {
           const levelAlready = levelTrace && await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @trace LIMIT 1', { trace: levelTrace });
           if (levelAlready) {
             allocatedGenGross = round2(allocatedGenGross + lvl.gross);
-            levelsCredited.push({ level, regno: uRegno, loginid: current.loginid, gross: lvl.gross,
-              adminCharge: lvl.adminCharge, tds: lvl.tdsAmount, net: lvl.net });
+            levelsCredited.push({
+              level, regno: uRegno, loginid: current.loginid, gross: lvl.gross,
+              adminCharge: lvl.adminCharge, tds: lvl.tdsAmount, net: lvl.net
+            });
             current = await findUplineSponsor(tAff, current);
             continue;
           }
