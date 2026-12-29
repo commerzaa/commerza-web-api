@@ -7,6 +7,11 @@
  *   GET /api/partner/bulk-commissions   this shop's own entries, ?level=&status=earned|reversed&search=&page=&limit=
  *                                       -> commissions, summary { total, orders, walletBalance (of the member's
  *                                          income wallet), levels: [{ level, amount, orders }] }, pagination
+ * Member (member token)
+ *   GET /api/member/sales-income        Sales Income: what admin paid the member's own shops for their bulk products,
+ *                                       ?status=paid|pending&page=&limit=
+ *                                       -> summary { paid, paidOrders, pending, pendingOrders }, orders [...], pagination
+ *                                       View only: the money was sent outside this system, so it is not a balance to withdraw.
  * Admin (backoffice token)
  *   GET /api/admin/bulk-commissions     all entries, same filters and &to=merchant|commerzaa
  *                                       -> commissions, summary { total, merchants, commerzaa, orders,
@@ -29,6 +34,7 @@ const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { text, posId } = require('../lib/bulkListings');
 const { LEVELS, STEPS, STEP_SQL, TOTAL_COMMISSION_SQL, EARNING_PACKAGE_SQL, lockSettlement, viewCommission, setCommission, reverseCommission, memberBalance } = require('../lib/bulkCommission');
+const { findMemberByRegno, memberShops } = require('../lib/memberAccount');
 const { effectiveAreaSql, areaLabel } = require('../lib/packageArea');
 const { zonesOf, districtName, sameName } = require('../lib/locationDirectory');
 const { taluksOfPincodes } = require('../lib/bulkDeliveryArea');
@@ -362,6 +368,54 @@ const SETTLEMENTS = `(
   LEFT JOIN portal_master tpm ON tpm.pmid = o.pmid
   LEFT JOIN portal_master cpm ON cpm.pmid = o.customer_pmid
   WHERE o.source = 'listing' AND o.status <> 'cancelled') s`;
+
+router.get('/api/member/sales-income', auth, requireType('member'), withSchema, asyncHandler(async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query, 20, 100);
+  const member = await findMemberByRegno(req.user.plid);
+  if (!member) return res.status(404).json({ status: 'false', message: 'Member account not found.' });
+  const ids = [...new Set((await memberShops(member)).map((s) => Number(s.pmid)).filter((n) => n > 0))];
+  const base = 's.supplier_pmid = ANY(@ids::bigint[])';
+  const only = { paid: ' AND s.seller_paid_at IS NOT NULL', pending: ' AND s.seller_paid_at IS NULL' }[req.query.status] || '';
+  const [rows, sum] = await Promise.all([
+    db.query(
+      DB,
+      `SELECT * FROM ${SETTLEMENTS} WHERE ${base}${only} ORDER BY COALESCE(s.seller_paid_at, s.created_at) DESC, s.id DESC LIMIT @limit OFFSET @offset`,
+      { ids, limit, offset }
+    ),
+    db.queryOne(
+      DB,
+      `SELECT COUNT(*) FILTER (WHERE s.seller_paid_at IS NOT NULL)::int AS paid_orders,
+              COUNT(*) FILTER (WHERE s.seller_paid_at IS NULL)::int AS pending_orders,
+              COALESCE(SUM(s.seller_paid_amount) FILTER (WHERE s.seller_paid_at IS NOT NULL), 0) AS paid,
+              COALESCE(SUM(s.total_amount - s.commission_total) FILTER (WHERE s.seller_paid_at IS NULL), 0) AS pending
+       FROM ${SETTLEMENTS} WHERE ${base}`,
+      { ids }
+    ),
+  ]);
+  const paidOrders = Number(sum?.paid_orders || 0);
+  const pendingOrders = Number(sum?.pending_orders || 0);
+  const total = { paid: paidOrders, pending: pendingOrders }[req.query.status] ?? paidOrders + pendingOrders;
+  res.json({
+    status: 'true',
+    summary: { paid: round2(sum?.paid), paidOrders, pending: round2(sum?.pending), pendingOrders },
+    orders: rows.map((r) => ({
+      id: Number(r.id),
+      orderNo: r.order_no,
+      createdAt: r.created_at,
+      status: r.status,
+      shopName: r.shop_name || '',
+      buyer: r.buyer_name || '',
+      productName: r.product_name,
+      qty: Number(r.qty),
+      unitCode: r.unit_code,
+      totalAmount: Number(r.total_amount),
+      commission: Number(r.commission_total),
+      amount: r.seller_paid_at ? Number(r.seller_paid_amount) : round2(Number(r.total_amount) - Number(r.commission_total)),
+      paid: r.seller_paid_at ? { at: r.seller_paid_at, mode: r.seller_paid_mode, reference: r.seller_paid_reference } : null,
+    })),
+    pagination: buildPagination(page, limit, total),
+  });
+}));
 
 router.get('/api/admin/bulk-settlements', ...adminGuard, withSchema, asyncHandler(async (req, res) => {
   const { page, limit, offset } = parsePagination(req.query, 25, 100);
