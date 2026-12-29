@@ -14,7 +14,6 @@
  *     - 10% Base Admin Pool (+ any unallocated Direct Referral & unused Generation Pool)
  */
 const db = require('../db');
-const { hasActivePaidPackage } = require('./memberAccount');
 
 const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
@@ -200,6 +199,7 @@ async function creditCustomerWallet(tShop, { clid, loginid, amount, remark, trac
  *   - Any unallocated Direct Referral (20%) or unused Generation levels go to Admin Pool.
  */
 async function applyAffiliateCashbackSplit(opts) {
+  const { hasActivePaidPackage } = require('./memberAccount');
   const deductCharges = opts.deductCharges !== false;
   const split = calculateClusterOfferSplit(opts.totalCp, { deductCharges });
   const selfRegno = Number(opts.selfMemberRegno || 0);
