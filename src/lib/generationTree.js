@@ -288,20 +288,38 @@ async function getGenerationTreeView(rootRegno, maxDepth = 2) {
     for (const s of spRows) sponsorLoginMap.set(Number(s.regno), s.loginid);
   }
 
-  return allNodes.map((n) => ({
-    regno: Number(n.regno),
-    loginid: n.loginid,
-    username: n.loginid,
-    name: n.name,
-    active: n.active ? 1 : 0,
-    genParentRegno: n.gen_parent_regno ? Number(n.gen_parent_regno) : 0,
-    genSlot: Number(n.gen_slot || 1),
-    sponsorRegno: n.sponsor_regno ? Number(n.sponsor_regno) : 0,
-    sponsorLoginId: sponsorLoginMap.get(Number(n.sponsor_regno || 0)) || '',
-    side: Number(n.side || 1),
-    level: n.level,
-    childCount: countMap.get(Number(n.regno)) || 0,
-  }));
+  const { hasActivePaidPackage } = require('./memberAccount');
+  const pkgEntries = await Promise.all(
+    regnos.map(async (r) => {
+      const check = await hasActivePaidPackage(r).catch(() => ({ eligible: false, isCompany: false }));
+      return [r, check];
+    })
+  );
+  const pkgMap = new Map(pkgEntries);
+
+  return allNodes.map((n) => {
+    const r = Number(n.regno);
+    const pkg = pkgMap.get(r) || { eligible: false, isCompany: false };
+    return {
+      regno: r,
+      loginid: n.loginid,
+      username: n.loginid,
+      name: n.name,
+      active: n.active ? 1 : 0,
+      hasPaidPackage: Boolean(pkg.eligible),
+      hasPackage: Boolean(pkg.eligible),
+      isFreeUser: !pkg.eligible,
+      isCompany: Boolean(pkg.isCompany),
+      accountType: pkg.eligible ? 'paid' : 'free',
+      genParentRegno: n.gen_parent_regno ? Number(n.gen_parent_regno) : 0,
+      genSlot: Number(n.gen_slot || 1),
+      sponsorRegno: n.sponsor_regno ? Number(n.sponsor_regno) : 0,
+      sponsorLoginId: sponsorLoginMap.get(Number(n.sponsor_regno || 0)) || '',
+      side: Number(n.side || 1),
+      level: n.level,
+      childCount: countMap.get(r) || 0,
+    };
+  });
 }
 
 async function searchGenerationTree(queryText) {
