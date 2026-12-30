@@ -1277,31 +1277,52 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
 
 function buildNearbyOrderFilter(rider) {
   const notifiedClause = `EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = o.id AND dn.uid = @uid)`;
+  const riderScope = String(rider?.rider_scope || 'partner').toLowerCase();
+  const riderPincode = String(rider?.pincode || '').trim();
+  const franchiseId = rider?.franchise_id != null ? Number(rider.franchise_id) : null;
   const hasRiderCoords = rider?.current_latitude != null && rider?.current_longitude != null;
+
+  const shopPincodeExpr = `COALESCE(NULLIF(w.pincode, ''), pm.pincode, '')`;
+  const pincodeMatchClause = riderPincode ? `(${shopPincodeExpr} = @riderPincode)` : 'FALSE';
+
+  let scopeTierClause = 'FALSE';
+  if (riderScope === 'partner') {
+    scopeTierClause = `(o.pmid = @pmid AND COALESCE(o.dispatch_tier, 0) >= 0)`;
+  } else if (riderScope === 'franchise') {
+    scopeTierClause = `(COALESCE(o.dispatch_tier, 0) >= 2 AND (@franchiseId::bigint IS NULL OR r.franchise_id IS NULL OR r.franchise_id = @franchiseId::bigint))`;
+  } else {
+    scopeTierClause = `(COALESCE(o.dispatch_tier, 0) >= 3)`;
+  }
+
   if (!hasRiderCoords) {
+    const locationClause = riderScope === 'partner'
+      ? `(${pincodeMatchClause} OR @riderPincode = '')`
+      : pincodeMatchClause;
     return {
       distSelect: '0.8::numeric AS pickup_distance_km',
-      radiusWhere: `(o.pmid = @pmid OR ${notifiedClause})`,
-      params: {},
+      radiusWhere: `(${notifiedClause} OR (${scopeTierClause} AND ${locationClause}))`,
+      params: { riderPincode, franchiseId },
     };
   }
+
   const distExpr = HAVERSINE_SQL(
     '@riderLat',
     '@riderLng',
     'COALESCE(w.latitude, sd.latitude)',
     'COALESCE(w.longitude, sd.longitude)'
   );
+  const coordWithinRadius = `(COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)`;
+  const fallbackNoShopCoords = `(COALESCE(w.latitude, sd.latitude) IS NULL AND (${pincodeMatchClause} OR ${riderScope === 'partner' ? '@riderPincode = \'\'' : 'FALSE'}))`;
+
   return {
     distSelect: `CASE WHEN COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
-    radiusWhere: `(
-      o.pmid = @pmid
-      OR ${notifiedClause}
-      OR (COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)
-    )`,
+    radiusWhere: `(${notifiedClause} OR (${scopeTierClause} AND (${coordWithinRadius} OR ${fallbackNoShopCoords})))`,
     params: {
       riderLat: Number(rider.current_latitude),
       riderLng: Number(rider.current_longitude),
       radiusKm: Math.max(DEFAULT_RADIUS_KM, 10),
+      riderPincode,
+      franchiseId,
     },
   };
 }
@@ -1312,7 +1333,10 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
   // Only orders confirmed by the partner for local delivery (not shiprocket, not unconfirmed pending)
   const rider = await db.queryOne(
     DB,
-    'SELECT current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    `SELECT current_latitude, current_longitude,
+            COALESCE(rider_scope, 'partner') AS rider_scope,
+            franchise_id, COALESCE(pincode, '') AS pincode
+     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
     { uid: req.user.uid }
   );
   const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
@@ -1332,6 +1356,7 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
        FROM dbo.commerza_orders o
        LEFT JOIN portal_master pm ON pm.pmid = o.pmid
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+       LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
        LEFT JOIN LATERAL (
          SELECT latitude, longitude, address, pincode
          FROM dbo.commerza_warehouses wh
@@ -1374,7 +1399,10 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
   const pmid = Number(req.user.pmid);
   const rider = await db.queryOne(
     DB,
-    'SELECT current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    `SELECT current_latitude, current_longitude,
+            COALESCE(rider_scope, 'partner') AS rider_scope,
+            franchise_id, COALESCE(pincode, '') AS pincode
+     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
     { uid: req.user.uid }
   );
   const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
@@ -1393,6 +1421,7 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      LEFT JOIN LATERAL (
        SELECT latitude, longitude, address, pincode
        FROM dbo.commerza_warehouses wh
@@ -1537,11 +1566,29 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const row = await db.queryOne(DB, `${ORDER_SELECT} WHERE o.id = @id`, { id });
   const formatted = await formatOrderWithStops(row);
 
-  await db.exec(
+  const otherNotifiedRows = await db.query(
     DB,
-    'UPDATE dbo.commerza_delivery_notifications SET is_read = TRUE WHERE (order_id = ANY(@ids::int[]) OR parent_order_number = @parentNo) AND uid <> @uid',
+    `UPDATE dbo.commerza_delivery_notifications
+     SET is_read = TRUE
+     WHERE (order_id = ANY(@ids::int[]) OR parent_order_number = @parentNo) AND uid <> @uid
+     RETURNING uid`,
     { ids: txResult.siblingIds, parentNo, uid: req.user.uid }
-  ).catch(() => {});
+  ).catch(() => []);
+
+  if (otherNotifiedRows.length > 0) {
+    fcmPush.notifyRiderIds(
+      otherNotifiedRows.map((r) => r.uid),
+      'Order Picked',
+      `Order #${parentNo} was picked by another rider.`,
+      {
+        type: 'order_picked',
+        dataOnly: 'true',
+        orderId: String(id),
+        parentOrderNumber: parentNo,
+        pickedBy: rider.full_name || 'Another rider',
+      }
+    ).catch(() => {});
+  }
 
   const stopCount = txResult.siblings.length;
   for (const s of txResult.siblings) {
@@ -1943,6 +1990,7 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      LEFT JOIN LATERAL (
        SELECT latitude, longitude, address
        FROM dbo.commerza_warehouses wh
@@ -1979,6 +2027,7 @@ router.get('/api/orders/:orderNumber/live-tracking', auth, asyncHandler(async (r
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      LEFT JOIN LATERAL (
        SELECT latitude, longitude, address
        FROM dbo.commerza_warehouses wh

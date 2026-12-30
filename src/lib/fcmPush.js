@@ -82,32 +82,47 @@ async function sendToTokens(tokens, title, body, data = {}) {
   let sent = 0;
   for (const token of cleanTokens) {
     try {
+      const isDataOnly = stringData.type === 'order_picked' || stringData.dataOnly === 'true';
       const isRiderAlert =
         stringData.type === 'new_local_order' ||
         stringData.type === 'delivery_earning' ||
         stringData.type === 'earning';
-      const payload = {
-        message: {
-          token,
-          notification: { title: String(title || 'ZzOON'), body: String(body || '') },
-          data: stringData,
-          android: isRiderAlert
-            ? {
-                priority: 'high',
-                notification: {
-                  channel_id: 'zzoon_rider_alerts',
-                  sound: 'default',
-                  default_vibrate_timings: true,
-                },
-              }
-            : { priority: 'high' },
-        },
-      };
+      const payload = isDataOnly
+        ? {
+            message: {
+              token,
+              data: stringData,
+              android: { priority: 'high' },
+            },
+          }
+        : {
+            message: {
+              token,
+              notification: { title: String(title || 'ZzOON'), body: String(body || '') },
+              data: stringData,
+              android: isRiderAlert
+                ? {
+                    priority: 'high',
+                    notification: {
+                      channel_id: 'zzoon_rider_alerts_v2',
+                      sound: 'default',
+                      default_sound: true,
+                      default_vibrate_timings: true,
+                      notification_priority: 'PRIORITY_MAX',
+                    },
+                  }
+                : { priority: 'high' },
+            },
+          };
       const res = await axios.post(FCM_URL(), payload, {
         headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
         validateStatus: () => true,
       });
-      if (res.status >= 200 && res.status < 300) sent += 1;
+      if (res.status >= 200 && res.status < 300) {
+        sent += 1;
+      } else {
+        console.error('[fcm] send error:', res.status, JSON.stringify(res.data));
+      }
     } catch (e) {
       console.error('[fcm] send failed:', e.message);
     }

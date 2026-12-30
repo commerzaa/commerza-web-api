@@ -40,7 +40,8 @@ async function ensureDispatchSchema() {
        ADD COLUMN IF NOT EXISTS current_longitude DOUBLE PRECISION,
        ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMP,
        ADD COLUMN IF NOT EXISTS rider_scope VARCHAR(30) NOT NULL DEFAULT 'partner',
-       ADD COLUMN IF NOT EXISTS franchise_id INTEGER;
+       ADD COLUMN IF NOT EXISTS franchise_id INTEGER,
+       ADD COLUMN IF NOT EXISTS pincode VARCHAR(20) NOT NULL DEFAULT '';
 
      CREATE INDEX IF NOT EXISTS ix_commerza_partner_staff_scope_franchise
        ON dbo.commerza_partner_staff (rider_scope, franchise_id)
@@ -132,6 +133,7 @@ async function checkParentReadyForDispatch(orderOrParentNo) {
     DB,
     `SELECT o.*,
             pm.companyname AS shop_name,
+            COALESCE(NULLIF(w.pincode, ''), pm.pincode, '') AS shop_pincode,
             COALESCE(w.latitude, sd.latitude) AS shop_lat,
             COALESCE(w.longitude, sd.longitude) AS shop_lng,
             r.franchise_id
@@ -140,7 +142,7 @@ async function checkParentReadyForDispatch(orderOrParentNo) {
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
      LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
      LEFT JOIN LATERAL (
-       SELECT latitude, longitude
+       SELECT latitude, longitude, pincode
        FROM dbo.commerza_warehouses
        WHERE pmid = o.pmid AND is_active = TRUE
        ORDER BY is_primary DESC, id ASC
@@ -262,49 +264,58 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
   const franchiseIds = [...new Set(siblings.map((s) => Number(s.franchise_id || 0)).filter((n) => n > 0))];
   const pickupLat = primaryOrder.shop_lat != null ? Number(primaryOrder.shop_lat) : null;
   const pickupLng = primaryOrder.shop_lng != null ? Number(primaryOrder.shop_lng) : null;
+  const pickupPincode = String(primaryOrder.shop_pincode || '').trim();
   const currentTier = Math.max(...siblings.map((s) => Number(s.dispatch_tier || 0)), 0);
 
   // Load all active & available riders once
   const allRiders = await db.query(
     DB,
     `SELECT id, pmid, full_name, current_latitude, current_longitude,
-            COALESCE(rider_scope, 'partner') AS rider_scope, franchise_id
+            COALESCE(rider_scope, 'partner') AS rider_scope, franchise_id,
+            COALESCE(pincode, '') AS pincode
      FROM dbo.commerza_partner_staff
      WHERE (user_type = 'delivery_boy' OR role = 'delivery_boy')
        AND is_active = TRUE
        AND is_available = TRUE`
   );
 
-  // Tier 1 candidates: store's own riders
+  const riderMatchesPickupLocation = (r, maxKm, { allowNoLocationForOwnShop = false } = {}) => {
+    const hasCoords =
+      pickupLat != null && pickupLng != null &&
+      r.current_latitude != null && r.current_longitude != null;
+    if (hasCoords) {
+      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= maxKm;
+    }
+    const rPin = String(r.pincode || '').trim();
+    if (pickupPincode && rPin) {
+      return rPin === pickupPincode;
+    }
+    return allowNoLocationForOwnShop && !rPin;
+  };
+
+  // Tier 1 candidates: store's own riders within radius / pincode
   const tier1Riders = allRiders.filter(
-    (r) => shopPmids.includes(Number(r.pmid)) && String(r.rider_scope || 'partner') === 'partner'
+    (r) =>
+      shopPmids.includes(Number(r.pmid)) &&
+      String(r.rider_scope || 'partner') === 'partner' &&
+      riderMatchesPickupLocation(r, Math.max(radiusKm, DEFAULT_RADIUS_KM), { allowNoLocationForOwnShop: true })
   );
-  // Tier 2 candidates: territory franchise riders (explicit franchise_id match OR riders marked scope='franchise' within radius)
+  // Tier 2 candidates: territory franchise riders (matching franchise_id AND within radius / pincode)
   const tier2Riders = allRiders.filter((r) => {
     if (tier1Riders.some((t1) => t1.id === r.id)) return false;
     if (String(r.rider_scope || '') !== 'franchise') return false;
-    if (franchiseIds.length > 0 && r.franchise_id != null) {
-      return franchiseIds.includes(Number(r.franchise_id));
+    if (franchiseIds.length > 0 && r.franchise_id != null && !franchiseIds.includes(Number(r.franchise_id))) {
+      return false;
     }
-    if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
-      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= radiusKm;
-    }
-    return false;
+    return riderMatchesPickupLocation(r, radiusKm, { allowNoLocationForOwnShop: false });
   });
-  // Tier 3 candidates: active part-time / freelance riders (or nearby network riders within fallback radius)
+  // Tier 3 candidates: active part-time / freelance riders within fallback radius / pincode
   const tier3Riders = allRiders.filter((r) => {
     if (tier1Riders.some((t1) => t1.id === r.id)) return false;
     if (tier2Riders.some((t2) => t2.id === r.id)) return false;
-    if (String(r.rider_scope || '') === 'part_time') {
-      if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
-        return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= Math.max(radiusKm, 15);
-      }
-      return true;
-    }
-    if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
-      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= radiusKm;
-    }
-    return false;
+    const scope = String(r.rider_scope || '');
+    if (scope !== 'part_time' && scope !== 'network') return false;
+    return riderMatchesPickupLocation(r, Math.max(radiusKm, 15), { allowNoLocationForOwnShop: false });
   });
 
   const requestedStartTier = targetTier || (currentTier === 0 ? 1 : currentTier);
@@ -315,18 +326,33 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
     if (tier1Riders.length > 0) {
       chosenTier = 1;
       notified = await insertRiderNotifications(tier1Riders, primaryOrder, siblings, 1, 'Store Rider', pickupLat, pickupLng);
-    } else if (tier2Riders.length > 0) {
-      chosenTier = 2;
-      notified = await insertRiderNotifications(tier2Riders, primaryOrder, siblings, 2, 'Franchise Rider', pickupLat, pickupLng);
     } else {
-      chosenTier = 3;
-      notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+      // Only skip Tier 1 immediately if this shop has ZERO registered active partner riders;
+      // otherwise hold at Tier 1 so partner riders get the 5-minute priority window.
+      const registeredPartner = await db.queryOne(
+        DB,
+        `SELECT id FROM dbo.commerza_partner_staff
+         WHERE pmid = ANY(@pmids::bigint[])
+           AND COALESCE(rider_scope, 'partner') = 'partner'
+           AND is_active = TRUE
+         LIMIT 1`,
+        { pmids: shopPmids }
+      );
+      if (registeredPartner) {
+        chosenTier = 1;
+      } else if (tier2Riders.length > 0) {
+        chosenTier = 2;
+        notified = await insertRiderNotifications(tier2Riders, primaryOrder, siblings, 2, 'Franchise Rider', pickupLat, pickupLng);
+      } else if (tier3Riders.length > 0) {
+        chosenTier = 3;
+        notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+      }
     }
   } else if (requestedStartTier === 2) {
     if (tier2Riders.length > 0) {
       chosenTier = 2;
       notified = await insertRiderNotifications(tier2Riders, primaryOrder, siblings, 2, 'Franchise Rider', pickupLat, pickupLng);
-    } else {
+    } else if (tier3Riders.length > 0) {
       chosenTier = 3;
       notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
     }
