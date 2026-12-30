@@ -23,6 +23,7 @@ const { adminAccess } = require('../lib/adminAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
 const { bulkItems, bulkItemOut } = require('../lib/bulkListings');
+const { shopLogoSql } = require('../lib/shopLogo');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -48,7 +49,7 @@ router.get('/api/admin/bulk-sellers', ...adminGuard, asyncHandler(async (req, re
   }
   const whereSql = where.join(' AND ');
   const [rows, total, counts] = await Promise.all([
-    db.query(DB, `SELECT r.* FROM dbo.commerza_member_package_requests r WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
+    db.query(DB, `SELECT r.*, ${shopLogoSql('r.pmid')} AS shop_logo FROM dbo.commerza_member_package_requests r WHERE ${whereSql} ORDER BY r.id DESC LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int FROM dbo.commerza_member_package_requests r WHERE ${whereSql}`, params),
     db.query(DB, `SELECT r.status, COUNT(*)::int AS n FROM dbo.commerza_member_package_requests r WHERE ${BULK_TYPE} AND r.status <> 'paying' GROUP BY r.status`),
   ]);
@@ -75,6 +76,7 @@ router.get('/api/admin/bulk-sellers', ...adminGuard, asyncHandler(async (req, re
         pmid: r.pmid == null ? 0 : Number(r.pmid),
         memberRegno: Number(r.member_regno),
         companyName: r.member_name || '',
+        shopLogo: r.shop_logo || '',
         loginId: r.member_login || '',
         email: r.member_email || '',
         phone: r.member_mobile || '',

@@ -33,6 +33,7 @@ const { emitShopOrderEvent } = require('../lib/shopEvents');
 const orderEmails = require('../lib/orderEmails');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const sizeTypes = require('../lib/sizeTypes');
+const { shopLogoSql } = require('../lib/shopLogo');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const {
   checkText, checkEmail, checkPhone, checkPincode,
@@ -1210,7 +1211,7 @@ router.get('/api/admin/products', ...guard, asyncHandler(async (req, res) => {
   const products = await db.query(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode, mp.companyid AS pmid,
-            pm.companyname, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
+            pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
             pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
             sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
@@ -1414,7 +1415,7 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
   const row = await db.queryOne(
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode, mp.companyid AS pmid,
-            pm.companyname, pm.isverified AS merchant_verified, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
+            pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo, pm.isverified AS merchant_verified, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
             pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
             sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
@@ -1483,7 +1484,7 @@ router.patch('/api/admin/products/:sprid/toggle-active', ...guard, asyncHandler(
   const active = Boolean(req.body?.isactive);
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isactive = @active WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
+    'UPDATE ims_subproduct SET isactive = @active, seller_off = false WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
     { sprid, active }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -2146,7 +2147,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
 
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, modifydate = NOW() WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, seller_off = false, modifydate = NOW() WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
     { isverified, isactive, ids: targetIds }
   );
   await db.query(
@@ -2176,7 +2177,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   const isactive = action === 'approve';
   const updated = await db.exec(
     DB,
-    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, modifydate = NOW() WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
+    'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, seller_off = false, modifydate = NOW() WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
     { sprid, isverified, isactive }
   );
   if (!updated) return res.status(404).json({ status: 'false', message: 'Product not found' });
@@ -5237,7 +5238,7 @@ router.get('/api/admin/website/stores', ...guard, asyncHandler(async (req, res) 
 
   const stores = await db.query(
     DB,
-    `SELECT pm.pmid, pm.companyname, pm.pincode, pm.address,
+    `SELECT pm.pmid, pm.companyname, ${shopLogoSql('pm.pmid')} AS shop_logo, pm.pincode, pm.address,
             COALESCE(NULLIF(pm.mobileno, ''), pm.seller_contactno, '') AS phone,
             COALESCE(sd.city, pm.city, '') AS city,
             COALESCE(pm.active, true) AS active,

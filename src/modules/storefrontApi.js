@@ -9,6 +9,7 @@ const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalS
 const { getCategoryGroupImage, getMatchingProductImage } = require('../utils/imageMappings');
 const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { sellingPrice } = require('../lib/productPrice');
+const { shopLogoSql } = require('../lib/shopLogo');
 const { storefrontOffer } = require('../lib/productOffers');
 const { listOfferNotifications } = require('../lib/offerNotifications');
 const webPush = require('../lib/webPush');
@@ -155,6 +156,7 @@ function mapProductRow(r, attrs = []) {
     brand: brandName,
     cardStyle: String(r.card_style || 'normal').toLowerCase() === 'long' ? 'long' : 'normal',
     storeName: String(r.companyname || ''),
+    storeLogo: String(r.shop_logo || ''),
     shippingCharges: Number(r.shippingcharges || 0),
     cashbackPoints: Number(r.cashback_points || 0),
     isAffiliate: Boolean(r.is_affiliate),
@@ -491,7 +493,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
                 WHEN LOWER(COALESCE(pc.card_style, '')) = 'long' OR LOWER(COALESCE(gm.card_style, '')) = 'long' THEN 'long'
                 ELSE 'normal'
               END AS card_style,
-              mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
+              mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo,
               sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
               sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
               sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
@@ -577,7 +579,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
             pc.gmid, gm.groupname, pc.catname, sc.scatname,
               ${PRODUCT_FALLBACK_IMAGE_SQL} AS fallback_image,
-            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
+            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
             sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,
@@ -623,7 +625,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
             mp.catid, mp.subcategoryid, mp.brandid, COALESCE(br.name, '') AS brandname,
             pc.gmid, gm.groupname, pc.catname, sc.scatname,
               ${PRODUCT_FALLBACK_IMAGE_SQL} AS fallback_image,
-            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname,
+            mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.companyid AS pmid, pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo,
             sp.unit, sp.color, sp.color_hex, sp.size, sp.stocknet, sp.isoutofstock,
             sp.productimages, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
             sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end, sp.offer_type, sp.shippingcharges, sp.manufacturerdetails,

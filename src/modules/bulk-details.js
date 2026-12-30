@@ -50,6 +50,7 @@ const {
   STATUSES, ensureBulkSchema, listingOut, hasActiveBulkPackage, activeUnits, readListing, insertListing, posId, text,
   bulkItems, bulkItemOut, bulkCategories, bulkAreaCounts, bulkSellers, readBulkFilters, readSplit,
 } = require('../lib/bulkListings');
+const { shopLogoSql } = require('../lib/shopLogo');
 const { memberRegnoForPartner } = require('../lib/memberAccount');
 const { bulkViewer, viewerAreaText, deliveryAreaOut, deliveryAreasOut } = require('../lib/bulkDeliveryArea');
 
@@ -246,7 +247,7 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
                 LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid
                 LEFT JOIN ims_subproduct sp ON sp.sprid = l.sprid
                 LEFT JOIN ims_masterproduct mp ON mp.mprid = sp.mprid`;
-  const select = `SELECT l.*, pm.companyname, pm.mobileno, pm.comemailid, sd.city, sd.state, sp.sellmrp AS mrp,
+  const select = `SELECT l.*, pm.companyname, ${shopLogoSql('l.pmid')} AS shop_logo, pm.mobileno, pm.comemailid, sd.city, sd.state, sp.sellmrp AS mrp,
                          sp.mprid, sp.color, sp.size, mp.producttitle ${from}`;
   // groupBy=product: page and count products (one per linked master product, or the listing itself when it has no
   // product); each comes with all its matching listings, one per variant.
@@ -279,7 +280,7 @@ router.get('/api/admin/bulk-listings', ...adminGuard, asyncHandler(async (req, r
       size: r.size || '',
       productTitle: r.producttitle || '',
       mrp: r.mrp == null ? null : Number(r.mrp), // of the linked product
-      seller: { pmid: Number(r.pmid), name: r.companyname || '', mobile: r.mobileno || '', email: r.comemailid || '', city: r.city || '', state: r.state || '' },
+      seller: { pmid: Number(r.pmid), name: r.companyname || '', logo: r.shop_logo || '', mobile: r.mobileno || '', email: r.comemailid || '', city: r.city || '', state: r.state || '' },
     })),
     counts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
     pagination: buildPagination(page, limit, Number(total || 0)),

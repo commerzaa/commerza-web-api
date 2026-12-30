@@ -427,6 +427,9 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_value NUMERIC(12,2);
     ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_daily_start TIME;
     ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS offer_daily_end TIME;
+    -- isactive = false takes a product off the website; seller_off tells the seller's own On / Off switch (Product List)
+    -- from an admin block, which the seller cannot undo.
+    ALTER TABLE dbo.ims_subproduct ADD COLUMN IF NOT EXISTS seller_off BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE dbo.tbl_categorygroupmaster
       ADD COLUMN IF NOT EXISTS show_in_nav BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE dbo.tbl_categorygroupmaster

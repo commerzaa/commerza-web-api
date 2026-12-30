@@ -353,7 +353,8 @@ async function readOrder(b, req, current = null) {
        FROM dbo.commerza_bulk_listings l
        LEFT JOIN portal_master pm ON pm.pmid = l.pmid
        LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid
-       WHERE l.id = @id AND l.status = 'approved'`,
+       WHERE l.id = @id AND l.status = 'approved'
+         AND NOT EXISTS (SELECT 1 FROM ims_subproduct sp WHERE sp.sprid = l.sprid AND sp.seller_off)`,
       { id: listingId }
     );
     if (!l) return { error: 'This product is no longer in the Bulk Product List' };

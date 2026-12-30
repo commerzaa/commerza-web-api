@@ -9,6 +9,7 @@ const { memberRegnoForPartner } = require('./memberAccount');
 const { memberRequests } = require('./businessPackages');
 const { readDeliveryAreas, deliveryAreaOut, deliveryAreasOut, areaText, deliversTo, toRow } = require('./bulkDeliveryArea');
 const { completePincodeArea } = require('./pincodeArea');
+const { shopLogoSql } = require('./shopLogo');
 
 const DB = 'shopping';
 const STATUSES = ['pending', 'approved', 'rejected'];
@@ -247,13 +248,13 @@ const BULK_ITEMS_SQL = `
          l.unit_code AS unit, l.min_qty, l.price_per_unit AS price, sp.sellmrp AS mrp, COALESCE(l.available_qty, sp.stocknet) AS available_qty,
          COALESCE(l.reviewed_at, l.updated_at) AS approved_at, l.pmid,
          l.area_level, l.area_state, l.area_zone, l.area_district, l.area_taluk, l.area_pincodes, l.area_extra,
-         COALESCE(pm.companyname, '') AS seller_name, COALESCE(sd.city, '') AS seller_city, COALESCE(sd.state, '') AS seller_state,
+         COALESCE(pm.companyname, '') AS seller_name, ${shopLogoSql('l.pmid')} AS seller_logo, COALESCE(sd.city, '') AS seller_city, COALESCE(sd.state, '') AS seller_state,
          COALESCE(pm.mobileno, '') AS seller_mobile, COALESCE(pm.address, '') AS seller_address
   FROM dbo.commerza_bulk_listings l
   LEFT JOIN ims_subproduct sp ON sp.sprid = l.sprid
   LEFT JOIN portal_master pm ON pm.pmid = l.pmid
   LEFT JOIN commerza_shop_details sd ON sd.pmid = l.pmid
-  WHERE l.status = 'approved'`;
+  WHERE l.status = 'approved' AND NOT COALESCE(sp.seller_off, false)`; // not while the seller switched the product off
 
 /** Bulk Product List sort keys (?sort=) -> ORDER BY. Unknown keys fall back to newest. */
 const BULK_SORTS = {
@@ -398,6 +399,7 @@ function bulkItemOut(r) {
     approvedAt: r.approved_at || null,
     sellerPmid: Number(r.pmid || 0),
     sellerName: r.seller_name || '',
+    sellerLogo: r.seller_logo || '',
     sellerCity: r.seller_city || '',
     sellerState: r.seller_state || '',
     sellerMobile: r.seller_mobile || '',

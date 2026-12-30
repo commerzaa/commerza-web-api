@@ -3172,7 +3172,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             sp.isoutofstock, sp.productimages, sp.actualprice, sp.sellmrp, sp.dap,
             sp.discountpercentage, sp.isallowcoupon, sp.cashondelivery, sp.shippingcharges, sp.replacementday,
             sp.procurementsla, sp.specification, sp.manufacturerdetails,
-            sp.isactive, sp.isverified,
+            sp.isactive, sp.seller_off, sp.isverified,
             -- Offer (lib/productOffers): Edit Product shows and changes it.
             sp.offer_type, sp.offer_value::float AS offer_value, sp.offer_start_at, sp.offer_end_at,
             to_char(sp.offer_daily_start, 'HH24:MI') AS offer_daily_start, to_char(sp.offer_daily_end, 'HH24:MI') AS offer_daily_end,
@@ -3244,7 +3244,10 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 1)::int AS approved,
             COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 0)::int AS pending,
             COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 2)::int AS rejected,
-            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = ${PRODUCT_DELETED})::int AS deleted
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = ${PRODUCT_DELETED})::int AS deleted,
+            -- Main On / Off switch: approved variants on the website, and those the seller turned off.
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 1 AND COALESCE(sp.isactive, true))::int AS live,
+            COUNT(*) FILTER (WHERE COALESCE(sp.isverified, 0) = 1 AND NOT COALESCE(sp.isactive, true) AND sp.seller_off)::int AS seller_off
      FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      WHERE mp.companyid = @pmid${fileOnly ? FILE_SCOPE : ''}`,
     { pmid }
@@ -4400,6 +4403,79 @@ router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubs
     );
   });
   res.json({ status: 'true', message: 'Stock updated', stock: nextStock });
+}));
+
+/**
+ * Product List On / Off switch: { sprids, active }, or { all: true, active } for every product of the shop (main
+ * switch). Off takes approved products off the website (list, search, product
+ * page, offers, cart, checkout); they stay approved, so On puts them back without a new approval. Only what the seller
+ * turned off can be turned on again: a product admin deactivated (seller_off = false) stays off.
+ */
+router.patch('/api/partner/products/active', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const { active } = req.body || {};
+  if (typeof active !== 'boolean') return res.status(400).json({ status: 'false', message: 'active must be true or false' });
+  if (req.body.all === true) {
+    const n = await db.exec(
+      DB,
+      `UPDATE ims_subproduct sp
+       SET isactive = @active, seller_off = NOT @active
+       FROM ims_masterproduct mp
+       WHERE sp.mprid = mp.mprid AND mp.companyid = @pmid
+         AND COALESCE(sp.isverified, 0) = 1
+         AND COALESCE(sp.isactive, true) <> @active
+         AND (NOT @active OR sp.seller_off)`,
+      { pmid, active }
+    );
+    if (n) require('../lib/live').publishToShop(pmid, 'products.changed', {});
+    return res.json({
+      status: 'true',
+      changed: n,
+      message: active ? 'All your approved products are now shown on the website' : 'All your products are now hidden from the website',
+    });
+  }
+  const sprids = [...new Set((Array.isArray(req.body.sprids) ? req.body.sprids : [])
+    .map((x) => parseInt(x, 10)).filter((n) => n > 0))];
+  if (!sprids.length) return res.status(400).json({ status: 'false', message: 'Select at least one product' });
+  if (sprids.length > 500) return res.status(400).json({ status: 'false', message: 'Change at most 500 products at a time' });
+
+  const changed = await db.query(
+    DB,
+    `UPDATE ims_subproduct sp
+     SET isactive = @active, seller_off = NOT @active
+     FROM ims_masterproduct mp
+     WHERE sp.mprid = mp.mprid AND mp.companyid = @pmid
+       AND sp.sprid = ANY(@sprids::bigint[])
+       AND COALESCE(sp.isverified, 0) = 1
+       AND COALESCE(sp.isactive, true) <> @active
+       AND (NOT @active OR sp.seller_off)
+     RETURNING sp.sprid`,
+    { pmid, sprids, active }
+  );
+  // How many are now as asked (some may have been already); the rest are not approved, blocked by admin or not this shop's.
+  const ok = Number(await db.scalar(
+    DB,
+    `SELECT COUNT(*)::int FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE mp.companyid = @pmid AND sp.sprid = ANY(@sprids::bigint[])
+       AND COALESCE(sp.isverified, 0) = 1 AND COALESCE(sp.isactive, true) = @active`,
+    { pmid, sprids, active }
+  ) || 0);
+  if (!ok) {
+    return res.status(409).json({
+      status: 'false',
+      message: active ? 'Cannot turn on: not approved yet, or turned off by admin' : 'Only approved products can be turned off',
+    });
+  }
+  if (changed.length) require('../lib/live').publishToShop(pmid, 'products.changed', {});
+  const skipped = sprids.length - ok;
+  res.json({
+    status: 'true',
+    changed: changed.length,
+    skipped,
+    message: `${ok} item${ok === 1 ? ' is' : 's are'} now ${active ? 'on: shown on the website' : 'off: hidden from the website'}`
+      + (skipped ? `. ${skipped} not changed (not approved, or turned off by admin)` : ''),
+  });
 }));
 
 /** Deletes several products in one go (Product List → tick rows → Delete selected). Soft delete, like one product. */
