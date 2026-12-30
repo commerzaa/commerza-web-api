@@ -315,17 +315,38 @@ async function getGenerationTreeView(rootRegno, maxDepth = 2) {
   }
 
   const { hasActivePaidPackage } = require('./memberAccount');
-  const pkgEntries = await Promise.all(
-    regnos.map(async (r) => {
-      const check = await hasActivePaidPackage(r).catch(() => ({ eligible: false, isCompany: false }));
-      return [r, check];
-    })
-  );
+  const [pkgEntries, cpRows, mpRows] = await Promise.all([
+    Promise.all(
+      regnos.map(async (r) => {
+        const check = await hasActivePaidPackage(r).catch(() => ({ eligible: false, isCompany: false }));
+        return [r, check];
+      })
+    ),
+    db.query(
+      'affiliate',
+      'SELECT regno, COALESCE(amount, 0)::numeric AS cp FROM dbo.cppoint WHERE regno = ANY(@ids::bigint[])',
+      { ids: regnos }
+    ).catch(() => []),
+    db.query(
+      'affiliate',
+      `SELECT regno,
+              COALESCE(availablecommissionwallet, 0)::numeric AS wallet,
+              COALESCE(totalincome, 0)::numeric AS total_income
+       FROM dbo.member_performance
+       WHERE regno = ANY(@ids::bigint[])`,
+      { ids: regnos }
+    ).catch(() => []),
+  ]);
   const pkgMap = new Map(pkgEntries);
+  const cpMap = new Map(cpRows.map((r) => [Number(r.regno), Number(r.cp || 0)]));
+  const mpMap = new Map(mpRows.map((r) => [Number(r.regno), { wallet: Number(r.wallet || 0), totalIncome: Number(r.total_income || 0) }]));
 
   return allNodes.map((n) => {
     const r = Number(n.regno);
     const pkg = pkgMap.get(r) || { eligible: false, isCompany: false };
+    const cashbackPoints = cpMap.get(r) || 0;
+    const mp = mpMap.get(r) || { wallet: 0, totalIncome: 0 };
+    const hasCashbackPoints = cashbackPoints > 0 || mp.wallet > 0 || mp.totalIncome > 0;
     return {
       regno: r,
       loginid: n.loginid,
@@ -337,6 +358,10 @@ async function getGenerationTreeView(rootRegno, maxDepth = 2) {
       isFreeUser: !pkg.eligible,
       isCompany: Boolean(pkg.isCompany),
       accountType: pkg.eligible ? 'paid' : 'free',
+      cashbackPoints,
+      incomeWallet: mp.wallet,
+      totalIncome: mp.totalIncome,
+      hasCashbackPoints,
       genParentRegno: n.gen_parent_regno ? Number(n.gen_parent_regno) : 0,
       genSlot: Number(n.gen_slot || 1),
       sponsorRegno: n.sponsor_regno ? Number(n.sponsor_regno) : 0,
