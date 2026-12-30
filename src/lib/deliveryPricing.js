@@ -521,7 +521,7 @@ async function calculateStoreDeliveryQuotes({
     );
     const configuredRadiusKm = Number(shop?.local_radius_km ?? LOCAL_MAX_RADIUS_KM);
     const localRadiusKm = Number.isFinite(configuredRadiusKm) && configuredRadiusKm > 0
-      ? Math.min(configuredRadiusKm, LOCAL_MAX_RADIUS_KM)
+      ? Math.min(configuredRadiusKm, 200)
       : LOCAL_MAX_RADIUS_KM;
 
     let shopLat = toFiniteCoord(shop?.store_lat);
