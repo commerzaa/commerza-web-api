@@ -198,6 +198,15 @@ router.get('/api/locations/zones', asyncHandler(async (req, res) => {
   res.json({ status: 'true', zones: zones.map((z) => z.name), details: zones });
 }));
 
+const keralaLocalBodies = require('../data/kerala_localbodies.json');
+router.get('/api/locations/localbodies', asyncHandler(async (req, res) => {
+  const district = String(req.query.district || '').trim().toLowerCase();
+  if (!district) return res.json({ status: 'true', localBodies: [] });
+  const key = Object.keys(keralaLocalBodies).find((k) => k.toLowerCase() === district || k.toLowerCase().includes(district));
+  const localBodies = key ? keralaLocalBodies[key] : [];
+  res.json({ status: 'true', district: key || district, localBodies });
+}));
+
 // ======================================================================================
 // Public: Prime Seller categories and pincode availability (signup)
 // ======================================================================================
