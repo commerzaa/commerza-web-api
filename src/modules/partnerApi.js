@@ -5651,8 +5651,9 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   const requiresPriceResolution = paymentStatus !== 'cod_pending' && paymentStatus !== 'cancelled';
   let customerDeliveryFee = quotedFee;
   let customerTotal = Number((Number(existing.total_amount || 0) + feeDifference).toFixed(2));
+  const effectiveFeeResolution = feeResolution || (method !== 'shiprocket' ? 'retain_original' : '');
   if (requiresPriceResolution && feeDifference !== 0) {
-    if (!['shop_absorbs', 'retain_original'].includes(feeResolution)) {
+    if (!['shop_absorbs', 'retain_original'].includes(effectiveFeeResolution)) {
       return res.status(409).json({
         status: 'false',
         code: 'PRICE_CHANGE_REQUIRES_RESOLUTION',
@@ -5665,12 +5666,12 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
         allowedResolutions: feeDifference > 0 ? ['shop_absorbs', 'retain_original'] : ['retain_original'],
       });
     }
-    if (feeResolution === 'shop_absorbs' && feeDifference < 0) {
+    if (effectiveFeeResolution === 'shop_absorbs' && feeDifference < 0) {
       return res.status(400).json({ status: 'false', message: 'Use retain_original when the new delivery quote is lower.' });
     }
     customerDeliveryFee = oldFee;
     customerTotal = Number(existing.total_amount || 0);
-  } else if (feeResolution && !['shop_absorbs', 'retain_original'].includes(feeResolution)) {
+  } else if (effectiveFeeResolution && !['shop_absorbs', 'retain_original'].includes(effectiveFeeResolution)) {
     return res.status(400).json({ status: 'false', message: 'Unsupported delivery price resolution' });
   }
 
