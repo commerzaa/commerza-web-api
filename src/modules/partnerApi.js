@@ -7263,6 +7263,17 @@ router.post('/api/partner/withdrawals', ...guard, asyncHandler(async (req, res) 
   res.status(201).json({ status: 'true', message: 'Withdrawal request submitted', withdrawal: row });
 }));
 
+router.get('/api/partner/riders/:id/details', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const { getRiderSingleViewReport } = require('../lib/riderDetailsReport');
+  const report = await getRiderSingleViewReport({ riderId: id });
+  if (!report || Number(report.rider.pmid) !== Number(req.user.pmid)) {
+    return res.status(404).json({ status: 'false', message: 'Rider not found for this partner' });
+  }
+  res.json({ status: 'true', data: report });
+}));
+
 module.exports = router;
 module.exports.getPartnerSubscriptionState = getPartnerSubscriptionState;
 module.exports.requireApprovedSubscription = requireApprovedSubscription;

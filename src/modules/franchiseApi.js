@@ -16,6 +16,7 @@ const { packageOfferProjection } = require('../lib/packageOffers');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
+const { getRiderSingleViewReport } = require('../lib/riderDetailsReport');
 const orderEmails = require('../lib/orderEmails');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 
@@ -656,6 +657,57 @@ router.get('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
     { fid }
   );
   res.json({ status: 'true', agents });
+}));
+
+router.get('/api/franchise/agents/:id/details', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const fid = Number(req.user.franchiseId);
+  const id = posId(req.params.id);
+  const agent = id && await db.queryOne(
+    DB,
+    'SELECT * FROM dbo.commerza_franchise_agents WHERE id = @id AND franchise_id = @fid LIMIT 1',
+    { id, fid }
+  );
+  if (!agent) return res.status(404).json({ status: 'false', message: 'Agent not found' });
+
+  const report = await getRiderSingleViewReport({ phone: agent.phone });
+  res.json({
+    status: 'true',
+    data: {
+      agent,
+      ...(report || {
+        rider: {
+          id: agent.id,
+          fullName: agent.name,
+          phone: agent.phone || '',
+          email: '',
+          vehicleType: 'bike',
+          vehicleNumber: agent.vehicle_no || '',
+          isActive: Boolean(agent.is_active),
+          isAvailable: false,
+          lastLoginAt: null,
+        },
+        summary: {
+          todayOnlineSeconds: 0,
+          totalOrders: 0,
+          deliveredCount: 0,
+          todayEarnings: 0,
+          totalEarnings: 0,
+          codEarnings: 0,
+          prepaidEarnings: 0,
+          availableWalletBalance: 0,
+          totalCodCollected: 0,
+          totalCodDeposited: 0,
+          codInHand: 0,
+        },
+        dailyOnlineReport: [],
+        sessions: [],
+        orders: [],
+        cashDeposits: [],
+        payoutHistory: [],
+      }),
+    },
+  });
 }));
 
 router.post('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
