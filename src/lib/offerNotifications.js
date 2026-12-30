@@ -102,7 +102,7 @@ async function listOfferNotifications(ids = null) {
   await ensureOfferNotificationSchema();
   const rows = await db.query(
     DB,
-    `SELECT n.id, n.pmid, n.sprid, n.title, n.body, n.created_at, mp.producttitle, pm.companyname AS shop_name,
+    `SELECT n.id, n.pmid, n.sprid, n.title, n.body, n.created_at, mp.producttitle, sp.productimages, pm.companyname AS shop_name,
             COALESCE(NULLIF(sd.shop_logo_url, ''), pm.companyimage, '') AS shop_logo
      FROM dbo.commerza_offer_notifications n
      JOIN dbo.ims_subproduct sp ON sp.sprid = n.sprid
@@ -122,6 +122,7 @@ async function listOfferNotifications(ids = null) {
     body: r.body,
     productId: Number(r.sprid),
     productName: r.producttitle,
+    productImage: String(r.productimages || '').split(/[;,|^]/).map((s) => s.trim()).find((s) => /^(https?:\/\/|\/)/i.test(s)) || '',
     createdAt: r.created_at,
   }));
 }
@@ -169,6 +170,7 @@ async function processWaitingOffers() {
     title: `${n.shopName}: ${n.title}`,
     body: n.body,
     icon: publicImageUrl(n.shopLogo),
+    image: publicImageUrl(n.productImage), // the big picture under the text
     url: `/product/${n.productId}`,
     tag: `offer-${n.id}`,
   })));
