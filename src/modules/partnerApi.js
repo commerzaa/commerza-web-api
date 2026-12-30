@@ -34,6 +34,7 @@ const {
 } = require('../lib/deliveryDispatch');
 const { shopOrderStreams, emitShopOrderEvent } = require('../lib/shopEvents');
 const fcmPush = require('../lib/fcmPush');
+const webPush = require('../lib/webPush');
 const { routeOrderToTerritoryFranchise } = require('../lib/franchiseRouting');
 const { calculateStoreDeliveryQuotes } = require('../lib/deliveryPricing');
 const { ensureBrandSchema } = require('./brands-admin');
@@ -5249,6 +5250,18 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
         deliveryMethod: row.delivery_method,
         createdAt: row.created_at,
       });
+      const methodLabel = String(row.delivery_method || '').toLowerCase() === 'local'
+        ? 'Local Delivery'
+        : String(row.delivery_method || '').toLowerCase() === 'pickup'
+          ? 'Store Pickup'
+          : 'Shiprocket';
+      webPush.sendToShop(pmid, {
+        title: `New Order #${row.order_number} (${methodLabel})`,
+        body: `${row.customer_name || 'Customer'} • ₹${Math.round(Number(row.total_amount || 0))} — Click to review & accept.`,
+        icon: '/zzoon-logo.png',
+        url: '/orders',
+        tag: `new-order-${row.id}`,
+      }).catch(() => {});
     }
     createdOrders.push({
       ...row,
@@ -5396,6 +5409,22 @@ router.get('/api/partner/orders/stream', asyncHandler(async (req, res) => {
     subs.delete(res);
     if (subs.size === 0) shopOrderStreams.delete(pmid);
   });
+}));
+
+router.get('/api/partner/web-push/key', ...guard, (_req, res) => {
+  res.json({ status: 'true', publicKey: webPush.isConfigured() ? webPush.publicKey() : '' });
+});
+
+router.post('/api/partner/web-push/subscribe', ...guard, asyncHandler(async (req, res) => {
+  const sub = webPush.readSubscription(req.body);
+  if (!sub) return res.status(400).json({ status: 'false', message: 'This browser cannot receive notifications.' });
+  await webPush.subscribePartner(req.user.pmid, sub);
+  res.json({ status: 'true', message: 'Order notifications enabled.' });
+}));
+
+router.post('/api/partner/web-push/unsubscribe', ...guard, asyncHandler(async (req, res) => {
+  await webPush.unsubscribePartner(req.user.pmid, req.body?.endpoint);
+  res.json({ status: 'true', message: 'Order notifications disabled.' });
 }));
 
 router.get('/api/partner/orders/pending-count', ...guard, asyncHandler(async (req, res) => {

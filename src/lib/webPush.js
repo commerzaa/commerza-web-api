@@ -33,6 +33,16 @@ function ensureWebPushSchema() {
         auth VARCHAR(100) NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS dbo.commerza_partner_web_push_subscriptions (
+        id SERIAL PRIMARY KEY,
+        pmid BIGINT NOT NULL,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh VARCHAR(200) NOT NULL,
+        auth VARCHAR(100) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS ix_partner_web_push_pmid
+        ON dbo.commerza_partner_web_push_subscriptions (pmid);
     `).catch((e) => {
       ready = null;
       throw e;
@@ -105,4 +115,64 @@ async function sendToAll(messages) {
   return sent;
 }
 
-module.exports = { isConfigured, publicKey, readSubscription, subscribe, unsubscribe, sendToAll };
+async function subscribePartner(pmid, sub) {
+  const shopId = Number(pmid || 0);
+  if (!Number.isInteger(shopId) || shopId <= 0) return;
+  await ensureWebPushSchema();
+  await db.exec(
+    DB,
+    `INSERT INTO dbo.commerza_partner_web_push_subscriptions (pmid, endpoint, p256dh, auth)
+     VALUES (@pmid, @endpoint, @p256dh, @auth)
+     ON CONFLICT (endpoint) DO UPDATE
+       SET pmid = EXCLUDED.pmid, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth`,
+    { pmid: shopId, ...sub }
+  );
+}
+
+async function unsubscribePartner(pmid, endpoint) {
+  await ensureWebPushSchema();
+  await db.exec(
+    DB,
+    'DELETE FROM dbo.commerza_partner_web_push_subscriptions WHERE pmid = @pmid AND endpoint = @endpoint',
+    { pmid: Number(pmid || 0), endpoint: String(endpoint || '') }
+  );
+}
+
+/** Sends a browser push notification to every subscribed browser of one shop (pmid). */
+async function sendToShop(pmid, message) {
+  const shopId = Number(pmid || 0);
+  if (!isConfigured() || !Number.isInteger(shopId) || shopId <= 0 || !message) return 0;
+  await ensureWebPushSchema();
+  const subs = await db.query(
+    DB,
+    'SELECT id, endpoint, p256dh, auth FROM dbo.commerza_partner_web_push_subscriptions WHERE pmid = @pmid',
+    { pmid: shopId }
+  );
+  if (!subs.length) return 0;
+  const options = {
+    TTL: TTL_SECONDS,
+    timeout: 15000,
+    vapidDetails: { subject: 'https://commerzaa.com', publicKey: publicKey(), privateKey: privateKey() },
+  };
+  const payload = JSON.stringify(message);
+  const gone = new Set();
+  let sent = 0;
+  for (let i = 0; i < subs.length; i += SEND_AT_ONCE) {
+    await Promise.all(subs.slice(i, i + SEND_AT_ONCE).map(async (s) => {
+      try {
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, options);
+        sent += 1;
+      } catch (e) {
+        if (e.statusCode === 404 || e.statusCode === 410) { gone.add(s.id); return; }
+        console.error('[web-push] partner send failed:', e.statusCode || '', e.body || e.message);
+      }
+    }));
+  }
+  if (gone.size) {
+    await db.exec(DB, 'DELETE FROM dbo.commerza_partner_web_push_subscriptions WHERE id = ANY(@ids::int[])', { ids: [...gone] })
+      .catch(() => {});
+  }
+  return sent;
+}
+
+module.exports = { isConfigured, publicKey, readSubscription, subscribe, unsubscribe, sendToAll, subscribePartner, unsubscribePartner, sendToShop };

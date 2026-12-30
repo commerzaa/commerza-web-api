@@ -82,12 +82,25 @@ async function sendToTokens(tokens, title, body, data = {}) {
   let sent = 0;
   for (const token of cleanTokens) {
     try {
+      const isRiderAlert =
+        stringData.type === 'new_local_order' ||
+        stringData.type === 'delivery_earning' ||
+        stringData.type === 'earning';
       const payload = {
         message: {
           token,
           notification: { title: String(title || 'ZzOON'), body: String(body || '') },
           data: stringData,
-          android: { priority: 'high' },
+          android: isRiderAlert
+            ? {
+                priority: 'high',
+                notification: {
+                  channel_id: 'zzoon_rider_alerts',
+                  sound: 'default',
+                  default_vibrate_timings: true,
+                },
+              }
+            : { priority: 'high' },
         },
       };
       const res = await axios.post(FCM_URL(), payload, {
