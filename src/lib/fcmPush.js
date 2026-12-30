@@ -172,6 +172,47 @@ async function notifyRiderIds(riderIds, title, body, data = {}) {
   }
 }
 
+async function sendTestCustomerNotification(identifier, {
+  title = 'Cashback Credited! (Test)',
+  body = '₹50 cashback has been credited to your Commerzaa wallet.',
+  type = 'cashback',
+  data = {},
+} = {}) {
+  const raw = String(identifier ?? '').trim();
+  if (!raw) throw new Error('Customer ID, loginid, phone, or email is required');
+  await ensureFcmColumns();
+  const numericId = /^\d+$/.test(raw) ? Number(raw) : 0;
+  const customer = await db.queryOne(
+    DB,
+    `SELECT clid, loginid, username, fname, lname, phone, emailid, fcm_token
+     FROM dbo.tbl_customerlogin
+     WHERE (@numId > 0 AND clid = @numId)
+        OR lower(COALESCE(loginid, '')) = lower(@raw)
+        OR lower(COALESCE(username, '')) = lower(@raw)
+        OR lower(COALESCE(emailid, '')) = lower(@raw)
+        OR COALESCE(phone, '') = @raw
+     ORDER BY clid ASC
+     LIMIT 1`,
+    { numId: numericId, raw }
+  );
+  if (!customer) {
+    return { ok: false, message: `No customer found matching "${raw}"` };
+  }
+  const payload = { type: String(type || 'cashback'), test: 'true', ...data };
+  const fcmSent = await notifyCustomerClid(customer.clid, title, body, payload);
+  return {
+    ok: true,
+    clid: Number(customer.clid),
+    loginid: customer.loginid || customer.username || '',
+    name: [customer.fname, customer.lname].filter(Boolean).join(' ').trim(),
+    hasFcmToken: Boolean(customer.fcm_token && String(customer.fcm_token).trim()),
+    fcmSent,
+    savedInApp: true,
+    title,
+    body,
+  };
+}
+
 module.exports = {
   ensureFcmColumns,
   saveCustomerNotification,
@@ -180,4 +221,5 @@ module.exports = {
   notifyCustomerOrderStatus,
   notifyCustomerClid,
   notifyRiderIds,
+  sendTestCustomerNotification,
 };

@@ -41,4 +41,21 @@ router.post('/api/SendpushNotification', asyncHandler(async (req, res) => {
   }
 }));
 
+// Test endpoint: send an in-app + FCM push notification to a customer by clid, loginid, phone, or email
+router.post('/api/push-notification/test-customer', asyncHandler(async (req, res) => {
+  const fcmPush = require('../lib/fcmPush');
+  const b = req.body || {};
+  const identifier = b.clid ?? b.id ?? b.identifier ?? b.phone ?? b.email ?? b.loginid ?? '';
+  const result = await fcmPush.sendTestCustomerNotification(identifier, {
+    title: b.title || 'Cashback Credited! (Test)',
+    body: b.body || '₹50 cashback has been credited to your Commerzaa wallet.',
+    type: b.type || 'cashback',
+    data: b.data && typeof b.data === 'object' ? b.data : {},
+  });
+  return res.status(result.ok ? 200 : 404).json({
+    status: result.ok ? 'true' : 'false',
+    ...result,
+  });
+}));
+
 module.exports = router;

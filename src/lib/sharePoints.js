@@ -315,7 +315,7 @@ async function processExpiredOrderSharePoints(orderId = null) {
         { id: candidate.id }
       );
       if (!row || row.status !== 'waiting' || !row.release_at || new Date(row.release_at) > new Date()
-        || row.fulfillment_status !== 'delivered' || !['paid','cod_paid'].includes(String(row.payment_status || '').toLowerCase())
+        || row.fulfillment_status !== 'delivered' || !['paid', 'cod_paid'].includes(String(row.payment_status || '').toLowerCase())
         || String(row.return_status || 'none').toLowerCase() === 'requested') return null;
       await t.exec("UPDATE dbo.commerza_order_cp_holds SET status = 'processing', processing_at = NOW() WHERE id = @id", { id: row.id });
       return row;
@@ -371,7 +371,7 @@ async function processExpiredOrderSharePoints(orderId = null) {
         );
       });
     } catch (e) {
-      await db.exec(DB, "UPDATE dbo.commerza_order_cp_holds SET status = 'waiting', processing_at = NULL WHERE id = @id AND status = 'processing'", { id: hold.id }).catch(() => {});
+      await db.exec(DB, "UPDATE dbo.commerza_order_cp_holds SET status = 'waiting', processing_at = NULL WHERE id = @id AND status = 'processing'", { id: hold.id }).catch(() => { });
       console.error('[share-points] delayed CP payout failed', hold.id, e.message);
     }
   }
@@ -571,11 +571,11 @@ async function settleOrderSharePoints(orderId) {
   const fulfilment = String(order.fulfillment_status || '').toLowerCase();
   const payment = String(order.payment_status || '').toLowerCase();
   const hasOrderHold = await db.scalar(
-    'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
+    DB, 'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
   );
   if (!hasOrderHold && fulfilment !== 'cancelled') {
     const hasPendingOrderCp = await db.scalar(
-      "SELECT 1 FROM dbo.commerza_share_points WHERE order_id = @id AND status = 'pending' AND (points > 0 OR seller_offered_amount > 0) LIMIT 1", { id: order.id }
+      DB, "SELECT 1 FROM dbo.commerza_share_points WHERE order_id = @id AND status = 'pending' AND (points > 0 OR seller_offered_amount > 0) LIMIT 1", { id: order.id }
     );
     if (hasPendingOrderCp) {
       const reserved = await reserveOrderSharePoints(Number(order.id), Number(order.pmid));
@@ -586,7 +586,7 @@ async function settleOrderSharePoints(orderId) {
     }
   }
   const hasHoldAfterReserve = hasOrderHold || await db.scalar(
-    'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
+    DB, 'SELECT 1 FROM dbo.commerza_order_cp_holds WHERE order_id = @id LIMIT 1', { id: order.id }
   );
   if (hasHoldAfterReserve) {
     if (fulfilment === 'cancelled') {
@@ -863,7 +863,7 @@ async function convertSharePoints({ pmid, regno, points, destination }) {
   } catch (e) {
     await db.exec(DB,
       "UPDATE dbo.commerza_share_point_conversions SET status = 'failed', error = @err WHERE id = @cid",
-      { cid: conversion.id, err: String(e.message || e).slice(0, 500) }).catch(() => {});
+      { cid: conversion.id, err: String(e.message || e).slice(0, 500) }).catch(() => { });
     throw e.status ? e : httpError('Could not credit the wallet. Your CP was not used; please try again.', 500);
   }
   await db.exec(DB,
