@@ -1793,7 +1793,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
     { id }
   ).catch(() => null);
   const deliveryDistM = Number(req.body?.deliveryDistanceM) || Math.round(Number(orderDetails?.dist_km || 2) * 1000);
-  await riderLedger.finalizeOrderEarning({
+  const savedEarning = await riderLedger.finalizeOrderEarning({
     assignmentId: id,
     orderId: id,
     orderNumber: parentNo,
@@ -1804,7 +1804,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
     waitingSec: Number(req.body?.waitingSec || 0),
     stopsCount: updatedSiblings.length || 1,
     tipPaise: Math.round(Number(req.body?.tipAmount || 0) * 100),
-  }).catch(() => {});
+  }).catch(() => null);
   if (isCodCollected) {
     await riderLedger.recordCodEvent({
       riderId: Number(req.user.uid),
@@ -1817,6 +1817,20 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
       status: 'Verified',
     }).catch(() => {});
   }
+  const earningRupees = Number(savedEarning?.final_paise || 0) / 100;
+  fcmPush.notifyRiderIds(
+    [Number(req.user.uid)],
+    `Order #${parentNo} Delivered!`,
+    earningRupees > 0
+      ? `₹${earningRupees.toFixed(0)} earning added to your wallet.`
+      : 'Order successfully delivered.',
+    {
+      type: 'delivery_earning',
+      orderId: String(id),
+      orderNumber: parentNo,
+      earning: earningRupees.toFixed(2),
+    }
+  ).catch(() => {});
   fcmPush.notifyCustomerOrderStatus(
     id,
     `Order #${parentNo} Delivered!`,
