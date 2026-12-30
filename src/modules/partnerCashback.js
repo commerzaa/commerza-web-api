@@ -1214,13 +1214,14 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
   }
 
   const includeDeductedCols = await hasDeductedWalletColumns();
+  let wasProcessing = false;
   const ok = await db.tx(DB, async (t) => {
     const locked = await t.queryOne(
       'SELECT id, status FROM dbo.commerza_qr_cashback_requests WHERE id = @id AND pmid = @pmid FOR UPDATE',
       { id, pmid }
     );
     if (!locked || !['pending', 'processing'].includes(String(locked.status).toLowerCase())) return 'ALREADY_PROCESSED';
-    const wasProcessing = String(locked.status).toLowerCase() === 'processing';
+    wasProcessing = String(locked.status).toLowerCase() === 'processing';
 
     if (!wasProcessing && cpPoints > 0 && (chosenSource === 'partner_topup' || chosenSource === 'partner_income')) {
       const wType = chosenSource === 'partner_topup' ? 'topup' : 'income';

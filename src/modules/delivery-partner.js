@@ -1785,7 +1785,7 @@ router.post('/api/delivery/orders/:id/complete', ...guard, asyncHandler(async (r
     orderNumber: parentNo,
     riderId: Number(req.user.uid),
     outcome: 'DELIVERED',
-    deliveryDistanceM,
+    deliveryDistanceM: deliveryDistM,
     pickupDistanceM: Number(req.body?.pickupDistanceM || 0),
     waitingSec: Number(req.body?.waitingSec || 0),
     stopsCount: updatedSiblings.length || 1,
