@@ -105,7 +105,6 @@ async function sendToTokens(tokens, title, body, data = {}) {
                     priority: 'high',
                     notification: {
                       channel_id: 'zzoon_rider_alerts_v2',
-                      sound: 'default',
                       default_sound: true,
                       default_vibrate_timings: true,
                       notification_priority: 'PRIORITY_MAX',
