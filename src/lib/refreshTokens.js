@@ -7,6 +7,7 @@ const { signToken } = require('../middleware/auth');
 
 const DB = 'shopping';
 const REFRESH_DAYS = config.jwt.refreshExpiresDays || 30;
+const getRefreshDays = (userType) => (String(userType || '').toLowerCase() === 'customer' ? 365 : REFRESH_DAYS);
 let tableReady = null;
 
 /** Ensures dbo.commerza_refresh_tokens exists for partner/admin refresh token sessions. */
@@ -74,7 +75,7 @@ async function createSession({ userType, subjectId = 0, subjectKey = '', payload
         subjectId: Number(subjectId || 0),
         subjectKey: String(subjectKey || ''),
         payloadJson: JSON.stringify(payload || {}),
-        days: REFRESH_DAYS,
+        days: getRefreshDays(userType),
       }
     );
     return Number(id);
@@ -122,7 +123,7 @@ async function rotateSession(rawRefreshToken, expectedUserType, validateFn) {
            rotated_at = NOW(),
            expires_at = NOW() + make_interval(days => @days)
        WHERE id = @id AND token_hash = @hash AND revoked_at IS NULL`,
-      { id: row.id, hash: parsed.hash, nextHash: next.hash, days: REFRESH_DAYS }
+      { id: row.id, hash: parsed.hash, nextHash: next.hash, days: getRefreshDays(row.user_type) }
     );
     if (updated !== 1) return { error: 'Invalid refresh token. Please sign in again.' };
 

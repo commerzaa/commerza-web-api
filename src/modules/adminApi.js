@@ -6201,4 +6201,15 @@ router.get('/api/admin/rider-reports', ...guard, asyncHandler(async (_req, res) 
   res.json({ status: 'true', earningsSummary, codSummary, recentEarnings, codLedger: codPending });
 }));
 
+router.get('/api/admin/riders/:id/details', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const id = parseInt(req.params.id, 10);
+  const { getRiderSingleViewReport } = require('../lib/riderDetailsReport');
+  const report = await getRiderSingleViewReport({ riderId: id });
+  if (!report) {
+    return res.status(404).json({ status: 'false', message: 'Rider not found' });
+  }
+  res.json({ status: 'true', data: report });
+}));
+
 module.exports = router;

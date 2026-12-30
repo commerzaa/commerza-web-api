@@ -202,6 +202,16 @@ function formatOrderForApp(row) {
   };
 }
 
+function computeShiftEndsAt() {
+  const now = new Date();
+  const cutoff = new Date(now);
+  cutoff.setHours(22, 0, 0, 0); // 10:00 PM local shift end
+  if (now >= cutoff) {
+    cutoff.setDate(cutoff.getDate() + 1);
+  }
+  return cutoff.toISOString();
+}
+
 const isValidEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
 
 function maskEmail(email) {
@@ -304,6 +314,7 @@ router.post('/api/delivery/auth/login', authLimiter, asyncHandler(async (req, re
     token: session.token,
     refreshToken: session.refreshToken,
     expiresIn: session.expiresIn,
+    shiftEndsAt: computeShiftEndsAt(),
     partner: {
       id: user.id,
       pmid: user.pmid,
@@ -559,6 +570,9 @@ router.post('/api/delivery/auth/refresh', asyncHandler(async (req, res) => {
 
 router.post('/api/delivery/auth/logout', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
+  if (req.user?.sid) {
+    await revokeSession(req.user.sid).catch(() => {});
+  }
   await db.exec(
     DB,
     `UPDATE dbo.commerza_delivery_work_sessions
