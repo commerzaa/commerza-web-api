@@ -11,11 +11,17 @@
  *   - admin approves a product that already has an offer (adminApi products review / bulk-review)
  *   - a seller's Excel upload with offers, live at once  (partnerApi products file upload)
  *
+ * The same call announces an approved bulk price of these products ("Best choice!", lib/bulkPrice.js) once the website
+ * sells them: when admin approves the bulk details (modules/bulk-details.js), or the product itself afterwards.
+ *
  * One notification per shop, a few seconds after the last approval, so offers approved together ("Approve all") are
  * announced together. Each offer is announced once: approving the same product again sends nothing.
  */
 const db = require('../db');
 const productOffers = require('./productOffers');
+const { bulkPricesOf } = require('./bulkPrice');
+const { ensureBulkSchema } = require('./bulkListings');
+const { sellingPrice } = require('./productPrice');
 const webPush = require('./webPush');
 const { productOnWebsiteSql } = require('./storeType');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
@@ -30,6 +36,10 @@ const OFFER_KEY = "concat_ws('|', sp.offer_type, sp.offer_value, extract(epoch F
 const ON_SALE = `COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
        AND COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1
        AND ${productOnWebsiteSql()}`;
+
+/** Identifies a bulk price of a variant; same text as bulkKey(). Another price or minimum is announced again. */
+const BULK_KEY = "concat_ws('|', 'bulk', ceil(l.min_qty)::bigint, l.price_per_unit)";
+const bulkKey = (t) => `bulk|${t.minQty}|${t.price.toFixed(2)}`;
 
 let ready = null;
 function ensureOfferNotificationSchema() {
@@ -52,6 +62,8 @@ function ensureOfferNotificationSchema() {
         ends_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      -- set on a bulk price notification: shown while the listing still has this price
+      ALTER TABLE dbo.commerza_offer_notifications ADD COLUMN IF NOT EXISTS bulk_key VARCHAR(120);
     `).catch((e) => {
       ready = null;
       throw e;
@@ -92,6 +104,47 @@ function buildNotification(rows, nowMs = Date.now()) {
   };
 }
 
+/** Products of `sprids` the website sells now with a bulk price below the price of one: [{ r, normal, tier }]. */
+async function bulkDeals(sprids) {
+  const tiers = await bulkPricesOf(sprids);
+  if (!tiers.size) return [];
+  const rows = await db.query(
+    DB,
+    `SELECT sp.sprid, sp.mprid, mp.producttitle, pm.pmid, sp.actualprice, sp.sellmrp, sp.dap, sp.offer_type,
+            sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end
+     FROM dbo.ims_subproduct sp
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+     WHERE sp.sprid = ANY(@ids::bigint[]) AND ${ON_SALE}`,
+    { ids: [...tiers.keys()] }
+  );
+  return rows.flatMap((r) => {
+    const normal = sellingPrice(r);
+    return tiers.get(Number(r.sprid)).filter((tier) => tier.price < normal.price).map((tier) => ({ r, normal, tier }));
+  });
+}
+
+/** Notification for one shop's approved bulk prices: "Basmati Rice, MRP ₹33. Buy 10 or more at ₹28 each." */
+function buildBulkNotification(deals) {
+  const off = (d) => 1 - d.tier.price / d.normal.mrp;
+  const { r, normal, tier } = [...deals].sort((a, b) => off(b) - off(a))[0]; // the biggest saving leads
+  const others = new Set(deals.map((d) => Number(d.r.mprid))).size - 1;
+  const pcs = tier.unit === 'pcs';
+  const unit = pcs ? '' : ` ${tier.unit}`;
+  let range = `${tier.minQty}${unit}`;
+  if (tier.maxQty === null) range += ' or more';
+  else if (tier.maxQty > tier.minQty) range = `${tier.minQty} to ${tier.maxQty}${unit}`;
+  const more = others > 0 ? ` ${others} more product${others === 1 ? '' : 's'} at a bulk price.` : '';
+  return {
+    pmid: Number(r.pmid),
+    sprid: Number(r.sprid),
+    title: 'Best choice!',
+    body: `${String(r.producttitle || '').trim()}, MRP ${rupees(normal.mrp)}. Buy ${range} at ${rupees(tier.price)} ${pcs ? 'each' : `per ${tier.unit}`}.${more}`,
+    endsAt: null,
+    bulkKey: bulkKey(tier),
+  };
+}
+
 /** Full address of an uploaded image: a browser notification is shown outside the website. '' when there is none. */
 function publicImageUrl(raw) {
   const s = String(raw || '').trim();
@@ -103,7 +156,7 @@ function publicImageUrl(raw) {
 /** Recent notifications whose offer still runs, newest first; ids: only these. */
 async function listOfferNotifications(ids = null) {
   await ensureCommerzaSchema();
-  await ensureOfferNotificationSchema();
+  await Promise.all([ensureOfferNotificationSchema(), ensureBulkSchema()]);
   const rows = await db.query(
     DB,
     `SELECT n.id, n.pmid, n.sprid, n.title, n.body, n.created_at, mp.producttitle, sp.productimages, pm.companyname AS shop_name,
@@ -113,7 +166,11 @@ async function listOfferNotifications(ids = null) {
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      JOIN dbo.portal_master pm ON pm.pmid = n.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = n.pmid
-     WHERE (n.ends_at IS NULL OR n.ends_at > NOW()) AND sp.offer_type IS NOT NULL AND ${ON_SALE}
+     WHERE (n.ends_at IS NULL OR n.ends_at > NOW()) AND ${ON_SALE}
+       AND CASE WHEN n.bulk_key IS NULL THEN sp.offer_type IS NOT NULL ELSE EXISTS (
+         SELECT 1 FROM dbo.commerza_bulk_listings l
+         WHERE l.sprid = n.sprid AND l.status = 'approved' AND ${BULK_KEY} = n.bulk_key
+           AND (l.available_qty IS NULL OR l.available_qty >= l.min_qty)) END
        AND (@ids::int[] IS NULL OR n.id = ANY(@ids::int[]))
      ORDER BY n.id DESC LIMIT ${LIST_LIMIT}`,
     { ids }
@@ -136,7 +193,7 @@ async function processWaitingOffers() {
   // Taken first, so two servers never announce the same offer twice.
   const claimed = await db.query(
     DB,
-    'UPDATE dbo.commerza_offer_notification_items SET processed_at = NOW() WHERE processed_at IS NULL RETURNING id'
+    'UPDATE dbo.commerza_offer_notification_items SET processed_at = NOW() WHERE processed_at IS NULL RETURNING id, sprid, offer_key'
   );
   if (!claimed.length) return 0;
   const rows = await db.query(
@@ -152,17 +209,25 @@ async function processWaitingOffers() {
      WHERE q.id = ANY(@ids::int[]) AND ${ON_SALE}`,
     { ids: claimed.map((r) => Number(r.id)) }
   );
-  const shops = new Map();
-  for (const r of rows) shops.set(Number(r.pmid), [...(shops.get(Number(r.pmid)) || []), r]);
+  const byShop = (list, pmidOf) => {
+    const shops = new Map();
+    for (const x of list) shops.set(Number(pmidOf(x)), [...(shops.get(Number(pmidOf(x))) || []), x]);
+    return [...shops.values()];
+  };
+  const waiting = new Set(claimed.map((c) => `${c.sprid} ${c.offer_key}`));
+  const bulk = claimed.filter((c) => c.offer_key.startsWith('bulk|'));
+  const deals = (await bulkDeals(bulk.map((c) => c.sprid))).filter((d) => waiting.has(`${d.r.sprid} ${bulkKey(d.tier)}`));
   const ids = [];
-  for (const list of shops.values()) {
-    const n = buildNotification(list);
+  for (const n of [
+    ...byShop(rows, (r) => r.pmid).map((list) => buildNotification(list)),
+    ...byShop(deals, (d) => d.r.pmid).map((list) => buildBulkNotification(list)),
+  ]) {
     if (!n) continue;
     const row = await db.queryOne(
       DB,
-      `INSERT INTO dbo.commerza_offer_notifications (pmid, sprid, title, body, ends_at)
-       VALUES (@pmid, @sprid, @title, @body, @endsAt) RETURNING id`,
-      n
+      `INSERT INTO dbo.commerza_offer_notifications (pmid, sprid, title, body, ends_at, bulk_key)
+       VALUES (@pmid, @sprid, @title, @body, @endsAt, @bulkKey) RETURNING id`,
+      { bulkKey: null, ...n }
     );
     ids.push(Number(row.id));
   }
@@ -190,7 +255,7 @@ function scheduleProcessing() {
   timer.unref?.();
 }
 
-/** Announces the approved variants among `sprids` that have an offer. Never throws: the approval is already saved. */
+/** Announces the approved variants among `sprids` that have an offer or a bulk price. Never throws: the approval is already saved. */
 async function announceOffers(sprids) {
   const ids = [...new Set((sprids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
   if (!ids.length) return 0;
@@ -207,7 +272,17 @@ async function announceOffers(sprids) {
       { ids }
     );
     if (added) scheduleProcessing();
-    return added;
+    let bulkAdded = 0;
+    for (const { r, tier } of await bulkDeals(ids)) {
+      bulkAdded += await db.exec(
+        DB,
+        `INSERT INTO dbo.commerza_offer_notification_items (sprid, offer_key) VALUES (@sprid, @key)
+         ON CONFLICT (sprid, offer_key) DO NOTHING`,
+        { sprid: Number(r.sprid), key: bulkKey(tier) }
+      );
+    }
+    if (bulkAdded) scheduleProcessing();
+    return added + bulkAdded;
   } catch (e) {
     console.error('[offer-notifications] not announced:', e.message);
     return 0;

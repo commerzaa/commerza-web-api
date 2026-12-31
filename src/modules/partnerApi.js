@@ -57,6 +57,8 @@ const { STORE_TYPE, parseSellOnline, sellOnlineOfNew } = require('../lib/storeTy
 const gstRates = require('../lib/gstRates');
 const { suggestHsn } = require('../lib/hsnSuggest');
 const productOffers = require('../lib/productOffers');
+const productNotifications = require('../lib/productNotifications');
+const orderStock = require('../lib/orderStock');
 const priceRequests = require('../lib/productPriceRequests');
 const orderInvoice = require('../lib/orderInvoice');
 const router = express.Router();
@@ -3692,6 +3694,10 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
 
     return { mprid: Number(nextMprid), sprid: sprids[0], sprids, bulkListingId, variantBulkIds };
   });
+  productNotifications.productSubmitted({ mprid: created.mprid });
+  // One notification for the product, whichever of its sizes have bulk details.
+  const bulkId = created.bulkListingId || created.variantBulkIds[0];
+  if (bulkId) productNotifications.bulkRequested({ id: bulkId });
 
   const offerNote = offer
     ? ` Offer: ${offer.type === 'percent' ? `${offer.value}%` : `₹${offer.value}`} off for ${offer.days} day${offer.days === 1 ? '' : 's'} from ${offer.startDate}${offer.dailyStart ? `, ${productOffers.timeLabel(offer.dailyStart)} to ${productOffers.timeLabel(offer.dailyEnd)} each day` : ''}.`
@@ -4062,6 +4068,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     }
     return { uploadId, products: out, replaced, newSubcategories: newSubs, offers: rows.filter((r) => r.offer).length };
   });
+  productNotifications.productsImported({ pmid, uploadId: created.uploadId, count: created.products.length });
   // Live at once, so their offers are announced to customers too.
   if (created.offers) await require('../lib/offerNotifications').announceOffers(created.products.filter((p) => p.sellOnline).map((p) => p.sprid));
   const offlineCount = created.products.filter((p) => !p.sellOnline).length;
@@ -4181,6 +4188,7 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
     });
   });
 
+  productNotifications.productSubmitted({ mprid });
   res.status(201).json({ status: 'true', message: 'Variant added and submitted for approval', mprid, sprid });
 }));
 
@@ -4194,7 +4202,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
 
   const existing = await db.queryOne(
     DB,
-    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, sp.actualprice, COALESCE(sp.isverified, 0) AS isverified, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
+    `SELECT sp.sprid, sp.mprid, mp.catid, sp.sellmrp, sp.dap, sp.actualprice, COALESCE(sp.stocknet, sp.qty, 0) AS current_stock, COALESCE(sp.isverified, 0) AS isverified, COALESCE(NULLIF(sp.hsn, ''), m.hsn_code, '') AS hsn
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN commerza_product_meta m ON m.sprid = sp.sprid
@@ -4247,6 +4255,7 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
   const holdPrice = wasApproved && priceChanged;
   const sell = sellOnlineChange(req.subscriptionState.storeType, b.sellOnline);
   if (sell.error) return res.status(400).json({ status: 'false', message: sell.error });
+  const stockVal = b.stock !== undefined ? Math.max(0, parseInt(b.stock, 10) || 0) : null;
 
   await db.tx(DB, async (t) => {
     await t.query(
@@ -4273,7 +4282,6 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       }
     );
 
-    const stockVal = b.stock !== undefined ? Math.max(0, parseInt(b.stock, 10) || 0) : null;
     const imagesStr = (b.thumbnailUrl !== undefined || Array.isArray(b.galleryImages))
       ? buildImagesString(b.thumbnailUrl, b.galleryImages, b.productImages)
       : (b.productImages ?? null);
@@ -4417,6 +4425,10 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     }
   });
 
+  if (stockVal !== null) productNotifications.stockChanged({ sprid, before: existing.current_stock, after: stockVal });
+  // A rejected product that was edited waits for admin again.
+  if (Number(existing.isverified) === 2) productNotifications.productSubmitted({ mprid: Number(existing.mprid) });
+
   res.json({
     status: 'true',
     priceChangePending: holdPrice,
@@ -4440,17 +4452,18 @@ router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubs
   );
   if (!existing) return res.status(404).json({ status: 'false', message: 'Product not found' });
 
-  const currentStock = Number(existing.current_stock || 0);
-  const hasDelta = req.body?.delta !== undefined && req.body?.delta !== null && req.body?.delta !== '';
-  const deltaRaw = hasDelta ? parseInt(req.body.delta, 10) || 0 : null;
-  const nextStock = deltaRaw !== null
-    ? Math.max(0, currentStock + deltaRaw)
-    : Math.max(0, parseInt(req.body?.stock ?? 0, 10) || 0);
-  const diff = nextStock - currentStock;
-  const addIn = diff > 0 ? diff : 0;
-  const addOut = diff < 0 ? Math.abs(diff) : 0;
-
-  await db.tx(DB, async (t) => {
+  // Read again under lock: an order can sell some between loading the page and saving.
+  const { currentStock, nextStock } = await db.tx(DB, async (t) => {
+    const locked = await t.queryOne('SELECT COALESCE(stocknet, qty, 0) AS current_stock FROM ims_subproduct WHERE sprid = @sprid FOR UPDATE', { sprid });
+    const currentStock = Number(locked.current_stock || 0);
+    const hasDelta = req.body?.delta !== undefined && req.body?.delta !== null && req.body?.delta !== '';
+    const deltaRaw = hasDelta ? parseInt(req.body.delta, 10) || 0 : null;
+    const nextStock = deltaRaw !== null
+      ? Math.max(0, currentStock + deltaRaw)
+      : Math.max(0, parseInt(req.body?.stock ?? 0, 10) || 0);
+    const diff = nextStock - currentStock;
+    const addIn = diff > 0 ? diff : 0;
+    const addOut = diff < 0 ? Math.abs(diff) : 0;
     await t.query(
       `UPDATE ims_subproduct
        SET qty = @nextStock,
@@ -4465,7 +4478,9 @@ router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubs
       'UPDATE ims_masterproduct SET modifydate = NOW() WHERE mprid = @mprid',
       { mprid: Number(existing.mprid) }
     );
+    return { currentStock, nextStock };
   });
+  productNotifications.stockChanged({ sprid, before: currentStock, after: nextStock });
   res.json({ status: 'true', message: 'Stock updated', stock: nextStock });
 }));
 
@@ -5137,6 +5152,33 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     if (customer?.referred_member_regno) referralMemberRegno = Number(customer.referred_member_regno);
   }
 
+  // Verify Razorpay payment signature if provided
+  let verifiedRazorpay = null;
+  if (b.razorpayPayment && typeof b.razorpayPayment === 'object') {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = b.razorpayPayment;
+    const { keySecret, enabled } = getRazorpayConfig();
+    if (!enabled) {
+      return res.status(503).json({ status: 'false', message: 'Razorpay is not configured on the server' });
+    }
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ status: 'false', message: 'Incomplete Razorpay payment verification payload' });
+    }
+    const crypto = require('crypto');
+    const expectedSig = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${String(razorpay_order_id)}|${String(razorpay_payment_id)}`)
+      .digest('hex');
+    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return res.status(400).json({ status: 'false', message: 'Invalid Razorpay payment signature' });
+    }
+    verifiedRazorpay = {
+      orderId: String(razorpay_order_id),
+      paymentId: String(razorpay_payment_id),
+    };
+  }
+
   // Group by store and calculate each order from the server-side live delivery quote.
   const quote = await calculateStoreDeliveryQuotes({
     items,
@@ -5149,11 +5191,14 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     cod: String(b.paymentMethod || '').toUpperCase() === 'COD',
   });
   // Prices and totals come from the database (calculateStoreDeliveryQuotes); refuse items that cannot be ordered.
-  if (quote.unavailableItems.length > 0) {
+  // Already paid online and someone else bought the last ones meanwhile: the order is still saved, so the payment is
+  // never left without an order; the shop restocks, or cancels it and admin refunds.
+  const refused = verifiedRazorpay ? quote.unavailableItems.filter((it) => !it.stockOnly) : quote.unavailableItems;
+  if (refused.length > 0) {
     return res.status(400).json({
       status: 'false',
-      message: `Some items cannot be ordered: ${quote.unavailableItems.map((it) => `${it.name} (${it.reason})`).join(', ')}`,
-      unavailableItems: quote.unavailableItems,
+      message: `Some items cannot be ordered: ${refused.map((it) => `${it.name} (${it.reason})`).join(', ')}`,
+      unavailableItems: refused,
     });
   }
   if (quote.stores.length === 0) {
@@ -5186,33 +5231,6 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
     }
   }
 
-  // Verify Razorpay payment signature if provided
-  let verifiedRazorpay = null;
-  if (b.razorpayPayment && typeof b.razorpayPayment === 'object') {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = b.razorpayPayment;
-    const { keySecret, enabled } = getRazorpayConfig();
-    if (!enabled) {
-      return res.status(503).json({ status: 'false', message: 'Razorpay is not configured on the server' });
-    }
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ status: 'false', message: 'Incomplete Razorpay payment verification payload' });
-    }
-    const crypto = require('crypto');
-    const expectedSig = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${String(razorpay_order_id)}|${String(razorpay_payment_id)}`)
-      .digest('hex');
-    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
-    const expectedBuf = Buffer.from(expectedSig, 'utf8');
-    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
-      return res.status(400).json({ status: 'false', message: 'Invalid Razorpay payment signature' });
-    }
-    verifiedRazorpay = {
-      orderId: String(razorpay_order_id),
-      paymentId: String(razorpay_payment_id),
-    };
-  }
-
   // Items bought through the seller's share link ({ sprid, shareRef }): the seller earns the variant's cashback points.
   const sharersBySprid = await sharePoints.shareRefsFromItems(items)
     .catch((e) => { console.error('shareRefsFromItems:', e.message); return new Map(); });
@@ -5237,6 +5255,18 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   const createdOrders = [];
   let idx = 0;
 
+  // The stock of the whole cart is taken first, so of two customers buying the last piece only one gets it, and a cart
+  // of several shops is placed completely or not at all.
+  let taken;
+  try {
+    taken = await orderStock.reserve(quote.stores.flatMap((s) => s.items), { allowShort: Boolean(verifiedRazorpay) });
+  } catch (e) {
+    if (!(e instanceof orderStock.StockError)) throw e;
+    return res.status(409).json({ status: 'false', code: 'OUT_OF_STOCK', message: e.message, unavailableItems: e.unavailableItems });
+  }
+  const unsaved = new Set(quote.stores); // shops whose order is not saved yet
+
+  try {
   for (const storeQuote of quote.stores) {
     idx += 1;
     const pmid = storeQuote.pmid;
@@ -5312,9 +5342,11 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
           items: JSON.stringify(storeQuote.items),
         }
       );
+      await orderStock.recordTx(t, row.id, storeQuote.items, taken);
       const routing = await routeOrderToTerritoryFranchise(row, storeQuote, t);
       return { row, routing };
     });
+    unsaved.delete(storeQuote);
     const { row, routing } = created;
     if (row && customerClid && referralMemberRegno) {
       await db.exec(DB,
@@ -5362,6 +5394,11 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
       warehouse: routing.warehouseSnapshot || null,
     });
   }
+  } catch (e) {
+    await orderStock.release([...unsaved].flatMap((s) => s.items), taken)
+      .catch((err) => console.error('[orderStock] release after a failed order:', err.message));
+    throw e;
+  }
 
   const releasedOrders = createdOrders.filter((order) => order.routingStatus === 'sent_to_shop');
   if (releasedOrders.length > 0) {
@@ -5386,7 +5423,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
 
 // ---- Merchant / Franchise Order Placement for Customer -------------------------------------
 router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
-  await ensureDispatchSchema();
+  await Promise.all([ensureDispatchSchema(), orderStock.ensureOrderStockSchema()]);
   const pmid = Number(req.user.pmid);
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
@@ -5410,8 +5447,19 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
     : 'merchant';
   const method = String(b.deliveryMethod || 'local').toLowerCase();
 
-  const row = await db.queryOne(
+  // Only the shop's own products are counted.
+  const lines = orderStock.linesOf(items);
+  const own = new Set((lines.length ? await db.query(
     DB,
+    'SELECT sp.sprid FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid WHERE sp.sprid = ANY(@ids::bigint[]) AND mp.companyid = @pmid',
+    { ids: lines.map((l) => l.sprid), pmid }
+  ) : []).map((p) => Number(p.sprid)));
+
+  let row;
+  try {
+  row = await db.tx(DB, async (t) => {
+  const taken = await orderStock.takeTx(t, lines.filter((l) => own.has(l.sprid)));
+  const saved = await t.queryOne(
     `INSERT INTO commerza_orders (
        order_number, pmid, customer_name, customer_phone, customer_email,
        delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
@@ -5443,6 +5491,13 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
       items: JSON.stringify(items),
     }
   );
+  await orderStock.recordTx(t, saved.id, items, taken);
+  return saved;
+  });
+  } catch (e) {
+    if (!(e instanceof orderStock.StockError)) throw e;
+    return res.status(409).json({ status: 'false', code: 'OUT_OF_STOCK', message: e.message, unavailableItems: e.unavailableItems });
+  }
 
   let notifiedRiders = [];
   if (row && method === 'local') {
@@ -6347,11 +6402,15 @@ router.patch('/api/partner/orders/:id/status', ...guard, requireApprovedSubscrip
   }
   if (String(existing.fulfillment_status || '').toLowerCase() === 'pending' && !['pending', 'cancelled'].includes(status)
     && !(await reserveOrderCpBeforeAccept(id, pmid, res))) return;
-  const updatedOrder = await db.queryOne(
-    DB,
-    'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid RETURNING *',
-    { id, pmid, status }
-  );
+  await orderStock.ensureOrderStockSchema();
+  const updatedOrder = await db.tx(DB, async (t) => {
+    const row = await t.queryOne(
+      'UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW() WHERE id = @id AND pmid = @pmid RETURNING *',
+      { id, pmid, status }
+    );
+    if (row) await orderStock.syncTx(t, id); // cancelled: the stock goes back; reopened: it is taken again
+    return row;
+  });
   if (!updatedOrder) return res.status(404).json({ status: 'false', message: 'Order not found' });
   // Delivered: credit the referral cashback and share CP once the order is also paid (settle checks that).
   // Cancelled: pending share CP is reversed.

@@ -64,11 +64,15 @@ router.post('/api/shiprocket/webhook', asyncHandler(async (req, res) => {
   else if (lower.includes('cancel')) orderStatus = 'cancelled';
 
   if (orderStatus && shipment.order_id) {
-    await db.query(
-      'shopping',
-      'UPDATE commerza_orders SET fulfillment_status = @st, updated_at = NOW() WHERE id = @oid',
-      { st: orderStatus, oid: shipment.order_id }
-    );
+    const orderStock = require('../lib/orderStock');
+    await orderStock.ensureOrderStockSchema();
+    await db.tx('shopping', async (t) => {
+      await t.exec(
+        'UPDATE commerza_orders SET fulfillment_status = @st, updated_at = NOW() WHERE id = @oid',
+        { st: orderStatus, oid: shipment.order_id }
+      );
+      await orderStock.syncTx(t, shipment.order_id); // cancelled: the stock goes back
+    });
     if (orderStatus === 'out_for_delivery') await require('../lib/orderSms').sendDeliveryOtp(shipment.order_id);
     if (orderStatus === 'delivered' && !lower.includes('undeliver')) require('../lib/orderSms').notifyDelivered(shipment.order_id); // customer SMS
     if (['delivered', 'cancelled'].includes(orderStatus)) {

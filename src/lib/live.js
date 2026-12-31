@@ -363,6 +363,7 @@ const CATALOG_WRITES = [
   [/./, /^\/api\/admin\/shops\/\d+(\/(verify|toggle-active))?$/],
   [/./, /^\/api\/admin\/(category-groups|categories|subcategories|subsubcategories)(\/|$)/],
   [/./, /^\/api\/admin\/website\/offers(\/|$)/],
+  [/./, /^\/api\/(partner\/bulk\/listings|admin\/bulk-listings)(\/|$)/], // bulk prices (lib/bulkPrice.js)
 ];
 let catalogFlush = null;
 

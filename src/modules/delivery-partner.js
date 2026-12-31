@@ -1646,8 +1646,10 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
       return res.status(400).json({ status: 'false', message: 'Customer Delivery OTP must be verified before marking delivered' });
     }
   }
-  await db.exec(
-    DB,
+  const orderStock = require('../lib/orderStock');
+  await orderStock.ensureOrderStockSchema();
+  await db.tx(DB, async (t) => {
+    const changed = await t.query(
     `UPDATE dbo.commerza_orders
      SET fulfillment_status = @status,
          rider_stage = @stage,
@@ -1657,9 +1659,13 @@ router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (re
              FROM dbo.commerza_orders WHERE id = @id
            )
        AND assigned_delivery_user_id = @uid
-       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'`,
+       AND lower(COALESCE(fulfillment_status, '')) <> 'cancelled'
+     RETURNING id`,
     { id, uid: req.user.uid, status: dbStatus, stage: dbStage }
-  );
+    );
+    // Cancelled: the stock of every store's order goes back.
+    for (const o of changed.sort((a, b) => a.id - b.id)) await orderStock.syncTx(t, o.id);
+  });
   if (dbStatus === 'out_for_delivery') {
     await orderSms.ensureDeliveryOtp(id);
     await orderSms.sendDeliveryOtp(id);

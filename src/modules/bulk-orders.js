@@ -577,6 +577,8 @@ async function moveStock(t, listingId, delta) {
        WHERE sprid = @sprid`,
       { sprid: l.sprid, d: delta }
     );
+    const before = Number(p.stocknet || 0);
+    t.afterCommit(() => { require('../lib/productNotifications').stockChanged({ sprid: Number(l.sprid), before, after: Math.max(0, before - Number(delta)) }); });
   }
   return {};
 }

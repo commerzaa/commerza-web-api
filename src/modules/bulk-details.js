@@ -57,6 +57,8 @@ const { bulkViewer, viewerAreaText, deliveryAreaOut, deliveryAreasOut } = requir
 const { requireApprovedSubscription } = require('./partnerApi');
 
 const { marketersFor } = require('../lib/bulkCommission');
+const productNotifications = require('../lib/productNotifications');
+const { announceOffers } = require('../lib/offerNotifications');
 
 const router = express.Router();
 const DB = 'shopping';
@@ -158,6 +160,7 @@ router.post('/api/partner/bulk/listings', ...partnerGuard, requireApprovedSubscr
   const { error, values } = await readListing(req.body, pmid);
   if (error) return bad(res, error);
   const row = await insertListing(values, { pmid, regno: req.bulkRegno });
+  productNotifications.bulkRequested({ id: Number(row.id) });
   res.status(201).json({ status: 'true', message: 'Bulk details sent to admin for approval', listing: listingOut(row) });
 }));
 
@@ -183,6 +186,8 @@ router.put('/api/partner/bulk/listings/:id', ...partnerGuard, requireApprovedSub
     { id, pmid, ...values }
   );
   if (!row) return notFound(res);
+  // Still waiting from before: admin was told already.
+  if (current.status !== 'pending') productNotifications.bulkRequested({ id });
   res.json({ status: 'true', message: 'Bulk details updated and sent to admin for approval', listing: listingOut(row) });
 }));
 
@@ -322,6 +327,8 @@ router.post('/api/admin/bulk-listings/:id/approve', ...adminGuard, asyncHandler(
     { ...params, note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
   );
   if (!row) return bad(res, 'This listing is not pending any more, or the seller changed it. Reload the page.');
+  productNotifications.bulkReviewed({ id: Number(row.id), status: 'approved' });
+  await announceOffers([row.sprid]); // customers: "Best choice", when the website sells it at this price
   res.json({ status: 'true', message: `${row.product_name} approved and listed for Bulk Sellers`, listing: listingOut(row) });
 }));
 
@@ -396,6 +403,7 @@ router.post('/api/admin/bulk-listings/:id/reject', ...adminGuard, asyncHandler(a
     { id: posId(req.params.id), reason, by: String(req.user.userName || 'admin').slice(0, 120) }
   );
   if (!row) return bad(res, 'Bulk listing not found or already rejected');
+  productNotifications.bulkReviewed({ id: Number(row.id), status: 'rejected' });
   res.json({ status: 'true', message: `${row.product_name} rejected`, listing: listingOut(row) });
 }));
 

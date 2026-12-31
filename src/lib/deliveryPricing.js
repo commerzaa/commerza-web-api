@@ -4,6 +4,7 @@ const db = require('../db');
 const { haversineKm } = require('./deliveryDispatch');
 const shiprocket = require('./shiprocket');
 const { sellingPrice, unavailableReason } = require('./productPrice');
+const { bulkPricesOf, bulkPriceFor } = require('./bulkPrice');
 const { productOnWebsiteSql } = require('./storeType');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
 const gstRates = require('./gstRates');
@@ -398,8 +399,9 @@ async function calculateStoreDeliveryQuotes({
     }
   }
 
+  const bulkPrices = await bulkPricesOf(sprids);
   const groupedByShop = new Map();
-  // Items that cannot be ordered as sent ({ sprid, name, quantity, reason }); unknown products are left out of the
+  // Items that cannot be ordered as sent ({ sprid, name, quantity, reason, stockOnly }); unknown products are left out of the
   // quote, the rest are still priced so the cart can show them. Order placement rejects the order when any is listed.
   const unavailableItems = [];
   // One line per product: repeated lines of the same product are added up, so together they are checked against
@@ -421,11 +423,14 @@ async function calculateStoreDeliveryQuotes({
         name: String(dbMeta?.producttitle || rawItem.name || `Product #${sprid}`),
         quantity: qty,
         reason,
+        stockOnly: !unavailableReason(dbMeta && { ...dbMeta, isoutofstock: false, stocknet: null }, qty), // only the stock is short
       });
     }
     if (!dbMeta) continue;
     const pmid = parseInt(dbMeta.pmid, 10) || 1;
-    const price = sellingPrice(dbMeta).price;
+    const normalPrice = sellingPrice(dbMeta).price;
+    const bulk = bulkPriceFor(bulkPrices.get(sprid), qty, normalPrice); // enough units for the seller's bulk price
+    const price = bulk ? bulk.price : normalPrice;
     const shippingPerUnit = Number(dbMeta.shippingcharges) || 0;
 
     if (!groupedByShop.has(pmid)) {
@@ -449,6 +454,7 @@ async function calculateStoreDeliveryQuotes({
       quantity: qty,
       qty,
       price,
+      ...(bulk ? { normalPrice, bulkListingId: bulk.listingId } : {}),
       shippingCharges: shippingPerUnit,
       lineShippingFee: Number((shippingPerUnit * qty).toFixed(2)),
       weightKg: Number(dbMeta.weight_kg || 0),

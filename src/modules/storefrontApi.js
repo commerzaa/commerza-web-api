@@ -12,6 +12,7 @@ const { sellingPrice } = require('../lib/productPrice');
 const { shopLogoSql } = require('../lib/shopLogo');
 const { storefrontOffer } = require('../lib/productOffers');
 const { listOfferNotifications } = require('../lib/offerNotifications');
+const { bulkPricesOf, publicTiers } = require('../lib/bulkPrice');
 const webPush = require('../lib/webPush');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
 const { auth, optionalAuth, requireType } = require('../middleware/auth');
@@ -80,7 +81,7 @@ function groupIcon(name) {
   return 'bi-grid';
 }
 
-function mapProductRow(r, attrs = []) {
+function mapProductRow(r, attrs = [], bulkTiers = []) {
   // Same rule as order pricing (lib/productPrice), so the order total matches what the storefront shows.
   const { mrp, price } = sellingPrice(r);
   const originalPrice = mrp > price ? mrp : price;
@@ -167,6 +168,8 @@ function mapProductRow(r, attrs = []) {
     offerEndAt: r.offer_end_at || null,
     // Running seller offer (live now, or later today / soon): price, normal price, label and timing for the card.
     offer: storefrontOffer(r),
+    // Lower price per unit from a minimum quantity on: [{ minQty, maxQty, price }] (lib/bulkPrice).
+    bulkPrices: publicTiers(bulkTiers),
     tags: [r.productcode, r.groupname, r.catname, r.scatname, brandName, r.color, r.size]
       .filter((t) => typeof t === 'string' && t.trim().length > 0),
   };
@@ -524,9 +527,10 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     ),
   ]);
 
+  const bulkPrices = await bulkPricesOf(rows.map((r) => r.sprid));
   res.json({
     status: 'true',
-    products: rows.map((r) => mapProductRow(r)),
+    products: rows.map((r) => mapProductRow(r, [], bulkPrices.get(Number(r.sprid)))),
     pagination: buildPagination(page, limit, total),
   });
 }));
@@ -685,10 +689,12 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
     attrsBySprid[a.sprid].push(a);
   }
 
+  const bulkPrices = await bulkPricesOf(allSprids);
+  const out = (r) => mapProductRow(r, attrsBySprid[r.sprid] || [], bulkPrices.get(Number(r.sprid)));
   res.json({
     status: 'true',
-    product: mapProductRow(row, attrsBySprid[row.sprid] || []),
-    variants: variants.map((v) => mapProductRow(v, attrsBySprid[v.sprid] || [])),
+    product: out(row),
+    variants: variants.map(out),
   });
 }));
 

@@ -28,6 +28,8 @@ const { readPackageArea } = require('../lib/packageArea');
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
 const priceRequests = require('../lib/productPriceRequests');
 const { announceOffers } = require('../lib/offerNotifications');
+const productNotifications = require('../lib/productNotifications');
+const orderStock = require('../lib/orderStock');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
 const { emitShopOrderEvent } = require('../lib/shopEvents');
 const orderEmails = require('../lib/orderEmails');
@@ -2116,6 +2118,16 @@ router.delete('/api/admin/subsubcategories/:subcatid', ...guard, asyncHandler(as
   res.json({ status: 'true', message: 'Sub-sub category deleted' });
 }));
 
+/** The variants a review to `isverified` really changes: the seller is not notified again about the others. */
+async function variantsToReview(sprids, isverified) {
+  const rows = await db.query(
+    DB,
+    'SELECT sprid FROM ims_subproduct WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) NOT IN (3, @isverified::int)',
+    { ids: sprids, isverified }
+  );
+  return rows.map((r) => Number(r.sprid));
+}
+
 router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { sprids, pmid, catid, action, remark = '' } = req.body || {};
@@ -2147,6 +2159,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
     return res.status(400).json({ status: 'false', message: 'No matching products selected to update' });
   }
 
+  const changed = await variantsToReview(targetIds, isverified);
   const updated = await db.exec(
     DB,
     'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, seller_off = false, modifydate = NOW() WHERE sprid = ANY(@ids::bigint[]) AND COALESCE(isverified, 0) <> 3',
@@ -2158,6 +2171,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
     { remark: cleanRemark, ids: targetIds }
   ).catch(() => { });
   announceProducts({ sprids: targetIds });
+  productNotifications.productsReviewed({ sprids: changed, action, remark: cleanRemark });
   if (action === 'approve') await announceOffers(targetIds);
 
   res.json({
@@ -2177,6 +2191,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
 
   const isverified = action === 'approve' ? 1 : 2;
   const isactive = action === 'approve';
+  const changed = await variantsToReview([sprid], isverified);
   const updated = await db.exec(
     DB,
     'UPDATE ims_subproduct SET isverified = @isverified, isactive = @isactive, seller_off = false, modifydate = NOW() WHERE sprid = @sprid AND COALESCE(isverified, 0) <> 3',
@@ -2190,6 +2205,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
     { sprid, remark: action === 'reject' ? String(remark) : '' }
   );
   announceProducts({ sprids: [sprid] });
+  productNotifications.productsReviewed({ sprids: changed, action, remark });
   if (action === 'approve') await announceOffers([sprid]);
 
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
@@ -2542,6 +2558,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
   if (!Number.isInteger(id) || !Object.hasOwn(ORDER_NEXT, status)) {
     return res.status(400).json({ status: 'false', message: 'Invalid order id or status' });
   }
+  await orderStock.ensureOrderStockSchema();
   const result = await db.tx(DB, async (t) => {
     const order = await t.queryOne('SELECT fulfillment_status AS st, delivery_method AS method, payment_status, referral_member_regno FROM commerza_orders WHERE id = @id FOR UPDATE', { id });
     if (!order) return [404, 'Order not found'];
@@ -2550,7 +2567,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
     const isPickup = String(order.method || '').toLowerCase() === 'pickup';
     if (isPickup && ['out_for_delivery', 'shipped'].includes(status)) return [409, 'A store pickup order cannot be sent out for delivery'];
     if (!isPickup && status === 'ready_for_pickup') return [409, 'Only store pickup orders can be marked ready for pickup'];
-    // Stock is not returned: placing an order does not deduct it. Refunds are paid manually, see /refund below.
+    // Refunds are paid manually, see /refund below.
     await t.exec(
       `UPDATE commerza_orders SET fulfillment_status = @status, updated_at = NOW(),
          payment_status = CASE WHEN NOT @cancel THEN payment_status
@@ -2559,6 +2576,7 @@ router.patch('/api/admin/orders/:id/status', ...guard, asyncHandler(async (req, 
        WHERE id = @id`,
       { id, status, cancel: status === 'cancelled' }
     );
+    await orderStock.syncTx(t, id); // cancelled: the stock goes back
     return [200, 'Order status updated'];
   });
   if (result[0] === 200) {
