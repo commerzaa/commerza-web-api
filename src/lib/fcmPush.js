@@ -6,7 +6,7 @@ const PushNotificationRepo = require('./PushNotificationRepo');
 
 const DB = 'shopping';
 const projectId = () => config.app.FcmProjectId || 'clusteroffer-74cf9';
-const FCM_URL = () => `https://fcm.googleapis.com/v1/projects/${projectId()}/messages:send`;
+const fcmUrlFor = (pid) => `https://fcm.googleapis.com/v1/projects/${pid || projectId()}/messages:send`;
 
 let fcmColumnsReady = null;
 function ensureFcmColumns() {
@@ -62,13 +62,15 @@ function isConfigured() {
   return Boolean(config.app.FcmServiceAccountFile);
 }
 
-async function sendToTokens(tokens, title, body, data = {}) {
+async function sendToTokens(tokens, title, body, data = {}, fcmOpts = {}) {
   const cleanTokens = [...new Set((tokens || []).map((t) => String(t || '').trim()).filter(Boolean))];
-  if (cleanTokens.length === 0 || !isConfigured()) return 0;
+  const targetServiceAccount = fcmOpts.serviceAccountFile || config.app.FcmServiceAccountFile;
+  const targetProjectId = fcmOpts.projectId || projectId();
+  if (cleanTokens.length === 0 || !targetServiceAccount) return 0;
 
   let accessToken;
   try {
-    accessToken = await PushNotificationRepo.GetAccessTokenAsync();
+    accessToken = await PushNotificationRepo.GetAccessTokenForFileAsync(targetServiceAccount);
   } catch (e) {
     console.error('[fcm] access token failed:', e.message);
     return 0;
@@ -113,7 +115,7 @@ async function sendToTokens(tokens, title, body, data = {}) {
                 : { priority: 'high' },
             },
           };
-      const res = await axios.post(FCM_URL(), payload, {
+      const res = await axios.post(fcmUrlFor(targetProjectId), payload, {
         headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
         validateStatus: () => true,
       });
@@ -192,7 +194,12 @@ async function notifyRiderIds(riderIds, title, body, data = {}) {
        WHERE id = ANY(@ids::int[]) AND COALESCE(fcm_token, '') <> ''`,
       { ids }
     );
-    return sendToTokens(rows.map((r) => r.fcm_token), title, body, data);
+    const riderProjectId = process.env.RIDER_FCM_PROJECT_ID || projectId();
+    const riderServiceAccountFile = process.env.RIDER_FCM_SERVICE_ACCOUNT_FILE || config.app.FcmServiceAccountFile;
+    return sendToTokens(rows.map((r) => r.fcm_token), title, body, data, {
+      projectId: riderProjectId,
+      serviceAccountFile: riderServiceAccountFile,
+    });
   } catch (e) {
     console.error('[fcm] notifyRiderIds:', e.message);
     return 0;
