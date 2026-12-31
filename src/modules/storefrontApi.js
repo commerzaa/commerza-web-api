@@ -690,11 +690,21 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
               pm.areaname, pm.active, pm.isverified,
               sd.city, sd.state, sd.landmark, sd.shop_category,
               sd.shop_logo_url, sd.shop_banner_url, sd.opening_time, sd.closing_time, sd.working_days,
+              COALESCE(w.latitude, sd.latitude) AS store_lat,
+              COALESCE(w.longitude, sd.longitude) AS store_lng,
               ds.local_delivery_enabled, ds.local_pincodes, ds.local_eta_text, ds.shiprocket_enabled,
+              LEAST(COALESCE(ds.local_radius_km, 5), 5) AS local_radius_km,
               COALESCE(pcnt.cnt, 0)::int AS product_count
        FROM dbo.portal_master pm
        LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
        LEFT JOIN dbo.commerza_shop_delivery_settings ds ON ds.pmid = pm.pmid
+       LEFT JOIN LATERAL (
+         SELECT wh.latitude, wh.longitude
+         FROM dbo.commerza_warehouses wh
+         WHERE wh.pmid = pm.pmid AND wh.is_active = TRUE
+         ORDER BY wh.is_primary DESC, wh.id ASC
+         LIMIT 1
+       ) w ON TRUE
        LEFT JOIN (
          SELECT mp.companyid AS pmid, COUNT(sp.sprid)::int AS cnt
          FROM dbo.ims_subproduct sp
@@ -754,6 +764,11 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
       verified: Number(r.isverified || 0) === 1,
       localDelivery: Boolean(r.local_delivery_enabled),
       deliveryEta: String(r.local_eta_text || 'Same day / Next day').trim(),
+      localRadiusKm: Number.isFinite(Number(r.local_radius_km)) && Number(r.local_radius_km) > 0
+        ? Math.min(Number(r.local_radius_km), 5)
+        : 5,
+      latitude: r.store_lat != null && Number.isFinite(Number(r.store_lat)) ? Number(r.store_lat) : null,
+      longitude: r.store_lng != null && Number.isFinite(Number(r.store_lng)) ? Number(r.store_lng) : null,
       shiprocketEnabled: Boolean(r.shiprocket_enabled),
       hours: opening && closing ? `${opening} - ${closing}` : '9:00 AM - 9:00 PM',
       workingDays: String(r.working_days || 'Mon - Sun').trim(),

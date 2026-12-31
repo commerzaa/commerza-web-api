@@ -1186,6 +1186,49 @@ router.post('/api/CustomerSetDefaultAddress', customerAuth, asyncHandler(async (
   return res.json({ status: 'true', message: 'Default address updated.', data: result.list });
 }));
 
+// Save customer's latest current GPS/selected location (for accurate local delivery ETA & nearby discovery)
+let currentLocColumnsReady = null;
+function ensureCurrentLocationColumns() {
+  if (!currentLocColumnsReady) {
+    currentLocColumnsReady = db.query(
+      'shopping',
+      `ALTER TABLE dbo.tbl_customerlogin
+         ADD COLUMN IF NOT EXISTS last_latitude DOUBLE PRECISION,
+         ADD COLUMN IF NOT EXISTS last_longitude DOUBLE PRECISION,
+         ADD COLUMN IF NOT EXISTS last_pincode VARCHAR(10),
+         ADD COLUMN IF NOT EXISTS last_city VARCHAR(120),
+         ADD COLUMN IF NOT EXISTS last_location_updated_at TIMESTAMPTZ;`
+    ).catch(() => { currentLocColumnsReady = null; });
+  }
+  return currentLocColumnsReady;
+}
+
+router.post('/api/customer/current-location', customerAuth, asyncHandler(async (req, res) => {
+  const clid = clidOf(req);
+  if (!clid) return fail(res, 'Customer session required.');
+  const lat = Number(req.body?.latitude);
+  const lng = Number(req.body?.longitude);
+  const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  const pincode = String(req.body?.pincode || '').replace(/\D/g, '').slice(0, 6);
+  const city = String(req.body?.city || '').trim().slice(0, 120);
+  if (!hasCoords && pincode.length !== 6) {
+    return fail(res, 'latitude/longitude or 6-digit pincode is required.');
+  }
+  await ensureCurrentLocationColumns();
+  await db.exec(
+    'shopping',
+    `UPDATE dbo.tbl_customerlogin
+        SET last_latitude = COALESCE(@lat, last_latitude),
+            last_longitude = COALESCE(@lng, last_longitude),
+            last_pincode = CASE WHEN @pin <> '' THEN @pin ELSE last_pincode END,
+            last_city = CASE WHEN @city <> '' THEN @city ELSE last_city END,
+            last_location_updated_at = NOW()
+      WHERE clid = @clid`,
+    { lat: hasCoords ? lat : null, lng: hasCoords ? lng : null, pin: pincode, city, clid }
+  );
+  return res.json({ status: 'true', message: 'Current location saved.' });
+}));
+
 // Register / refresh customer device FCM token for free push notifications
 router.post('/api/customer/fcm-token', customerAuth, asyncHandler(async (req, res) => {
   const clid = clidOf(req);
