@@ -583,6 +583,7 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
 }));
 
 const sharePointsLib = require('../lib/sharePoints');
+const { productOnWebsiteSql } = require('../lib/storeType');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 
 router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req, res) => {
@@ -598,6 +599,7 @@ router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req
     'COALESCE(sp.isverified, 0) = 1',
     'COALESCE(pm.active, true) = true',
     'COALESCE(pm.isverified, 0) = 1',
+    productOnWebsiteSql(),
     "(COALESCE(meta.cashback_points, 0) > 0 OR ab.abpid IS NOT NULL)",
   ];
   const params = { limit, offset };

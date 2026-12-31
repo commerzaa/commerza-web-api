@@ -53,6 +53,7 @@ const orderEmails = require('../lib/orderEmails');
 const { ensureBulkSchema, readListing, insertListing } = require('../lib/bulkListings');
 const { readProductFile, suggestCategory } = require('../lib/productFileImport');
 const sharePoints = require('../lib/sharePoints');
+const { STORE_TYPE, parseSellOnline, sellOnlineOfNew } = require('../lib/storeType');
 const gstRates = require('../lib/gstRates');
 const { suggestHsn } = require('../lib/hsnSuggest');
 const productOffers = require('../lib/productOffers');
@@ -310,7 +311,11 @@ async function getPartnerSubscriptionState(pmid) {
   // The package itself has no products ("Allow adding products" unticked): KYC or shop details cannot change that.
   const productsNotInPackage = Boolean(effectivePlan) && (!typeAllows || !planAllows || maxProducts <= 0);
 
+  // 0 none, 1 online, 2 offline, 3 online & offline (lib/storeType).
+  const storeType = Number(await db.scalar(DB, 'SELECT COALESCE(storetypeid, 0) FROM portal_master WHERE pmid = @pmid', { pmid }) || 0);
+
   return {
+    storeType,
     kycApproved,
     kycStatus,
     kycRemark,
@@ -1822,8 +1827,15 @@ router.put('/api/partner/profile', ...guard, asyncHandler(async (req, res) => {
   if (validationErr) {
     return res.status(400).json({ status: 'false', message: validationErr });
   }
+  // Merchant classification, store type and social media links (only sent for packages that can add products).
+  const shopLinks = require('../lib/shopLinks').readShopLinks(b);
+  if (shopLinks.error) return res.status(400).json({ status: 'false', message: shopLinks.error });
+  const linkColumns = Object.keys(shopLinks.values);
 
   await db.tx(DB, async (t) => {
+    if (linkColumns.length) {
+      await t.query(`UPDATE portal_master SET ${linkColumns.map((c) => `${c} = @${c}`).join(', ')} WHERE pmid = @pmid`, { pmid, ...shopLinks.values });
+    }
     await t.query(
       `UPDATE portal_master
        SET companyname = COALESCE(@companyName, companyname),
@@ -3200,6 +3212,7 @@ router.get('/api/partner/products', ...guard, asyncHandler(async (req, res) => {
             COALESCE(pm_meta.whats_in_box, '') AS whats_in_box,
             COALESCE(pm_meta.cashback_points, 0)::float AS cashback_points,
             pm_meta.gst_rate::float AS gst_rate,
+            COALESCE(pm_meta.sell_online, true) AS sell_online,
             COALESCE(NULLIF(sp.rejectremark, ''), pm_meta.reject_remark) AS reject_remark
      FROM ims_subproduct sp
      JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
@@ -3406,10 +3419,10 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
     `INSERT INTO commerza_product_meta (
        sprid, pmid, weight_kg, length_cm, breadth_cm, height_cm, hsn_code, discount_type, discount_value,
        manufacture_date, expiry_date, batch_no, shelf_life, country_of_origin, warranty_period, model_name, model_number, whats_in_box,
-       cashback_points, gst_rate, variant_name
+       cashback_points, gst_rate, variant_name, sell_online
      )
      VALUES (@sprid, @pmid, @w, @l, @br, @h, @hsn, @dType, @dVal, @mfgDate, @expDate, @batchNo, @shelfLife, @origin, @warranty, @modelName, @modelNo, @box,
-       @cashbackPoints, @gstRate, @variantName)`,
+       @cashbackPoints, @gstRate, @variantName, @sellOnline)`,
     {
       sprid: nextSprid,
       pmid,
@@ -3431,6 +3444,7 @@ async function insertVariantTx(t, { mprid, pmid, productCode, catid, subcatid, v
       modelNo: String(v.modelNumber || ''),
       box: String(v.whatsInBox || ''),
       variantName: String(v.variantName || '').trim(),
+      sellOnline: v.sellOnline !== false,
       cashbackPoints,
     }
   );
@@ -3499,6 +3513,16 @@ async function insertMasterProductTx(t, { pmid, plid, b }) {
   return { mprid: Number(mprid), productCode, catid, subcatid };
 }
 
+/** Online / offline is chosen for the whole product: every variant gets the same. */
+async function setSellOnlineTx(t, { mprid, pmid, sellOnline }) {
+  await t.query(
+    `INSERT INTO commerza_product_meta (sprid, pmid, sell_online)
+     SELECT sprid, @pmid, @sellOnline FROM ims_subproduct WHERE mprid = @mprid
+     ON CONFLICT (sprid) DO UPDATE SET sell_online = EXCLUDED.sell_online`,
+    { mprid, pmid, sellOnline }
+  );
+}
+
 router.post('/api/partner/products', ...guard, requireApprovedSubscription, requireKycForNewProducts, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -3563,6 +3587,10 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
     return res.status(400).json({ status: 'false', message: e.message });
   }
 
+  const { storeType } = req.subscriptionState;
+  const sell = sellOnlineOfNew(storeType, b.sellOnline);
+  if (sell.error) return res.status(400).json({ status: 'false', code: 'SELL_ONLINE_REQUIRED', message: sell.error });
+
   // Section 4 "Offer" (optional): % or ₹ off for a number of days, optionally a daily time window. Checked here,
   // applied to every variant once they are saved.
   let offer = null;
@@ -3623,6 +3651,7 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
         replacementDay: variantsInput[i].replacementDay ?? b.replacementDay,
         procurementSla: variantsInput[i].procurementSla ?? b.procurementSla,
         attributes: variantsInput[i].attributes ?? b.attributes,
+        sellOnline: sell.online,
       };
       const sprid = await insertVariantTx(t, { mprid: nextMprid, pmid, productCode, catid, subcatid, v, index: i });
       sprids.push(sprid);
@@ -3671,7 +3700,10 @@ router.post('/api/partner/products', ...guard, requireApprovedSubscription, requ
     status: 'true',
     message: (created.bulkListingId || created.variantBulkIds.length
       ? `Product with ${created.sprids.length} variant(s) and ${created.variantBulkIds.length ? `bulk details for ${created.variantBulkIds.length} size(s)` : 'its bulk details'} submitted for admin approval.`
-      : `Product with ${created.sprids.length} variant(s) submitted for admin approval.`) + offerNote,
+      : `Product with ${created.sprids.length} variant(s) submitted for admin approval.`) + offerNote
+      + (sell.online ? '' : storeType === STORE_TYPE.OFFLINE
+        ? ' Your store type is Offline Store, so it will not show on the website.'
+        : ' Saved as offline: it will not show on the website.'),
     ...created,
   });
 }));
@@ -3788,6 +3820,7 @@ router.post('/api/partner/products/file-upload/preview', ...guard, requireApprov
 
   res.json({
     status: 'true',
+    storeType: req.subscriptionState.storeType,
     fileName: req.file.originalname,
     kind,
     products,
@@ -3815,7 +3848,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
   if (input.length > FILE_IMPORT_MAX) {
     return res.status(400).json({ status: 'false', message: `Upload at most ${FILE_IMPORT_MAX} products at a time` });
   }
-  const { maxProducts } = req.subscriptionState;
+  const { maxProducts, storeType } = req.subscriptionState;
   // Products of the replaced file are deleted first, so they free plan room.
   const remainingProducts = req.subscriptionState.remainingProducts + (last ? Number(last.live) : 0);
   if (input.length > remainingProducts) {
@@ -3880,6 +3913,8 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     if (!unit) return fail(`Unknown unit '${row.unit}'. Use one of: ${units.map((u) => u.code).join(', ')}`);
     const hsnCheck = gstRates.checkHsn(row.hsn);
     if (hsnCheck.error) return fail(hsnCheck.error);
+    const sell = sellOnlineOfNew(storeType, row.sellOnline);
+    if (sell.error) return fail('Choose Online: Y or N');
     // Optional offer: % off the selling price from a start date to an end date, optionally between two times each day.
     let offer = null;
     if (row.offer && String(row.offer.offerValue ?? '').trim() !== '') {
@@ -3890,6 +3925,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     }
     return {
       offer,
+      sellOnline: sell.online,
       title,
       catid,
       subcatid,
@@ -4014,6 +4050,7 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
           skuCode: r.sku,
           hsnCode: r.hsn,
           cashbackPoints: r.cashbackPoints,
+          sellOnline: r.sellOnline,
           attributes: r.pack ? [{ title: 'Pack Size', value: r.pack }] : [],
         },
       });
@@ -4021,16 +4058,20 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
       // Products from an Excel upload need no admin approval: approved and live at once (Add Product still waits).
       await t.query('UPDATE ims_subproduct SET isverified = 1, isactive = true WHERE sprid = @sprid', { sprid });
       if (r.offer) await productOffers.applyOffer(t, [sprid], r.offer);
-      out.push({ mprid, sprid, title: r.title });
+      out.push({ mprid, sprid, title: r.title, sellOnline: r.sellOnline });
     }
     return { uploadId, products: out, replaced, newSubcategories: newSubs, offers: rows.filter((r) => r.offer).length };
   });
   // Live at once, so their offers are announced to customers too.
-  if (created.offers) await require('../lib/offerNotifications').announceOffers(created.products.map((p) => p.sprid));
+  if (created.offers) await require('../lib/offerNotifications').announceOffers(created.products.filter((p) => p.sellOnline).map((p) => p.sprid));
+  const offlineCount = created.products.filter((p) => !p.sellOnline).length;
+  const uploaded = `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded`;
 
   res.status(201).json({
     status: 'true',
-    message: `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded and live in your shop`
+    message: (!offlineCount ? `${uploaded} and live in your shop`
+      : storeType === STORE_TYPE.OFFLINE ? `${uploaded}. Your store type is Offline Store, so they do not show on the website`
+        : `${uploaded}: ${created.products.length - offlineCount} online (on the website), ${offlineCount} offline (not on the website)`)
       + (created.offers ? `. Offer set on ${created.offers} product${created.offers === 1 ? '' : 's'}` : '')
       + (created.newSubcategories.length ? `. New subcategor${created.newSubcategories.length === 1 ? 'y' : 'ies'} added: ${created.newSubcategories.join(', ')}` : '')
       + (created.replaced ? `. Replaced ${created.replaced.fileName}: its ${created.replaced.deletedProducts} product${created.replaced.deletedProducts === 1 ? '' : 's'} deleted` : ''),
@@ -4078,6 +4119,13 @@ router.delete('/api/partner/products/file-upload/:id', ...guard, asyncHandler(as
   res.json({ status: 'true', message: `File deleted with its ${n} product${n === 1 ? '' : 's'}`, deleted: n });
 }));
 
+/** Online / offline sent when a product is changed: { online: true | false | null (keep) } or { error }. Only for Online & Offline shops. */
+function sellOnlineChange(storeType, value) {
+  if (storeType !== STORE_TYPE.BOTH || value === undefined || value === null) return { online: null };
+  const online = parseSellOnline(value);
+  return online === null ? { error: 'Choose Online or Offline for this product' } : { online };
+}
+
 router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSubscription, requireKycForNewProducts, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const pmid = Number(req.user.pmid);
@@ -4109,18 +4157,29 @@ router.post('/api/partner/products/:mprid/variants', ...guard, requireApprovedSu
   }
   const validUnit = await resolveValidUnit(master.catid || 1, v.unit);
   const validSize = await resolveValidSize(master.catid || 1, v.size);
+  const sell = sellOnlineChange(req.subscriptionState.storeType, v.sellOnline);
+  if (sell.error) return res.status(400).json({ status: 'false', message: sell.error });
+  // Not chosen now: the same as the product's other variants.
+  const sellOnline = sell.online ?? await db.scalar(
+    DB,
+    `SELECT COALESCE(bool_or(COALESCE(m.sell_online, true)), true) FROM ims_subproduct sp
+     LEFT JOIN commerza_product_meta m ON m.sprid = sp.sprid
+     WHERE sp.mprid = @mprid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
+    { mprid }
+  );
 
-  const sprid = await db.tx(DB, (t) =>
-    insertVariantTx(t, {
+  const sprid = await db.tx(DB, async (t) => {
+    if (sell.online !== null) await setSellOnlineTx(t, { mprid, pmid, sellOnline });
+    return insertVariantTx(t, {
       mprid,
       pmid,
       productCode: master.productcode,
       catid: master.catid || 1,
       subcatid: master.subcategoryid || 0,
-      v: { ...v, hsnCode, unit: validUnit, size: validSize },
+      v: { ...v, hsnCode, unit: validUnit, size: validSize, sellOnline },
       index: Number(existingCount || 0),
-    })
-  );
+    });
+  });
 
   res.status(201).json({ status: 'true', message: 'Variant added and submitted for approval', mprid, sprid });
 }));
@@ -4186,6 +4245,8 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
     return res.status(400).json({ status: 'false', message: 'Selling price must be more than 0 and not above the MRP' });
   }
   const holdPrice = wasApproved && priceChanged;
+  const sell = sellOnlineChange(req.subscriptionState.storeType, b.sellOnline);
+  if (sell.error) return res.status(400).json({ status: 'false', message: sell.error });
 
   await db.tx(DB, async (t) => {
     await t.query(
@@ -4346,6 +4407,8 @@ router.put('/api/partner/products/:sprid', ...guard, requireApprovedSubscription
       }
     );
 
+    if (sell.online !== null) await setSellOnlineTx(t, { mprid: Number(existing.mprid), pmid, sellOnline: sell.online });
+
     if (holdPrice) {
       await priceRequests.submitPrice(t, { sprid, mprid: Number(existing.mprid), pmid, oldMrp, oldPrice, newMrp, newPrice });
     } else if (wasApproved) {
@@ -4404,6 +4467,28 @@ router.patch('/api/partner/products/:sprid/stock', ...guard, requireApprovedSubs
     );
   });
   res.json({ status: 'true', message: 'Stock updated', stock: nextStock });
+}));
+
+/** Product List Online / Offline choice: { mprid, sellOnline }, for the whole product. Only for Online & Offline shops. */
+router.patch('/api/partner/products/sell-online', ...guard, requireApprovedSubscription, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const mprid = parseInt(req.body?.mprid, 10) || 0;
+  if (req.subscriptionState.storeType !== STORE_TYPE.BOTH) {
+    return res.status(400).json({ status: 'false', message: 'Only an Online & Offline Store can choose this for each product. Change your store type in Shop Profile.' });
+  }
+  const online = parseSellOnline(req.body?.sellOnline);
+  if (online === null) return res.status(400).json({ status: 'false', message: 'Choose Online or Offline for this product' });
+  const own = await db.scalar(
+    DB,
+    `SELECT COUNT(*)::int FROM ims_subproduct sp JOIN ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE mp.mprid = @mprid AND mp.companyid = @pmid AND COALESCE(sp.isverified, 0) <> ${PRODUCT_DELETED}`,
+    { mprid, pmid }
+  );
+  if (!Number(own)) return res.status(404).json({ status: 'false', message: 'Product not found' });
+  await db.tx(DB, (t) => setSellOnlineTx(t, { mprid, pmid, sellOnline: online }));
+  require('../lib/live').publishToShop(pmid, 'products.changed', {});
+  res.json({ status: 'true', sellOnline: online, message: online ? 'Product is now online' : 'Product is now offline: sold only at your shop' });
 }));
 
 /**

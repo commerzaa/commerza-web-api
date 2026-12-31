@@ -4,6 +4,8 @@ const db = require('../db');
 const { haversineKm } = require('./deliveryDispatch');
 const shiprocket = require('./shiprocket');
 const { sellingPrice, unavailableReason } = require('./productPrice');
+const { productOnWebsiteSql } = require('./storeType');
+const { ensureCommerzaSchema } = require('./commerzaSchema');
 const gstRates = require('./gstRates');
 
 /** { hsn, gstRate } of a product at a selling price: from its HSN (apparel depends on price), else the saved rate. */
@@ -367,6 +369,7 @@ async function calculateStoreDeliveryQuotes({
   const sprids = [...new Set(items.map((it) => parseInt(it.sprid || it.id || 0, 10)).filter((n) => n > 0))];
   const productMetaMap = new Map();
   if (sprids.length > 0) {
+    await ensureCommerzaSchema();
     const prodRows = await db.query(
       DB,
       `SELECT sp.sprid,
@@ -380,6 +383,7 @@ async function calculateStoreDeliveryQuotes({
               COALESCE(sp.breadth_cms, gm.breadth_cm, 0) AS breadth_cm,
               COALESCE(sp.height_cms, gm.height_cm, 0) AS height_cm,
               mp.producttitle, pm.active AS store_active, pm.isverified AS store_verified,
+              ${productOnWebsiteSql()} AS on_website,
               COALESCE(NULLIF(sp.hsn, ''), gm.hsn_code, '') AS hsn, gm.gst_rate,
               COALESCE(gm.variant_name, '') AS variant_name
        FROM dbo.ims_subproduct sp

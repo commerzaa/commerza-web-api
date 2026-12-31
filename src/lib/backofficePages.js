@@ -5,6 +5,8 @@
  * fields: [column, label, options]   options: type, required, max, options, lookup, upper, pattern, hint, notNull
  * actions: object = SQL actions run by adminBackoffice.js; array = calls to existing /api/admin routes
  */
+const { productOnWebsiteSql } = require('./storeType');
+
 const pages = {};
 const page = (slug, def) => { pages[slug] = { slug, ...def }; };
 const act = (label, sql, danger = false) => ({ label, sql, danger });
@@ -140,6 +142,8 @@ franchise('blockedseller', 'Blocked Franchise List', 'NOT COALESCE(f.active,true
 // Selling price: the NORMAL selling price (actualprice); MRP is sellmrp (see partnerApi insertVariantTx).
 // dap is the offer price while an offer runs (lib/productOffers), shown in its own Offer column, not here.
 const SELLING = 'COALESCE(NULLIF(s.actualprice, 0), NULLIF(s.dap, 0), s.sellmrp, 0)';
+/** Online = on the website; Offline = sold only at the shop (the shop's Store Type and the seller's choice, lib/storeType). */
+const SELL_MODE = `CASE WHEN ${productOnWebsiteSql('s', 'm')} THEN 'Online' ELSE 'Offline' END`;
 /** Offer columns (live products only; draft _temp rows have no offer). */
 const offerCols = (temp) => (temp
   ? [['oft', 'Offer Type', 'NULL::text']]
@@ -174,6 +178,7 @@ function productFilters(where, temp) {
     f.push({ key: 'active', label: 'Status', sql: "CASE WHEN COALESCE(s.isactive, false) THEN 'active' ELSE 'inactive' END",
       options: [['active', 'Active'], ['inactive', 'Inactive']] });
   }
+  if (!temp) f.push({ key: 'sell', label: 'Online / Offline', sql: SELL_MODE, options: [['Online', 'Online'], ['Offline', 'Offline']] });
   f.push({ key: 'disc', label: 'Discount', sql: `CASE WHEN COALESCE(s.sellmrp, 0) > ${SELLING} THEN 'yes' ELSE 'no' END`,
     options: [['yes', 'With discount'], ['no', 'No discount']] });
   if (!temp) {
@@ -227,6 +232,7 @@ const prod = (group, slug, title, where, actions = [], temp = '', extraCols = []
   ['gst', 'GST %', temp ? 'NULL::numeric' : 'gm.gst_rate'],
   ['cp', 'CP Points', temp ? 'NULL::numeric' : 'COALESCE(gm.cashback_points, 0)'],
   ['q', 'Stock', 's.stocknet'],
+  ['sell', 'Online / Offline', temp ? 'NULL::text' : SELL_MODE],
   ['qc', 'QC', "CASE COALESCE(s.isverified,0) WHEN 1 THEN 'Approved' WHEN 2 THEN 'Failed' WHEN 3 THEN 'Deleted' ELSE 'In Progress' END", 'status'],
   ['st', 'Status', activeCase('COALESCE(s.isactive,false)'), 'status'], ...offerCols(temp),
   // Price / offer changes of a live product waiting for admin (Price / Offer Changes page); the live price stays until then.

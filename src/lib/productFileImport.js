@@ -6,15 +6,20 @@
  * Every file becomes a grid (rows of cells). A row whose cells look like column titles (Item / Product Name, MRP,
  * Rate / Offer Price, Stock, ...) starts a table; the rows under it become products until the next header. A row
  * with a single text cell between tables (e.g. "Rice & Grains") is kept as the section name, used to suggest a category.
+ * Optional Online (Y/N) column: Y = shown on the website, N = sold only at the shop (Online & Offline shops).
  * Optional offer columns: Offer % (or Discount %), Offer Start Date, Offer End Date, Offer Start Time, Offer End Time.
  */
 const XLSX = require('xlsx');
+const { parseSellOnline } = require('./storeType');
 
 const MAX_ROWS = 1000;
 
 /** Column titles, checked in this order (first match wins), against the header cell text in lower case. */
 const HEADER_FIELDS = [
   ['skip', /^(s\.?\s*no\.?|sl\.?\s*no\.?|sr\.?\s*no\.?|#|no\.?)$/],
+  // "Online (Y/N)", "Online / Offline", "Sell Online"; "Offline (Y/N)" is read the other way round.
+  ['online', /^(?!.*\b(price|rate|mrp|stock|qty|quantity|name|code|offer|discount)\b)(?!offline).*\bonline\b/],
+  ['offline', /^(?!.*\b(price|rate|mrp|stock|qty|quantity|name|code|offer|discount)\b)offline\b/],
   // Offer columns before 'price' ("Offer ..." would otherwise be read as the selling price). Times before dates.
   ['offerStartTime', /\b(offer|discount)\b.*\b(start|from)\s*time\b|^(start|from)\s*time$/],
   ['offerEndTime', /\b(offer|discount)\b.*\b(end|to|till)\s*time\b|^(end|to)\s*time$/],
@@ -77,6 +82,15 @@ function percentCell(v) {
   if (!/^\d+(\.\d+)?$/.test(s)) return null;
   const n = Number(s);
   return Number((n > 0 && n < 1 && !/%/.test(clean(v)) ? n * 100 : n).toFixed(2));
+}
+
+/** true = online, false = offline, null = not given. An Offline (Y/N) column means the opposite: Y = offline. */
+function onlineCell(online, offline) {
+  const a = parseSellOnline(clean(online));
+  if (a !== null) return a;
+  const text = clean(offline).toLowerCase();
+  const b = parseSellOnline(text);
+  return b === null || text === 'online' || text === 'offline' ? b : !b;
 }
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
@@ -191,6 +205,7 @@ function rowsFromGrid(grid, source) {
       categoryText: r.category || section || '',
       description: r.description || '',
       hsn: hsnCell(r.hsn),
+      sellOnline: onlineCell(r.online, r.offline),
       offerPercent: percentCell(r.offerPercent),
       offerStartDate: dateCell(r.offerStartDate),
       offerEndDate: dateCell(r.offerEndDate),

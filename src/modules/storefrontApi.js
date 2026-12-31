@@ -18,6 +18,9 @@ const { auth, optionalAuth, requireType } = require('../middleware/auth');
 const orderEmails = require('../lib/orderEmails');
 const sms = require('../lib/sms');
 
+const { LINKS, linksOf } = require('../lib/shopLinks');
+const { shopOnWebsiteSql, productOnWebsiteSql } = require('../lib/storeType');
+
 const router = express.Router();
 const DB = 'shopping';
 const FALLBACK_IMAGE = '/images/no-image.svg'; // neutral placeholder served by the website
@@ -217,7 +220,8 @@ router.get('/api/storefront/categories', readLimiter, asyncHandler(async (_req, 
       `SELECT mp.catid, COUNT(*)::int AS cnt
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
-       WHERE COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
+       LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+       WHERE COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1 AND ${productOnWebsiteSql()}
        GROUP BY mp.catid`
     ),
   ]);
@@ -354,10 +358,12 @@ router.get('/api/storefront/brands', readLimiter, asyncHandler(async (req, res) 
      FROM dbo.commerza_brands br
      LEFT JOIN dbo.product_category pc ON pc.catid = br.catid
      LEFT JOIN dbo.ims_masterproduct mp ON mp.brandid = br.id
+     LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
      LEFT JOIN dbo.ims_subproduct sp
        ON sp.mprid = mp.mprid
       AND COALESCE(sp.isactive, true) = true
       AND COALESCE(sp.isverified, 0) = 1
+      AND ${productOnWebsiteSql()}
      WHERE br.is_active = true
        AND (@catid = 0 OR br.catid = 0 OR br.catid = @catid)
      GROUP BY br.id, br.catid, br.name, br.slug, br.logo_url, pc.catname
@@ -395,6 +401,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     'COALESCE(sp.isverified, 0) = 1',
     'COALESCE(pm.active, true) = true',
     'COALESCE(pm.isverified, 0) = 1',
+    productOnWebsiteSql(),
   ];
   const params = { limit, offset };
 
@@ -529,12 +536,13 @@ router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(
   const ids = [...new Set(rawIds.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n) && n > 0))];
   const items = {};
   if (ids.length === 0) return res.json({ status: 'true', items });
+  await ensureCommerzaSchema();
 
   const rows = await db.query(
     DB,
     `SELECT sp.sprid, sp.isactive, sp.isverified, sp.isoutofstock, sp.stocknet,
             mp.companyid AS pmid, pm.companyname AS store_name,
-            pm.active AS store_active, pm.isverified AS store_verified
+            pm.active AS store_active, pm.isverified AS store_verified, ${productOnWebsiteSql()} AS on_website
      FROM dbo.ims_subproduct sp
      JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
      LEFT JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
@@ -555,6 +563,8 @@ router.post('/api/storefront/products/validate-cart', readLimiter, asyncHandler(
       items[String(id)] = { available: false, reason: 'Inactive' };
     } else if (r.store_active === false || Number(r.store_verified) !== 1) {
       items[String(id)] = { available: false, reason: 'Store inactive' };
+    } else if (r.on_website === false) {
+      items[String(id)] = { available: false, reason: 'Sold only at the shop, not online' };
     } else {
       items[String(id)] = {
         available: true,
@@ -614,6 +624,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
        AND COALESCE(sp.isverified, 0) = 1
        AND COALESCE(pm.active, true) = true
        AND COALESCE(pm.isverified, 0) = 1
+       AND ${productOnWebsiteSql()}
      LIMIT 1`,
     { sprid }
   );
@@ -655,7 +666,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
        WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
        ORDER BY a.abpid DESC LIMIT 1
      ) ab ON TRUE
-     WHERE sp.mprid = @mprid AND COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
+     WHERE sp.mprid = @mprid AND COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1 AND ${productOnWebsiteSql()}
      ORDER BY sp.sprid ASC`,
     { mprid: row.mprid }
   );
@@ -688,6 +699,7 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
       DB,
       `SELECT pm.pmid, pm.companyname, pm.mobileno, pm.comemailid, pm.address, pm.pincode,
               pm.areaname, pm.active, pm.isverified,
+              ${LINKS.map((l) => `pm.${l.column}`).join(', ')},
               sd.city, sd.state, sd.landmark, sd.shop_category,
               sd.shop_logo_url, sd.shop_banner_url, sd.opening_time, sd.closing_time, sd.working_days,
               COALESCE(w.latitude, sd.latitude) AS store_lat,
@@ -709,10 +721,11 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
          SELECT mp.companyid AS pmid, COUNT(sp.sprid)::int AS cnt
          FROM dbo.ims_subproduct sp
          JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
-         WHERE COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
+         JOIN dbo.portal_master sh ON sh.pmid = mp.companyid
+         WHERE COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1 AND ${productOnWebsiteSql('sp', 'sh')}
          GROUP BY mp.companyid
        ) pcnt ON pcnt.pmid = pm.pmid
-       WHERE COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1
+       WHERE COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1 AND ${shopOnWebsiteSql()}
        ORDER BY COALESCE(pcnt.cnt, 0) DESC, pm.pmid DESC`
     ),
     db.query(
@@ -721,8 +734,10 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
        JOIN dbo.product_category pc ON pc.catid = mp.catid
+       JOIN dbo.portal_master sh ON sh.pmid = mp.companyid
        WHERE COALESCE(sp.isactive, true) = true
          AND COALESCE(sp.isverified, 0) = 1
+         AND ${productOnWebsiteSql('sp', 'sh')}
          AND COALESCE(pc.catactive, true) = true
        ORDER BY mp.companyid, pc.catname`
     ),
@@ -772,6 +787,7 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
       shiprocketEnabled: Boolean(r.shiprocket_enabled),
       hours: opening && closing ? `${opening} - ${closing}` : '9:00 AM - 9:00 PM',
       workingDays: String(r.working_days || 'Mon - Sun').trim(),
+      socialLinks: linksOf(r),
     };
   });
 

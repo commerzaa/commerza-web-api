@@ -358,6 +358,7 @@ function adminActivity() {
 /** [method regex, path regex]: successful writes that change what the storefront lists. */
 const CATALOG_WRITES = [
   [/./, /^\/api\/partner\/(products|offer-products)(\/|$)/],
+  [/./, /^\/api\/partner\/profile$/], // store type: the shop goes on / off the website
   [/./, /^\/api\/admin\/(products|product-price-requests)(\/|$)/],
   [/./, /^\/api\/admin\/shops\/\d+(\/(verify|toggle-active))?$/],
   [/./, /^\/api\/admin\/(category-groups|categories|subcategories|subsubcategories)(\/|$)/],

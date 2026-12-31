@@ -29,6 +29,7 @@ const ROUTE_ROLES = {
 
   // Moderator: review shops and products, read the catalog
   'GET /api/admin/shops': ['moderator', 'support'],
+  'GET /api/admin/shop-classifications': ['moderator', 'support'],
   'PATCH /api/admin/shops/:pmid/verify': ['moderator'],
   'GET /api/admin/products': ['moderator', 'support'],
   'PATCH /api/admin/products/:sprid/review': ['moderator'],

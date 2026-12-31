@@ -17,6 +17,8 @@
 const db = require('../db');
 const productOffers = require('./productOffers');
 const webPush = require('./webPush');
+const { productOnWebsiteSql } = require('./storeType');
+const { ensureCommerzaSchema } = require('./commerzaSchema');
 
 const DB = 'shopping';
 const QUIET_MS = 3000;
@@ -26,7 +28,8 @@ const LIST_LIMIT = 20;
 const OFFER_KEY = "concat_ws('|', sp.offer_type, sp.offer_value, extract(epoch FROM sp.offer_start_at)::bigint, extract(epoch FROM sp.offer_end_at)::bigint)";
 /** The variant can be bought on the website now (same rules as the storefront product list). */
 const ON_SALE = `COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1
-       AND COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1`;
+       AND COALESCE(pm.active, true) = true AND COALESCE(pm.isverified, 0) = 1
+       AND ${productOnWebsiteSql()}`;
 
 let ready = null;
 function ensureOfferNotificationSchema() {
@@ -99,6 +102,7 @@ function publicImageUrl(raw) {
 
 /** Recent notifications whose offer still runs, newest first; ids: only these. */
 async function listOfferNotifications(ids = null) {
+  await ensureCommerzaSchema();
   await ensureOfferNotificationSchema();
   const rows = await db.query(
     DB,

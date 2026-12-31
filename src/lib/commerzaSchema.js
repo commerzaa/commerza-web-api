@@ -276,6 +276,9 @@ async function _runEnsureCommerzaSchema() {
     -- before HSN became mandatory. Sellers cannot type it.
     ALTER TABLE dbo.commerza_product_meta
       ADD COLUMN IF NOT EXISTS gst_rate NUMERIC(5,2);
+    -- Online & Offline shops choose per product: false = sold only at the shop, not on the website (src/lib/storeType.js).
+    ALTER TABLE dbo.commerza_product_meta
+      ADD COLUMN IF NOT EXISTS sell_online BOOLEAN NOT NULL DEFAULT TRUE;
 
     -- One row per (order, variant) bought through the seller's share link (partner Product List). Pending until the
     -- order is delivered and paid, then credited; the seller's balance is the sum of credited rows.

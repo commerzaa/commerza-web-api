@@ -443,6 +443,7 @@ router.get('/api/admin/banners/preview-match', ...guard, asyncHandler(async (req
     'COALESCE(sp.isverified, 0) = 1',
     'COALESCE(pm.active, true) = true',
     'COALESCE(pm.isverified, 0) = 1',
+    require('../lib/storeType').productOnWebsiteSql(),
   ];
   const params = {};
 

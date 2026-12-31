@@ -422,7 +422,7 @@ async function viewCommission(orderId) {
   const total = Number(o.commission_total);
   const rows = await db.query(
     DB,
-    `SELECT c.*, COALESCE(NULLIF(pm.companyname, ''), c.receiver_name) AS name_now
+    `SELECT c.*, COALESCE(NULLIF(pm.companyname, ''), c.receiver_name) AS name_now, pm.mobileno AS mobile
      FROM dbo.commerza_bulk_commissions c LEFT JOIN portal_master pm ON pm.pmid = c.pmid
      WHERE c.order_id = @id AND c.status = 'earned' ORDER BY c.id`,
     { id: orderId }
@@ -431,13 +431,17 @@ async function viewCommission(orderId) {
     return {
       set: true, total, area: rows[0].buyer_area, pincode: rows[0].buyer_pincode, key: '',
       entries: rows.map((r) => ({
-        level: r.level, percent: Number(r.share_percent), sharedBy: Number(r.shared_by), pmid: r.pmid == null ? null : Number(r.pmid), name: r.name_now, amount: Number(r.amount),
+        level: r.level, percent: Number(r.share_percent), sharedBy: Number(r.shared_by), pmid: r.pmid == null ? null : Number(r.pmid), name: r.name_now, mobile: r.mobile || '', amount: Number(r.amount),
       })),
     };
   }
   if (!(total > 0)) return { error: 'This order has no commission' };
   try {
-    return { set: false, total, ...(await workOut(o)) };
+    const w = await workOut(o);
+    const pmids = [...new Set(w.entries.map((e) => e.pmid).filter(Boolean))];
+    const shops = pmids.length ? await db.query(DB, 'SELECT pmid, mobileno FROM portal_master WHERE pmid = ANY(@pmids::bigint[])', { pmids }) : [];
+    const mobiles = new Map(shops.map((s) => [Number(s.pmid), s.mobileno || '']));
+    return { set: false, total, ...w, entries: w.entries.map((e) => ({ ...e, mobile: mobiles.get(e.pmid) || '' })) };
   } catch (e) {
     return { error: `${e.message}. Try again.` };
   }

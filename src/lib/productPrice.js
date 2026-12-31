@@ -5,7 +5,7 @@
  * storefront shows: never a price sent by the browser.
  *
  * Row fields used: sellmrp, actualprice, dap, offer_start_at, offer_end_at, isverified, isactive, isoutofstock,
- * stocknet, and (when joined) store_active, store_verified.
+ * stocknet, and (when joined) store_active, store_verified, on_website (lib/storeType productOnWebsiteSql).
  */
 const { inDailyWindow } = require('./productOffers');
 
@@ -36,6 +36,7 @@ function unavailableReason(r, qty = 1) {
   if (Number(r.isverified) !== 1) return 'Pending verification';
   if (r.isactive === false) return 'Inactive';
   if (r.store_active === false || (r.store_verified !== undefined && Number(r.store_verified) !== 1)) return 'Store inactive';
+  if (r.on_website === false) return 'Sold only at the shop, not online';
   if (r.isoutofstock || Number(r.stocknet ?? 1) <= 0) return 'Out of stock';
   if (r.stocknet != null && qty > Number(r.stocknet)) return `Only ${Number(r.stocknet)} in stock`;
   if (!(sellingPrice(r).price > 0)) return 'No price set';

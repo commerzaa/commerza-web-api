@@ -34,6 +34,7 @@ const orderEmails = require('../lib/orderEmails');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const sizeTypes = require('../lib/sizeTypes');
 const { shopLogoSql } = require('../lib/shopLogo');
+const { STORE_TYPE_NAMES, productOnWebsiteSql } = require('../lib/storeType');
 const { authLimiter, refreshLimiter, portalMethodLimiter } = require('../lib/rateLimiters');
 const {
   checkText, checkEmail, checkPhone, checkPincode,
@@ -1416,6 +1417,7 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
     DB,
     `SELECT sp.sprid, sp.subprcode, sp.prskucode, sp.mprid, mp.producttitle, mp.productcode, mp.companyid AS pmid,
             pm.companyname, ${shopLogoSql('mp.companyid')} AS shop_logo, pm.isverified AS merchant_verified, sd.gst_number AS merchant_gst, sd.is_profile_completed AS shop_completed,
+            COALESCE(pm.storetypeid, 0)::int AS storetypeid, ${productOnWebsiteSql()} AS sell_online,
             pc.gmid, gm.groupname, mp.catid, pc.catname, mp.subcategoryid, sc.scatname,
             mp.shotdescription, mp.fulldescription, mp.keyfeatures, mp.createddate,
             sp.qty, sp.stocknet, sp.unit, sp.color, sp.color_hex, sp.size, sp.actualprice, sp.sellmrp, sp.dap, sp.discountpercentage,
@@ -1473,7 +1475,7 @@ router.get('/api/admin/products/:sprid', ...guard, asyncHandler(async (req, res)
 
   res.json({
     status: 'true',
-    variant: { ...row, attributes: attrs || [] },
+    variant: { ...row, store_type: STORE_TYPE_NAMES[row.storetypeid] || '', attributes: attrs || [] },
     variants: variants || [],
   });
 }));
