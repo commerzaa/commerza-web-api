@@ -127,6 +127,40 @@ router.post('/api/admin/geo/:level', ...adminGuard, asyncHandler(async (req, res
   res.json({ status: 'true', row });
 }));
 
+// Edit row on any level
+router.patch('/api/admin/geo/:level/:id', ...adminGuard, asyncHandler(async (req, res) => {
+  await ensureGeoSchema();
+  const level = String(req.params.level || '').toLowerCase();
+  const id = intOrNull(req.params.id);
+  if (!TABLE_BY_LEVEL[level] || !id) return res.status(400).json({ status: 'false', message: 'Invalid level or id' });
+  const b = req.body || {};
+  const name = str(b.name);
+  if (!name) return res.status(400).json({ status: 'false', message: 'Name is required' });
+
+  let row = null;
+  if (level === 'countries') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_countries SET name = @name, code = @code WHERE id = @id RETURNING *`, { id, name, code: str(b.code).toUpperCase() });
+  } else if (level === 'states') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_states SET name = @name, code = @code WHERE id = @id RETURNING *`, { id, name, code: str(b.code).toUpperCase() });
+  } else if (level === 'zones') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_zones SET name = @name WHERE id = @id RETURNING *`, { id, name });
+  } else if (level === 'districts') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_districts SET name = @name, zone_id = COALESCE(@zid, zone_id) WHERE id = @id RETURNING *`, { id, name, zid: intOrNull(b.zoneId) });
+  } else if (level === 'taluks') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_taluks SET name = @name WHERE id = @id RETURNING *`, { id, name });
+  } else if (level === 'local-bodies') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_local_bodies SET name = @name, local_body_type = COALESCE(NULLIF(@type, ''), local_body_type), taluk_id = COALESCE(@tid, taluk_id) WHERE id = @id RETURNING *`, { id, name, type: str(b.localBodyType), tid: intOrNull(b.talukId) });
+  } else if (level === 'towns') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_towns SET name = @name, pincode = @pin, local_body_id = COALESCE(@lbid, local_body_id) WHERE id = @id RETURNING *`, { id, name, pin: str(b.pincode), lbid: intOrNull(b.localBodyId) });
+  } else if (level === 'wards') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_wards SET name = @name, ward_no = @wno, pincode = @pin, town_id = COALESCE(@twid, town_id) WHERE id = @id RETURNING *`, { id, name, wno: str(b.wardNo), pin: str(b.pincode), twid: intOrNull(b.townId) });
+  } else if (level === 'localities') {
+    row = await db.queryOne(DB, `UPDATE dbo.geo_localities SET name = @name, pincode = @pin WHERE id = @id RETURNING *`, { id, name, pin: str(b.pincode) });
+  }
+  if (!row) return res.status(404).json({ status: 'false', message: 'Not found' });
+  res.json({ status: 'true', row });
+}));
+
 // Toggle active status on any level
 router.patch('/api/admin/geo/:level/:id/toggle', ...adminGuard, asyncHandler(async (req, res) => {
   await ensureGeoSchema();
