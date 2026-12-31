@@ -46,7 +46,7 @@ router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
   const mapped = mapRows(rows, TREE_PROPS);
   const regnos = [...new Set(mapped.map((r) => Number(r.regNo || 0)).filter((n) => n > 0))];
   if (regnos.length > 0) {
-    const [mmRows, bizPkgRows, cpRows, qrRows] = await Promise.all([
+    const [mmRows, bizPkgRows, cpRows, qrRows, subRows, btnRows, perfRows] = await Promise.all([
       query(
         'affiliate',
         'SELECT regno, COALESCE(kid, 0) AS kid, COALESCE(kitprice, 0) AS kitprice FROM dbo.member_master WHERE regno = ANY(@ids::bigint[])',
@@ -67,15 +67,98 @@ router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
         "SELECT DISTINCT customer_regno AS regno FROM dbo.commerza_qr_cashback_requests WHERE customer_regno = ANY(@ids::bigint[]) AND status = 'Approved'",
         { ids: regnos }
       ).catch(() => []),
+      query(
+        'affiliate',
+        `WITH RECURSIVE sub AS (
+           SELECT regno AS root_regno, regno AS member_regno,
+                  NULL::text AS root_leg,
+                  COALESCE(kid, 0) AS kid,
+                  COALESCE(kitprice, 0) AS kitprice,
+                  0 AS depth
+           FROM dbo.member_master
+           WHERE regno = ANY(@ids::bigint[])
+           UNION ALL
+           SELECT s.root_regno, m.regno AS member_regno,
+                  COALESCE(s.root_leg,
+                    CASE WHEN UPPER(TRIM(COALESCE(m.side::text, ''))) IN ('L', '1', 'LEFT') THEN 'L'
+                         WHEN UPPER(TRIM(COALESCE(m.side::text, ''))) IN ('R', '2', 'RIGHT') THEN 'R'
+                         ELSE NULL END
+                  ) AS root_leg,
+                  COALESCE(m.kid, 0) AS kid,
+                  COALESCE(m.kitprice, 0) AS kitprice,
+                  s.depth + 1
+           FROM dbo.member_master m
+           JOIN sub s ON m.parentregno = s.member_regno
+           WHERE s.depth < 40
+         )
+         SELECT root_regno, root_leg, member_regno, kid, kitprice
+         FROM sub
+         WHERE depth > 0 AND root_leg IN ('L', 'R')`,
+        { ids: regnos }
+      ).catch(() => []),
+      query(
+        'shopping',
+        `SELECT regno, COALESCE(total_pairs_matched, 0) AS total_pairs_matched,
+                COALESCE(pending_left, 0) AS pending_left,
+                COALESCE(pending_right, 0) AS pending_right,
+                COALESCE(total_pair_income, 0) AS total_pair_income
+         FROM dbo.commerza_binary_tree_nodes
+         WHERE regno = ANY(@ids::bigint[])`,
+        { ids: regnos }
+      ).catch(() => []),
+      query(
+        'affiliate',
+        `SELECT regno, COALESCE(paidpair, 0) AS paidpair, COALESCE(pairincome, 0) AS pairincome,
+                COALESCE(cfl, 0) AS cfl, COALESCE(cfr, 0) AS cfr
+         FROM dbo.member_performance
+         WHERE regno = ANY(@ids::bigint[])`,
+        { ids: regnos }
+      ).catch(() => []),
     ]);
+
+    const subMemberIds = [...new Set(subRows.map((r) => Number(r.member_regno || 0)).filter((n) => n > 0))];
+    const subBizPkgRows = subMemberIds.length > 0
+      ? await query(
+          'shopping',
+          "SELECT DISTINCT member_regno AS regno FROM dbo.commerza_member_package_requests WHERE member_regno = ANY(@ids::bigint[]) AND lower(COALESCE(status, '')) = 'approved'",
+          { ids: subMemberIds }
+        ).catch(() => [])
+      : [];
+
     const pkgSet = new Set([
       ...mmRows.filter((r) => Number(r.kid || 0) > 0 || Number(r.kitprice || 0) > 0).map((r) => Number(r.regno)),
       ...bizPkgRows.map((r) => Number(r.regno)),
+      ...subRows.filter((r) => Number(r.kid || 0) > 0 || Number(r.kitprice || 0) > 0).map((r) => Number(r.member_regno)),
+      ...subBizPkgRows.map((r) => Number(r.regno)),
     ]);
     const cbSet = new Set([
       ...cpRows.map((r) => Number(r.regno)),
       ...qrRows.map((r) => Number(r.regno)),
     ]);
+
+    const countsByRoot = new Map();
+    for (const r of subRows) {
+      const root = Number(r.root_regno || 0);
+      const mem = Number(r.member_regno || 0);
+      const leg = String(r.root_leg || '');
+      if (!root || !mem || (leg !== 'L' && leg !== 'R')) continue;
+      if (!countsByRoot.has(root)) {
+        countsByRoot.set(root, { leftActive: 0, leftFree: 0, rightActive: 0, rightFree: 0 });
+      }
+      const c = countsByRoot.get(root);
+      const isActive = pkgSet.has(mem);
+      if (leg === 'L') {
+        if (isActive) c.leftActive += 1;
+        else c.leftFree += 1;
+      } else {
+        if (isActive) c.rightActive += 1;
+        else c.rightFree += 1;
+      }
+    }
+    const btnByRegno = new Map(btnRows.map((r) => [Number(r.regno), r]));
+    const perfByRegno = new Map(perfRows.map((r) => [Number(r.regno), r]));
+    const MAX_PAIRS_CAP = 25;
+
     for (const node of mapped) {
       const id = Number(node.regNo || 0);
       const hasPackage = pkgSet.has(id);
@@ -83,6 +166,34 @@ router.post('/api/TreeView', auth, asyncHandler(async (req, res) => {
       node.hasPackage = hasPackage;
       node.hasCashback = hasCashback;
       node.activationType = hasPackage ? 'package' : hasCashback ? 'cashback' : 'free';
+
+      const c = countsByRoot.get(id) || { leftActive: 0, leftFree: 0, rightActive: 0, rightFree: 0 };
+      const btn = btnByRegno.get(id);
+      const perf = perfByRegno.get(id);
+      const matchedPairs = Math.max(Number(btn?.total_pairs_matched || 0), Number(perf?.paidpair || 0));
+      const remainingCap = Math.max(0, MAX_PAIRS_CAP - matchedPairs);
+      const possibleSubtreePairs = Math.min(c.leftActive, c.rightActive);
+      const maxMatchablePairs = Math.min(MAX_PAIRS_CAP, possibleSubtreePairs);
+      const pendingLeft = Number(btn?.pending_left ?? perf?.cfl ?? 0);
+      const pendingRight = Number(btn?.pending_right ?? perf?.cfr ?? 0);
+      const pendingMatchablePairs = Math.max(0, Math.min(remainingCap, Math.min(pendingLeft, pendingRight)));
+      const pairIncome = Math.max(Number(btn?.total_pair_income || 0), Number(perf?.pairincome || 0));
+
+      node.stats = {
+        ...c,
+        totalActive: c.leftActive + c.rightActive,
+        totalFree: c.leftFree + c.rightFree,
+        matchedPairs,
+        maxPairsCap: MAX_PAIRS_CAP,
+        remainingCap,
+        possibleSubtreePairs,
+        maxMatchablePairs,
+        pendingLeft,
+        pendingRight,
+        pendingMatchablePairs,
+        pairRate: 200,
+        pairIncome,
+      };
     }
   }
   res.json(mapped);
