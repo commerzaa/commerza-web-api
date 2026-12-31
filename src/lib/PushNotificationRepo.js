@@ -22,17 +22,18 @@ async function sendnotification(_m) {
   return response.data;
 }
 
-let cachedToken = null; // { token, exp }
+const cachedTokensByFile = new Map(); // filePath -> { token, exp }
 
 /**
- * Google OAuth2 service-account flow (replaces GoogleCredential.FromStream(...).CreateScoped(...).GetAccessTokenForRequestAsync()).
- * Key file path comes from config.app.FcmServiceAccountFile (env FCM_SERVICE_ACCOUNT_FILE).
+ * Google OAuth2 service-account flow for any Firebase service-account JSON file.
  */
-async function GetAccessTokenAsync() {
-  if (cachedToken && cachedToken.exp > Date.now() + 60000) return cachedToken.token;
-  const file = config.app.FcmServiceAccountFile;
+async function GetAccessTokenForFileAsync(filePath) {
+  const file = filePath || config.app.FcmServiceAccountFile;
   if (!file) throw new Error('FCM_SERVICE_ACCOUNT_FILE is not configured');
-  const sa = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
+  const resolved = path.resolve(file);
+  const cached = cachedTokensByFile.get(resolved);
+  if (cached && cached.exp > Date.now() + 60000) return cached.token;
+  const sa = JSON.parse(fs.readFileSync(resolved, 'utf8'));
   const scopes = 'https://www.googleapis.com/auth/firebase.messaging';
   const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -41,8 +42,17 @@ async function GetAccessTokenAsync() {
   const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(sa.private_key).toString('base64url');
   const body = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: unsigned + '.' + signature }).toString();
   const r = await axios.post(tokenUri, body, { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
-  cachedToken = { token: r.data.access_token, exp: Date.now() + (r.data.expires_in || 3600) * 1000 };
-  return cachedToken.token;
+  const token = r.data.access_token;
+  cachedTokensByFile.set(resolved, { token, exp: Date.now() + (r.data.expires_in || 3600) * 1000 });
+  return token;
+}
+
+/**
+ * Google OAuth2 service-account flow (replaces GoogleCredential.FromStream(...).CreateScoped(...).GetAccessTokenForRequestAsync()).
+ * Key file path comes from config.app.FcmServiceAccountFile (env FCM_SERVICE_ACCOUNT_FILE).
+ */
+async function GetAccessTokenAsync() {
+  return GetAccessTokenForFileAsync(config.app.FcmServiceAccountFile);
 }
 
 /** FCM HTTP v1: one request per comma separated token; responses are ignored (legacy). */
@@ -72,4 +82,4 @@ async function GetTokes() {
   return rows.map((r) => r[Object.keys(r)[0]]);
 }
 
-module.exports = { sendnotification, GetAccessTokenAsync, SendFcmMessage, GetTokes };
+module.exports = { sendnotification, GetAccessTokenAsync, GetAccessTokenForFileAsync, SendFcmMessage, GetTokes };
