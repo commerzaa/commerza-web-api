@@ -14,6 +14,9 @@
  * The same call announces an approved bulk price of these products ("Best choice!", lib/bulkPrice.js) once the website
  * sells them: when admin approves the bulk details (modules/bulk-details.js), or the product itself afterwards.
  *
+ * announceProvider(pmid) does the same for a new professional or service provider, as soon as customers can book them:
+ * the profile is approved and the package is active, whichever admin approves last. Once per provider and category.
+ *
  * One notification per shop, a few seconds after the last approval, so offers approved together ("Approve all") are
  * announced together. Each offer is announced once: approving the same product again sends nothing.
  */
@@ -25,6 +28,7 @@ const { sellingPrice } = require('./productPrice');
 const webPush = require('./webPush');
 const { productOnWebsiteSql } = require('./storeType');
 const { ensureCommerzaSchema } = require('./commerzaSchema');
+const { ensureServiceProfessionalSchema } = require('./serviceProfessionalSchema');
 
 const DB = 'shopping';
 const QUIET_MS = 3000;
@@ -41,10 +45,13 @@ const ON_SALE = `COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 
 const BULK_KEY = "concat_ws('|', 'bulk', ceil(l.min_qty)::bigint, l.price_per_unit)";
 const bulkKey = (t) => `bulk|${t.minQty}|${t.price.toFixed(2)}`;
 
+/** Identifies a provider (portal_master pm, commerza_shop_details sd) in one category. Kept with sprid 0. */
+const PROVIDER_KEY = "concat_ws('|', 'provider', pm.pmid, COALESCE(sd.professional_category_id, sd.service_category_id, 0))";
+
 let ready = null;
 function ensureOfferNotificationSchema() {
   if (!ready) {
-    ready = db.exec(DB, `
+    ready = ensureServiceProfessionalSchema().then(() => db.exec(DB, `
       CREATE TABLE IF NOT EXISTS dbo.commerza_offer_notification_items (
         id SERIAL PRIMARY KEY,
         sprid BIGINT NOT NULL,
@@ -64,7 +71,19 @@ function ensureOfferNotificationSchema() {
       );
       -- set on a bulk price notification: shown while the listing still has this price
       ALTER TABLE dbo.commerza_offer_notifications ADD COLUMN IF NOT EXISTS bulk_key VARCHAR(120);
-    `).catch((e) => {
+      -- 'professional' | 'service': announces the provider pmid, sprid is 0. Providers approved before this existed are
+      -- not new, so they are marked as announced, once, when the column is added.
+      DO $do$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'dbo.commerza_offer_notifications'::regclass AND attname = 'provider_kind') THEN
+          ALTER TABLE dbo.commerza_offer_notifications ADD COLUMN provider_kind VARCHAR(20);
+          INSERT INTO dbo.commerza_offer_notification_items (sprid, offer_key, processed_at)
+          SELECT 0, ${PROVIDER_KEY}, NOW()
+          FROM dbo.portal_master pm JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+          WHERE lower(sd.profile_approval_status) = 'approved' AND COALESCE(pm.active, true)
+          ON CONFLICT (sprid, offer_key) DO NOTHING;
+        END IF;
+      END $do$;
+    `)).catch((e) => {
       ready = null;
       throw e;
     });
@@ -175,14 +194,29 @@ async function listOfferNotifications(ids = null) {
      ORDER BY n.id DESC LIMIT ${LIST_LIMIT}`,
     { ids }
   );
-  return rows.map((r) => ({
+  const providers = await db.query(
+    DB,
+    `SELECT n.id, n.pmid, n.provider_kind, n.title, n.body, n.created_at, pm.companyname AS shop_name,
+            COALESCE(NULLIF(sd.shop_logo_url, ''), pm.companyimage, '') AS shop_logo
+     FROM dbo.commerza_offer_notifications n
+     JOIN dbo.portal_master pm ON pm.pmid = n.pmid
+     JOIN dbo.commerza_shop_details sd ON sd.pmid = n.pmid
+     WHERE n.provider_kind IS NOT NULL AND COALESCE(pm.active, true) AND lower(sd.profile_approval_status) = 'approved'
+       AND COALESCE((SELECT s.expires_at FROM dbo.commerza_partner_subscriptions s WHERE s.pmid = n.pmid ORDER BY s.id DESC LIMIT 1), 'infinity') > NOW()
+       AND (@ids::int[] IS NULL OR n.id = ANY(@ids::int[]))
+     ORDER BY n.id DESC LIMIT ${LIST_LIMIT}`,
+    { ids }
+  );
+  return [...rows, ...providers].sort((a, b) => b.id - a.id).slice(0, LIST_LIMIT).map((r) => ({
     id: Number(r.id),
     shopName: String(r.shop_name || '').trim() || 'ZzOON',
     shopLogo: r.shop_logo,
     title: r.title,
     body: r.body,
-    productId: Number(r.sprid),
-    productName: r.producttitle,
+    /** Page it opens; empty = the product. */
+    url: r.provider_kind ? `/services?tab=${r.provider_kind}s&provider=${Number(r.pmid)}` : '',
+    productId: Number(r.sprid || 0),
+    productName: r.producttitle || '',
     productImage: String(r.productimages || '').split(/[;,|^]/).map((s) => s.trim()).find((s) => /^(https?:\/\/|\/)/i.test(s)) || '',
     createdAt: r.created_at,
   }));
@@ -231,7 +265,13 @@ async function processWaitingOffers() {
     );
     ids.push(Number(row.id));
   }
-  if (!ids.length) return 0;
+  await send(ids);
+  return ids.length;
+}
+
+/** Shows these saved notifications on open pages and on devices that turned notifications on. */
+async function send(ids) {
+  if (!ids.length) return;
   const live = require('./live');
   const created = (await listOfferNotifications(ids)).reverse();
   for (const n of created) live.publish('catalog', 'offer.new', n);
@@ -240,10 +280,66 @@ async function processWaitingOffers() {
     body: n.body,
     icon: publicImageUrl(n.shopLogo),
     image: publicImageUrl(n.productImage), // the big picture under the text
-    url: `/product/${n.productId}`,
+    url: n.url || `/product/${n.productId}`,
     tag: `offer-${n.id}`,
   })));
-  return ids.length;
+}
+
+/** Customers can see and book this provider (a row of loadAllProfessionalPersons / loadAllServicePersons). */
+const isProviderListed = (p) => p.effectiveStatus === 'active'
+  && String(p.profileApprovalStatus || 'pending').toLowerCase() === 'approved';
+
+/** "Plumbing in Tirur, Kerala. From ₹299 per visit." */
+function buildProviderNotification(p, kind) {
+  const d = p.serviceDetails || {};
+  const what = String(p.professionalCategoryName || p.categoryName || p.shopCategory || d.headline || '').trim()
+    || (kind === 'service' ? 'Local service' : 'Professional');
+  const place = [p.city, p.state].map((x) => String(x || '').trim()).filter(Boolean).join(', ');
+  const price = Number(d.startingPrice);
+  return {
+    title: kind === 'service' ? 'New service!' : 'New professional!',
+    body: `${what}${place ? ` in ${place}` : ''}.${price > 0 ? ` From ${rupees(price)} ${String(d.priceUnit || 'per visit').trim()}.` : ''} Book now.`,
+  };
+}
+
+/** Announces a new professional or service provider when customers can book them. Never throws: the approval is saved. */
+async function announceProvider(pmid) {
+  try {
+    await ensureOfferNotificationSchema();
+    const row = await db.queryOne(
+      DB,
+      `SELECT ${PROVIDER_KEY} AS key FROM dbo.portal_master pm JOIN dbo.commerza_shop_details sd ON sd.pmid = pm.pmid
+       WHERE pm.pmid = @pmid AND lower(sd.profile_approval_status) = 'approved'`,
+      { pmid }
+    );
+    if (!row) return false;
+    const { loadAllProfessionalPersons, loadAllServicePersons } = require('../modules/services-professionals-admin');
+    const find = async (load) => (await load()).find((p) => p.pmid === Number(pmid) && isProviderListed(p));
+    let kind = 'service';
+    let provider = await find(loadAllServicePersons);
+    if (!provider) { kind = 'professional'; provider = await find(loadAllProfessionalPersons); }
+    if (!provider) return false;
+    const id = await db.tx(DB, async (t) => {
+      const isNew = await t.exec(
+        `INSERT INTO dbo.commerza_offer_notification_items (sprid, offer_key, processed_at) VALUES (0, @key, NOW())
+         ON CONFLICT (sprid, offer_key) DO NOTHING`,
+        { key: row.key }
+      );
+      if (!isNew) return 0;
+      const saved = await t.queryOne(
+        `INSERT INTO dbo.commerza_offer_notifications (pmid, sprid, title, body, provider_kind)
+         VALUES (@pmid, 0, @title, @body, @kind) RETURNING id`,
+        { pmid: Number(pmid), kind, ...buildProviderNotification(provider, kind) }
+      );
+      return Number(saved.id);
+    });
+    if (!id) return false;
+    await send([id]);
+    return true;
+  } catch (e) {
+    console.error('[offer-notifications] provider not announced:', e.message);
+    return false;
+  }
 }
 
 let timer = null;
@@ -289,4 +385,4 @@ async function announceOffers(sprids) {
   }
 }
 
-module.exports = { announceOffers, buildNotification, listOfferNotifications, processWaitingOffers };
+module.exports = { ensureOfferNotificationSchema, announceProvider, isProviderListed, announceOffers, buildNotification, listOfferNotifications, processWaitingOffers };

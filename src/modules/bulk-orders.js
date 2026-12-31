@@ -573,7 +573,7 @@ async function moveStock(t, listingId, delta) {
     await t.exec(
       `UPDATE ims_subproduct
        SET stocknet = GREATEST(0, COALESCE(stocknet, 0) - @d), qty = GREATEST(0, COALESCE(qty, 0) - @d),
-           isoutofstock = (GREATEST(0, COALESCE(stocknet, 0) - @d) <= 0), modifydate = NOW()
+           isoutofstock = (GREATEST(0, COALESCE(stocknet, 0) - @d) <= 0)
        WHERE sprid = @sprid`,
       { sprid: l.sprid, d: delta }
     );

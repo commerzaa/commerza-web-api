@@ -11,7 +11,7 @@ const { lookupPincode, calculateStoreDeliveryQuotes } = require('../lib/delivery
 const { sellingPrice } = require('../lib/productPrice');
 const { shopLogoSql } = require('../lib/shopLogo');
 const { storefrontOffer } = require('../lib/productOffers');
-const { listOfferNotifications } = require('../lib/offerNotifications');
+const { isProviderListed, listOfferNotifications } = require('../lib/offerNotifications');
 const { bulkPricesOf, publicTiers } = require('../lib/bulkPrice');
 const webPush = require('../lib/webPush');
 const { primeCategoriesForPincode } = require('../lib/primeMeetings');
@@ -466,7 +466,8 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     params.brandid = brandid;
   }
 
-  // Default: latest activity first: newly added, approved, or edited by the seller (edits and approval set modifydate).
+  // Default: latest activity first: added, approved, edited, MRP / price changed, offer added or ended, bulk price approved
+  // (all set modifydate). The website keeps this order. A sale is not an update: it must not set modifydate.
   let orderBy = 'GREATEST(sp.createddate, sp.modifydate, mp.modifydate) DESC NULLS LAST, sp.sprid DESC';
   if (sortBy === 'price_asc' || sortBy === 'price-low') orderBy = 'COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) ASC, sp.sprid DESC';
   else if (sortBy === 'price_desc' || sortBy === 'price-high') orderBy = 'COALESCE(NULLIF(sp.dap, 0), sp.sellmrp, 0) DESC, sp.sprid DESC';
@@ -901,10 +902,7 @@ router.get('/api/storefront/professionals', readLimiter, asyncHandler(async (req
   const search = String(req.query.search || '').trim().toLowerCase();
 
   const allPersons = await loadAllProfessionalPersons();
-  let active = allPersons.filter((p) =>
-    p.effectiveStatus === 'active' &&
-    String(p.profileApprovalStatus || 'pending').toLowerCase() === 'approved'
-  );
+  let active = allPersons.filter(isProviderListed);
 
   if (categoryId > 0) {
     active = active.filter((p) => Number(p.professionalCategoryId || p.categoryId) === categoryId);
@@ -928,10 +926,7 @@ router.get('/api/storefront/services', readLimiter, asyncHandler(async (req, res
   const search = String(req.query.search || '').trim().toLowerCase();
 
   const allPersons = await loadAllServicePersons();
-  let active = allPersons.filter((p) =>
-    p.effectiveStatus === 'active' &&
-    String(p.profileApprovalStatus || 'pending').toLowerCase() === 'approved'
-  );
+  let active = allPersons.filter(isProviderListed);
 
   if (categoryId > 0) {
     active = active.filter((p) => Number(p.categoryId) === categoryId);

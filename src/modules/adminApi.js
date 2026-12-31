@@ -27,7 +27,7 @@ const { readPackageTax } = require('../lib/packageTax');
 const { readPackageArea } = require('../lib/packageArea');
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
 const priceRequests = require('../lib/productPriceRequests');
-const { announceOffers } = require('../lib/offerNotifications');
+const { announceOffers, announceProvider } = require('../lib/offerNotifications');
 const productNotifications = require('../lib/productNotifications');
 const orderStock = require('../lib/orderStock');
 const { createSession, rotateSession, revokeSession } = require('../lib/refreshTokens');
@@ -948,6 +948,8 @@ router.patch('/api/admin/subscriptions/:id/review', ...guard, asyncHandler(async
     return res.status(409).json({ status: 'false', message: 'This package request was already reviewed.' });
   }
 
+  if (action === 'approve') announceProvider(sub.pmid);
+
   let commissionNote = '';
   if (action === 'approve' && referralCommissionArgs?.amountPaid > 0) {
     await payReferralCommission(referralCommissionArgs);
@@ -1166,6 +1168,7 @@ router.patch('/api/admin/shops/:pmid/verify', ...guard, asyncHandler(async (req,
     { pmid, dv: deliveryVerified !== undefined ? Boolean(deliveryVerified) : action === 'approve' }
   );
 
+  if (action === 'approve') announceProvider(pmid);
   res.json({ status: 'true', message: `Shop ${action === 'approve' ? 'verified' : 'updated'}`, isverified });
 }));
 
@@ -1502,6 +1505,7 @@ router.patch('/api/admin/shops/:pmid/toggle-active', ...guard, asyncHandler(asyn
   const active = Boolean(req.body?.active);
   const updated = await db.exec(DB, 'UPDATE portal_master SET active = @active WHERE pmid = @pmid', { pmid, active });
   if (!updated) return res.status(404).json({ status: 'false', message: 'Shop not found' });
+  if (active) announceProvider(pmid);
   res.json({ status: 'true', message: `Shop ${active ? 'activated' : 'suspended'}`, active });
 }));
 
@@ -5234,7 +5238,7 @@ router.get('/api/admin/website/offers', ...guard, asyncHandler(async (req, res) 
 router.delete('/api/admin/website/offers/:sprid', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const sprid = parseInt(req.params.sprid, 10) || 0;
-  const n = await db.exec(DB, `UPDATE dbo.ims_subproduct sp SET ${productOffers.RESET_SET} WHERE sp.sprid = @sprid`, { sprid });
+  const n = await db.exec(DB, `UPDATE dbo.ims_subproduct sp SET ${productOffers.RESET_SET}, modifydate = NOW() WHERE sp.sprid = @sprid`, { sprid });
   if (!n) return res.status(404).json({ status: 'false', message: 'Product variant not found' });
   res.json({ status: 'true', message: 'Offer ended. The product is back to its normal selling price.' });
 }));

@@ -5002,7 +5002,7 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
       DB,
       // Back to the normal selling price (not the MRP).
       `UPDATE ims_subproduct sp
-         SET ${productOffers.RESET_SET}
+         SET ${productOffers.RESET_SET}, modifydate = NOW()
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND mp.mprid = @mprid AND mp.companyid = @pmid`,
       { mprid: parseInt(mprid, 10) || 0, pmid }
@@ -5010,7 +5010,7 @@ router.delete('/api/partner/offer-products', ...guard, requireApprovedSubscripti
     : await db.exec(
       DB,
       `UPDATE ims_subproduct sp
-         SET ${productOffers.RESET_SET}
+         SET ${productOffers.RESET_SET}, modifydate = NOW()
          FROM ims_masterproduct mp
          WHERE sp.mprid = mp.mprid AND sp.sprid = @sprid AND mp.companyid = @pmid`,
       { sprid: parseInt(sprid, 10) || 0, pmid }

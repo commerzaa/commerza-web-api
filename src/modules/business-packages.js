@@ -1646,6 +1646,7 @@ async function approvePendingRequest(id, { body = {}, by, remark = '' }) {
     throw e;
   }
   if (!done) return fail(409, 'This request was already reviewed.');
+  if (done.pmid) require('../lib/offerNotifications').announceProvider(Number(done.pmid)); // customers: a new professional or service, when both the profile and the package are active
 
   let commissionNote = '';
   if (commission) {

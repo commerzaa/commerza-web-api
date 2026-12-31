@@ -327,10 +327,16 @@ router.post('/api/admin/bulk-listings/:id/approve', ...adminGuard, asyncHandler(
     { ...params, note: text(req.body?.note, 300), by: String(req.user.userName || 'admin').slice(0, 120) }
   );
   if (!row) return bad(res, 'This listing is not pending any more, or the seller changed it. Reload the page.');
+  await touchProduct(row.sprid);
   productNotifications.bulkReviewed({ id: Number(row.id), status: 'approved' });
   await announceOffers([row.sprid]); // customers: "Best choice", when the website sells it at this price
   res.json({ status: 'true', message: `${row.product_name} approved and listed for Bulk Sellers`, listing: listingOut(row) });
 }));
+
+/** A new bulk price is an update of the product: product lists show the latest updated first. */
+function touchProduct(sprid) {
+  return sprid ? db.exec(DB, 'UPDATE ims_subproduct SET modifydate = NOW() WHERE sprid = @sprid AND COALESCE(isverified, 0) = 1', { sprid }) : null;
+}
 
 /** Changes the split of an approved product. Orders already taken keep the split they were taken with. */
 router.patch('/api/admin/bulk-listings/:id/commission', ...adminGuard, asyncHandler(async (req, res) => {
@@ -388,6 +394,7 @@ router.patch('/api/admin/bulk-listings/:id', ...adminGuard, asyncHandler(async (
       note: `Edited by ${String(req.user.userName || 'admin').slice(0, 80)}`,
     }
   );
+  if (row && row.status === 'approved' && Number(row.price_per_unit) !== Number(current.price_per_unit)) await touchProduct(row.sprid);
   res.json({ status: 'true', message: `${row.product_name} updated`, listing: listingOut(row) });
 }));
 

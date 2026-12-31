@@ -22,6 +22,8 @@ const { ensureServiceProfessionalSchema } = require('../lib/serviceProfessionalS
 const { ensureBusinessPackageSchema } = require('../lib/businessPackages');
 const { ImageUploadError, checkImageQuality } = require('../lib/imageSpecs');
 
+const { announceProvider, ensureOfferNotificationSchema } = require('../lib/offerNotifications');
+
 const router = express.Router();
 const DB = 'shopping';
 const guard = [auth, requireType('admin'), adminAccess];
@@ -1476,6 +1478,7 @@ async function handleProfileReview(req, res, loader) {
   }
 
   const reviewer = req.user?.email || req.user?.loginId || 'Admin';
+  await ensureOfferNotificationSchema(); // before the change: it marks providers approved until now as not new
   await db.query(
     DB,
     `INSERT INTO dbo.commerza_shop_details (
@@ -1491,6 +1494,8 @@ async function handleProfileReview(req, res, loader) {
        updated_at = NOW()`,
     { pmid: match.pmid, decision, remark, reviewer }
   );
+
+  if (decision === 'approved') announceProvider(match.pmid); // customers: a new professional or service, when both the profile and the package are active
 
   res.json({
     status: 'true',
