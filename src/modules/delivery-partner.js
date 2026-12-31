@@ -1508,6 +1508,19 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const parentNo = String(target.parent_order_number || target.order_number);
 
   const txResult = await db.tx(DB, async (t) => {
+    const existingActive = await t.queryOne(
+      `SELECT id, COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number
+       FROM dbo.commerza_orders
+       WHERE delivery_method = 'local'
+         AND assigned_delivery_user_id = @uid
+         AND fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
+         AND COALESCE(NULLIF(parent_order_number, ''), order_number) <> @parentNo
+       LIMIT 1`,
+      { uid: req.user.uid, parentNo }
+    );
+    if (existingActive) {
+      return { error: 'RIDER_HAS_ACTIVE_ORDER', activeOrderNumber: existingActive.parent_order_number };
+    }
     const siblings = await t.query(
       `SELECT id, pmid, order_number, delivery_method, fulfillment_status, assigned_delivery_user_id
        FROM dbo.commerza_orders
@@ -1545,6 +1558,13 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     return { ok: true, siblings, siblingIds };
   });
 
+  if (txResult.error === 'RIDER_HAS_ACTIVE_ORDER') {
+    return res.status(409).json({
+      status: 'false',
+      code: 'RIDER_HAS_ACTIVE_ORDER',
+      message: `Complete your active delivery #${txResult.activeOrderNumber} before accepting another order.`,
+    });
+  }
   if (txResult.error === 'WAITING_FOR_ALL_SHOPS') {
     return res.status(409).json({
       status: 'false',
