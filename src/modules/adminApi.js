@@ -5836,16 +5836,20 @@ router.get('/api/admin/cashback/partner-wallets', ...guard, asyncHandler(async (
 
 router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await require('../lib/sharePoints').revokeExpiredAffiliateBonuses();
   const statusFilter = String(req.query.status || '').trim().toUpperCase();
   const search = String(req.query.search || '').trim();
   const where = ['1=1'];
   const params = {};
   if (['P', 'A', 'R'].includes(statusFilter)) {
     where.push("UPPER(TRIM(COALESCE(a.status, ''))) = @status");
+    if (statusFilter === 'A') where.push('(a.expires_on IS NULL OR a.expires_on > NOW())');
     params.status = statusFilter;
+  } else if (statusFilter === 'E') {
+    where.push("UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND a.expires_on IS NOT NULL AND a.expires_on <= NOW()");
   }
   if (search) {
-    where.push('(mp.producttitle ILIKE @like OR COALESCE(pm.companyname, \'\') ILIKE @like)');
+    where.push('(mp.producttitle ILIKE @like OR COALESCE(pm.companyname, \'\') ILIKE @like OR COALESCE(a.submitted_by_name, \'\') ILIKE @like OR COALESCE(a.submitted_by_login, \'\') ILIKE @like)');
     params.like = `%${search}%`;
   }
   const rows = await db.query(
@@ -5854,10 +5858,16 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
             UPPER(TRIM(COALESCE(a.status, 'P'))) AS status,
             COALESCE(a.is_active, false) AS is_active,
             COALESCE(a.member_share_percent, 50) AS member_share_percent,
-            COALESCE(a.generation_share_percent, 40) AS generation_share_percent,
+            COALESCE(a.generation_share_percent, 0) AS generation_share_percent,
+            a.starts_on,
+            a.expires_on,
+            COALESCE(a.submitted_by_name, '') AS submitted_by_name,
+            COALESCE(a.submitted_by_login, '') AS submitted_by_login,
+            COALESCE(a.submitted_by_role, '') AS submitted_by_role,
             COALESCE(a.remark, '') AS remark,
             a.created_on, a.updated_on,
             mp.producttitle, mp.productcode, COALESCE(sp.actualprice, sp.sellmrp, 0) AS sale_price,
+            COALESCE(sp.stocknet, 0) AS stock_net,
             pm.pmid, COALESCE(pm.companyname, '') AS shop_name
        FROM dbo.affiliate_bonus_on_product a
        JOIN dbo.ims_subproduct sp ON sp.sprid = a.sprid
@@ -5881,6 +5891,8 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
       const memberPerUnit = Number(((sellerOfferedPerUnit * pct) / 100).toFixed(2));
       const genPerUnit = Number(((sellerOfferedPerUnit * genPct) / 100).toFixed(2));
       const adminPerUnit = Number(Math.max(0, sellerOfferedPerUnit - memberPerUnit - genPerUnit).toFixed(2));
+      const isExpired = Boolean(r.status === 'A' && r.expires_on && new Date(r.expires_on).getTime() <= Date.now());
+      const isScheduled = Boolean(r.status === 'A' && !isExpired && r.starts_on && new Date(r.starts_on).getTime() > Date.now());
       return {
         abpid: Number(r.abpid),
         sprid: Number(r.sprid),
@@ -5889,6 +5901,7 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
         productTitle: r.producttitle || '',
         productCode: r.productcode || '',
         salePrice,
+        stockNet: Number(r.stock_net || 0),
         bonusType: bType,
         bonusValue: bVal,
         sellerOfferedPerUnit,
@@ -5898,9 +5911,16 @@ router.get('/api/admin/affiliate-requests', ...guard, asyncHandler(async (req, r
         genPerUnit,
         adminPerUnit,
         redeemDays: Number(r.redeem_after_days || 0),
-        status: r.status,
-        isActive: Boolean(r.is_active),
-        remark: r.remark || '',
+        status: isExpired ? 'E' : r.status,
+        isActive: Boolean(r.is_active) && !isExpired && !isScheduled,
+        isExpired,
+        isScheduled,
+        startsOn: r.starts_on || null,
+        expiresOn: r.expires_on || null,
+        submittedByName: r.submitted_by_name || r.shop_name || '',
+        submittedByLogin: r.submitted_by_login || '',
+        submittedByRole: r.submitted_by_role || 'Partner',
+        remark: isExpired ? 'Affiliate offer expired' : (r.remark || ''),
         createdOn: r.created_on,
         updatedOn: r.updated_on,
       };
@@ -5916,7 +5936,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
   const rawAdminPct = req.body?.adminCommissionPercent;
   const rawMemberPct = req.body?.memberSharePercent;
   const rawGenPct = req.body?.generationSharePercent;
-  const generationSharePercent = rawGenPct === undefined || rawGenPct === null || rawGenPct === '' ? 40 : Number(rawGenPct);
+  const generationSharePercent = 0;
   if (action === 'approve' && (!Number.isFinite(generationSharePercent) || generationSharePercent < 0 || generationSharePercent > 100)) {
     return res.status(400).json({ status: 'false', message: 'Generation Share % must be between 0 and 100' });
   }
@@ -5944,6 +5964,8 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
     return res.status(400).json({ status: 'false', message: 'Give a reason for rejecting' });
   }
 
+  const cleanRemark = remark.toLowerCase() === 'waiting for admin approval' ? '' : remark;
+  const prevRow = await db.queryOne(DB, 'SELECT status FROM dbo.affiliate_bonus_on_product WHERE abpid = @id', { id: abpid });
   const row = await db.queryOne(
     DB,
     `UPDATE dbo.affiliate_bonus_on_product
@@ -5951,7 +5973,7 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
          is_active = @active,
          member_share_percent = CASE WHEN @active THEN @pct ELSE member_share_percent END,
          generation_share_percent = CASE WHEN @active THEN @genPct ELSE generation_share_percent END,
-         remark = COALESCE(NULLIF(@remark, ''), remark),
+         remark = CASE WHEN @active THEN COALESCE(NULLIF(@remark, ''), 'Approved') ELSE COALESCE(NULLIF(@remark, ''), remark) END,
          updated_on = NOW()
      WHERE abpid = @id
      RETURNING *`,
@@ -5961,17 +5983,56 @@ router.post('/api/admin/affiliate-requests/:abpid/review', ...guard, asyncHandle
       active: action === 'approve',
       pct: Math.round(memberSharePercent * 100) / 100,
       genPct: Math.round(generationSharePercent * 100) / 100,
-      remark: action === 'approve' ? (remark || `Approved (${memberSharePercent}% Member / ${generationSharePercent}% Gen / ${adminCommissionPercent}% Admin)`) : remark,
+      remark: action === 'approve' ? (cleanRemark || `Approved (${memberSharePercent}% Sharer / ${adminCommissionPercent}% Admin)`) : cleanRemark,
     }
   );
   if (!row) return res.status(404).json({ status: 'false', message: 'Affiliate request not found' });
 
+  await db.exec(
+    DB,
+    `INSERT INTO dbo.affiliate_bonus_history
+       (abpid, sprid, merchant_id, action, bonus_type, bonus_value, redeem_after_days, member_share_percent, generation_share_percent, admin_share_percent, expires_on, actor_name, actor_login, actor_role, remark)
+     VALUES
+       (@abpid, @sprid, @pmid, @action, @type, @val, @days, @pct, @genPct, @adminPct, @expiresOn, @actorName, @actorLogin, 'Admin', @remark)`,
+    {
+      abpid: Number(row.abpid),
+      sprid: Number(row.sprid),
+      pmid: row.merchant_id ? Number(row.merchant_id) : null,
+      action: action === 'approve' ? (prevRow?.status === 'A' ? 'Split % Updated' : 'Approved') : 'Rejected',
+      type: String(row.bonus_type || 'F'),
+      val: Number(row.bonus_value || 0),
+      days: Number(row.redeem_after_days || 0),
+      pct: Math.round(memberSharePercent * 100) / 100,
+      genPct: Math.round(generationSharePercent * 100) / 100,
+      adminPct: adminCommissionPercent,
+      expiresOn: row.expires_on || null,
+      actorName: String(req.user.fullName || req.user.userName || 'Admin').slice(0, 150),
+      actorLogin: String(req.user.userName || 'admin').slice(0, 80),
+      remark: String(row.remark || '').slice(0, 250),
+    }
+  );
+
   res.json({
     status: 'true',
     message: action === 'approve'
-      ? `Approved: ${memberSharePercent}% Member, ${generationSharePercent}% 10-Level Generation, ${adminCommissionPercent}% Admin.`
+      ? `Approved: ${memberSharePercent}% Sharer, ${adminCommissionPercent}% Admin.`
       : 'Affiliate bonus request rejected.',
   });
+}));
+
+router.get('/api/admin/affiliate-history', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const rows = await db.query(
+    DB,
+    `SELECT h.*, mp.producttitle, mp.productcode, COALESCE(pm.companyname, '') AS shop_name
+     FROM dbo.affiliate_bonus_history h
+     JOIN dbo.ims_subproduct sp ON sp.sprid = h.sprid
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     LEFT JOIN dbo.portal_master pm ON pm.pmid = COALESCE(h.merchant_id, mp.companyid)
+     ORDER BY h.id DESC
+     LIMIT 300`
+  );
+  res.json({ status: 'true', history: rows });
 }));
 
 router.get('/api/admin/affiliate-shares', ...guard, asyncHandler(async (req, res) => {

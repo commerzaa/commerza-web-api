@@ -588,6 +588,7 @@ const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 
 router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await sharePointsLib.revokeExpiredAffiliateBonuses();
   const regno = Number(req.user.plid || 0);
   const search = String(req.p?.ProductName || '').trim();
   const page = Math.max(1, parseInt(String(req.p?.page || '1'), 10) || 1);
@@ -623,7 +624,7 @@ router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req
        LEFT JOIN LATERAL (
          SELECT abpid, bonus_type, bonus_value, redeem_after_days, member_share_percent
          FROM dbo.affiliate_bonus_on_product a
-         WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+         WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true AND (a.starts_on IS NULL OR a.starts_on <= NOW()) AND (a.expires_on IS NULL OR a.expires_on > NOW())
          ORDER BY a.abpid DESC LIMIT 1
        ) ab ON TRUE
       WHERE ${where.join(' AND ')}
@@ -673,20 +674,35 @@ router.post('/api/member/AffiliateShare/ShareReport', auth, asyncHandler(async (
     params.like = `%${search}%`;
   }
 
-  const rows = await query(
-    'shopping',
-    `SELECT sp.id, sp.order_id, sp.sprid, sp.product_title, sp.quantity, sp.points_per_unit, sp.points,
-            sp.status, sp.created_at, sp.credited_at,
-            COALESCE(NULLIF(cl.fname, ''), cl.loginid, '') AS buyer_name
-       FROM dbo.commerza_share_points sp
-       LEFT JOIN dbo.tbl_customerlogin cl ON cl.clid = sp.buyer_clid
-      WHERE ${where.join(' AND ')}
-      ORDER BY sp.id DESC
-      LIMIT 200`,
-    params
-  );
+  const [rows, clickRows] = await Promise.all([
+    query(
+      'shopping',
+      `SELECT sp.id, sp.order_id, sp.sprid, sp.product_title, sp.quantity, sp.points_per_unit, sp.points,
+              sp.status, sp.created_at, sp.credited_at,
+              COALESCE(NULLIF(cl.fname, ''), cl.loginid, '') AS buyer_name
+         FROM dbo.commerza_share_points sp
+         LEFT JOIN dbo.tbl_customerlogin cl ON cl.clid = sp.buyer_clid
+        WHERE ${where.join(' AND ')}
+        ORDER BY sp.id DESC
+        LIMIT 200`,
+      params
+    ),
+    statusFilter ? Promise.resolve([]) : query(
+      'shopping',
+      `SELECT c.id, c.sprid, c.visitor_name, c.clicked_at,
+              COALESCE(mp.producttitle, 'Product') AS product_title
+         FROM dbo.commerza_share_clicks c
+         LEFT JOIN dbo.ims_subproduct sp ON sp.sprid = c.sprid
+         LEFT JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+        WHERE c.sharer_regno = @regno
+          ${search ? "AND (lower(COALESCE(mp.producttitle, '')) LIKE @like OR lower(COALESCE(c.visitor_name, '')) LIKE @like)" : ''}
+        ORDER BY c.id DESC
+        LIMIT 100`,
+      params
+    ),
+  ]);
 
-  const data = rows.map((r) => ({
+  const orderData = rows.map((r) => ({
     PRODUCTTITLE: `${r.product_title} (${r.quantity} × ₹${Number(r.points_per_unit || 0)})`,
     LINK: sharePointsLib.productShareUrl(Number(r.sprid), memberCode),
     SHARE_TO_NAME: r.buyer_name || `Order #${r.order_id}`,
@@ -697,6 +713,22 @@ router.post('/api/member/AffiliateShare/ShareReport', auth, asyncHandler(async (
     READY_FOR_REDEEM_ON: r.status === 'credited' ? 'Credited' : r.status === 'reversed' ? 'Reversed' : 'On delivery',
     USER_RECEIVE_AMT: Number(r.points || 0),
   }));
+
+  const clickData = clickRows.map((c) => ({
+    PRODUCTTITLE: c.product_title || `Product #${c.sprid}`,
+    LINK: sharePointsLib.productShareUrl(Number(c.sprid), memberCode),
+    SHARE_TO_NAME: c.visitor_name || 'Visitor',
+    CREATED_ON: c.clicked_at,
+    LAST_UPDATED_ON: c.clicked_at,
+    COMPLETE_FLAG: 0,
+    REMARK: 'Link clicked / visited',
+    READY_FOR_REDEEM_ON: 'Visited',
+    USER_RECEIVE_AMT: 0,
+  }));
+
+  const data = [...orderData, ...clickData].sort(
+    (a, b) => new Date(b.CREATED_ON || 0).getTime() - new Date(a.CREATED_ON || 0).getTime()
+  );
 
   res.json([{ status: 'true', message: 'success', data }]);
 }));
