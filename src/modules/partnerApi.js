@@ -31,6 +31,7 @@ const {
   checkParentReadyForDispatch,
   startOrEscalateLocalDispatch,
   notifyNearbyDeliveryBoys,
+  notifyAssignedShopRider,
 } = require('../lib/deliveryDispatch');
 const { shopOrderStreams, emitShopOrderEvent } = require('../lib/shopEvents');
 const fcmPush = require('../lib/fcmPush');
@@ -6080,6 +6081,7 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
           { ids: siblingIds, uid: rider.id, name: rider.full_name, phone: rider.phone || '' }
         );
       }
+      await notifyAssignedShopRider(updated, rider);
     }
     orderEmails.notifyOrderStatus(id, updated.fulfillment_status, rider ? { riderName: rider.full_name, riderPhone: rider.phone || '', force: true } : {});
   } else if (method === 'shiprocket') {
@@ -6202,7 +6204,9 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
       ? `Order approved for Local Delivery (${rider.full_name})`
       : (dispatchInfo && !dispatchInfo.dispatched && dispatchInfo.reason === 'waiting_for_all_shops'
         ? `Order accepted — waiting for other store(s) to accept before notifying riders (${dispatchInfo.acceptedShops}/${dispatchInfo.totalShops} accepted)`
-        : `Order approved for Local Delivery — notified Tier ${dispatchInfo?.tier || 1} riders`))
+        : (dispatchInfo?.tier === 3
+          ? 'Order approved for Local Delivery — notified active part-time riders in pincode'
+          : 'Order approved for Local Delivery — notified active shop & franchise riders in pincode')))
     : (shiprocketBooked ? `Order approved & Shiprocket booked${awbCode ? ` (AWB: ${awbCode})` : ''}` : 'Order approved for Courier / Shiprocket dispatch');
 
   res.json({
