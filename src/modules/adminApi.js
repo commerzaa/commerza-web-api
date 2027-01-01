@@ -2176,7 +2176,7 @@ router.patch('/api/admin/products/bulk-review', ...guard, asyncHandler(async (re
   ).catch(() => { });
   announceProducts({ sprids: targetIds });
   productNotifications.productsReviewed({ sprids: changed, action, remark: cleanRemark });
-  if (action === 'approve') await announceOffers(targetIds);
+  if (action === 'approve') await announceOffers(targetIds, { newProducts: true });
 
   res.json({
     status: 'true',
@@ -2210,7 +2210,7 @@ router.patch('/api/admin/products/:sprid/review', ...guard, asyncHandler(async (
   );
   announceProducts({ sprids: [sprid] });
   productNotifications.productsReviewed({ sprids: changed, action, remark });
-  if (action === 'approve') await announceOffers([sprid]);
+  if (action === 'approve') await announceOffers([sprid], { newProducts: true });
 
   res.json({ status: 'true', message: `Product ${action === 'approve' ? 'approved' : 'rejected'}`, isverified });
 }));
@@ -2283,6 +2283,7 @@ router.post('/api/admin/product-price-requests/:id/approve', ...guard, asyncHand
   });
   if (out.code) return res.status(out.code).json({ status: 'false', message: out.message });
   announceProducts({ pmids: [out.pmid] });
+  productNotifications.priceReviewed({ id });
   if (out.kind === 'offer') await announceOffers([out.sprid]);
   res.json({ status: 'true', message: out.kind === 'price' ? 'Price change approved: the new price is live.' : 'Offer approved: it runs on its dates. Customers see a notification on the website.' });
 }));
@@ -2298,6 +2299,7 @@ router.post('/api/admin/product-price-requests/:id/reject', ...guard, asyncHandl
   );
   if (!done.length) return res.status(404).json({ status: 'false', message: 'This request is no longer waiting.' });
   announceProducts({ pmids: [done[0].pmid] });
+  productNotifications.priceReviewed({ id: parseInt(req.params.id, 10) });
   res.json({ status: 'true', message: 'Rejected: the product keeps its current price.' });
 }));
 
@@ -3264,6 +3266,19 @@ router.patch('/api/admin/members/:pmid/kyc', ...guard, asyncHandler(async (req, 
     }
   });
 
+  // Tell the seller when a document was approved or rejected now (saving without a change sends nothing).
+  const docs = [
+    ['Photo', photo, existing?.kyc_photo_status], ['ID proof', idProof, existing?.kyc_id_status], ['Tax / PAN', tax, existing?.kyc_tax_status],
+    ['Bank', bank, existing?.kyc_bank_status], ['Profile', profile, existing?.kyc_profile_status],
+  ];
+  if (docs.some(([, now, before]) => now !== 'PENDING' && now !== String(before || 'PENDING').toUpperCase())) {
+    const named = (s) => docs.filter(([, now]) => now === s).map(([name]) => name);
+    productNotifications.kycReviewed({
+      pmid, status: allStatus === 'PENDING' ? 'partial' : allStatus.toLowerCase(), remark: String(b.remark ?? ''),
+      documents: { approved: named('APPROVED'), rejected: named('REJECTED'), waiting: named('PENDING') },
+    });
+  }
+
   res.json({
     status: 'true',
     message: `KYC updated (${allStatus})`,
@@ -3535,6 +3550,7 @@ router.patch('/api/admin/member-kyc/:regno', ...guard, asyncHandler(async (req, 
     return true;
   });
   if (!updated) return res.status(404).json({ status: 'false', message: 'Member not found' });
+  productNotifications.kycReviewed({ regno, status: updated === 'update-rejected' ? 'changes_rejected' : approved ? 'approved' : 'rejected', remark });
   if (updated === 'update-rejected') {
     return res.json({ status: 'true', kyc_status: 'APPROVED', message: 'The changes were rejected. The member KYC stays approved.' });
   }

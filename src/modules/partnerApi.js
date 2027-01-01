@@ -4069,8 +4069,11 @@ router.post('/api/partner/products/file-upload/import', ...guard, requireApprove
     return { uploadId, products: out, replaced, newSubcategories: newSubs, offers: rows.filter((r) => r.offer).length };
   });
   productNotifications.productsImported({ pmid, uploadId: created.uploadId, count: created.products.length });
-  // Live at once, so their offers are announced to customers too.
-  if (created.offers) await require('../lib/offerNotifications').announceOffers(created.products.filter((p) => p.sellOnline).map((p) => p.sprid));
+  // Live at once, so customers are told about the new products and their offers. Not new when the file replaces an earlier upload.
+  await require('../lib/offerNotifications').announceOffers(
+    created.products.filter((p) => p.sellOnline).map((p) => p.sprid),
+    { newProducts: !created.replaced }
+  );
   const offlineCount = created.products.filter((p) => !p.sellOnline).length;
   const uploaded = `${created.products.length} product${created.products.length === 1 ? '' : 's'} uploaded`;
 

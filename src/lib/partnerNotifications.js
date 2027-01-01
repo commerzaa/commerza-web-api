@@ -1,6 +1,8 @@
 'use strict';
 /**
  * Notifications shown to a shop in the partner panel (bell in the top bar). Routes: src/modules/partner-notifications.js.
+ * Each one is also sent to the shop's phones and computers that turned notifications on (lib/webPush.js), with the ZzOON
+ * logo and heading (public/sw.js of the partner site).
  */
 const db = require('../db');
 
@@ -27,14 +29,33 @@ function ensureNotificationSchema() {
   return ready;
 }
 
-/** Adds a notification inside the transaction `t`. Call ensureNotificationSchema() before the transaction. */
-/** Saves a notification for the shop and tells its open partner portal (live 'notification.new', after commit). */
+const PUSH_WAIT_MS = 4000;
+const waiting = new Map(); // `${pmid}|${ref}` -> timer
+
+/** To the shop's devices. Repeats about the same thing (same ref), e.g. sizes approved one by one, are sent once: the last. */
+function pushToShop({ pmid, type, title, message, link, ref }) {
+  const send = () => require('./webPush').sendToShop(pmid, {
+    title: String(title).slice(0, 200), body: String(message).slice(0, 300), url: link || '/', tag: ref || `${type}:${Date.now()}`,
+  }).catch((e) => console.error(`[notifications] push: ${e.message}`));
+  if (!ref) { send(); return; }
+  const key = `${pmid}|${ref}`;
+  clearTimeout(waiting.get(key));
+  waiting.set(key, setTimeout(() => { waiting.delete(key); send(); }, PUSH_WAIT_MS));
+}
+
+/**
+ * Adds a notification inside the transaction `t` (call ensureNotificationSchema() before it). After commit it tells the
+ * shop's open partner portal (live 'notification.new') and its devices.
+ */
 const notifyPartner = async (t, { pmid, type, title, message, link = '', ref = '' }) => {
   const n = await t.exec(
     'INSERT INTO dbo.commerza_partner_notifications (pmid, type, title, message, link, ref) VALUES (@pmid, @type, @title, @message, @link, @ref)',
     { pmid, type, title: String(title).slice(0, 200), message: String(message).slice(0, 1000), link, ref: String(ref).slice(0, 80) }
   );
-  const announce = () => require('./live').publishToShop(pmid, 'notification.new', { type, title: String(title).slice(0, 200) });
+  const announce = () => {
+    require('./live').publishToShop(pmid, 'notification.new', { type, title: String(title).slice(0, 200) });
+    pushToShop({ pmid, type, title, message, link, ref });
+  };
   if (typeof t.afterCommit === 'function') t.afterCommit(announce); else announce();
   return n;
 };
