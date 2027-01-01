@@ -920,13 +920,13 @@ const memberPartnerAccountStatus = asyncHandler(async (req, res) => {
   const loginId = memberLoginId(member);
   const { shops: ranked, needsActivation } = await memberShopsWithPackages(member);
   const shops = ranked.map((shop) => ({
-    plid: shop.plid,
-    pmid: shop.pmid,
-    loginId: shop.loginId,
-    companyName: shop.companyName || '',
-    businessType: shop.businessType || 'Partner Shop',
-    packageActive: shop.packageActive,
-  }));
+      plid: shop.plid,
+      pmid: shop.pmid,
+      loginId: shop.loginId,
+      companyName: shop.companyName || '',
+      businessType: shop.businessType || 'Partner Shop',
+      packageActive: shop.packageActive,
+    }));
   const firstShop = shops[0];
   res.json({
     status: 'true',
@@ -5391,7 +5391,7 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   await db.exec(
     DB,
     'CREATE SEQUENCE IF NOT EXISTS dbo.commerza_order_number_seq START WITH 1001'
-  ).catch(() => { });
+  ).catch(() => {});
   const nextSeq = await db.scalar(
     DB,
     "SELECT nextval('dbo.commerza_order_number_seq')"
@@ -5414,41 +5414,41 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   const unsaved = new Set(quote.stores); // shops whose order is not saved yet
 
   try {
-    for (const storeQuote of quote.stores) {
-      idx += 1;
-      const pmid = storeQuote.pmid;
-      const orderNumber = quote.stores.length > 1 ? `${baseOrderNo}-${idx}` : baseOrderNo;
-      const shopSubtotal = storeQuote.subtotal;
-      const deliveryFee = storeQuote.deliveryFee;
-      const totalAmount = storeQuote.total;
-      const breakdown = {
-        storeName: storeQuote.storeName,
-        distanceKm: storeQuote.distanceKm,
-        distanceSource: storeQuote.distanceSource,
-        warehouseId: storeQuote.warehouseId,
-        warehouseName: storeQuote.warehouseName,
-        baseFee: storeQuote.baseFee,
-        perKmFee: storeQuote.perKmFee,
-        includedDistanceKm: storeQuote.includedDistanceKm,
-        chargeableExtraKm: storeQuote.chargeableExtraKm,
-        distanceFee: storeQuote.distanceFee,
-        localDeliveryFee: storeQuote.localDeliveryFee,
-        productShippingFee: storeQuote.productShippingFee,
-        shiprocketCourierFee: storeQuote.shiprocketCourierFee,
-        shiprocketCourierId: storeQuote.shiprocketCourierId,
-        shiprocketCourierName: storeQuote.shiprocketCourierName,
-        shiprocketQuoteEtd: storeQuote.shiprocketQuoteEtd,
-        shiprocketCodCharge: storeQuote.shiprocketCodCharge,
-        chargeableWeightKg: storeQuote.chargeableWeightKg,
-        shiprocketQuoteExpiresAt: storeQuote.shiprocketQuoteExpiresAt,
-        deliveryFee: storeQuote.deliveryFee,
-        etaText: storeQuote.etaText,
-        ...(verifiedRazorpay ? { razorpayOrderId: verifiedRazorpay.orderId, razorpayPaymentId: verifiedRazorpay.paymentId } : {}),
-      };
+  for (const storeQuote of quote.stores) {
+    idx += 1;
+    const pmid = storeQuote.pmid;
+    const orderNumber = quote.stores.length > 1 ? `${baseOrderNo}-${idx}` : baseOrderNo;
+    const shopSubtotal = storeQuote.subtotal;
+    const deliveryFee = storeQuote.deliveryFee;
+    const totalAmount = storeQuote.total;
+    const breakdown = {
+      storeName: storeQuote.storeName,
+      distanceKm: storeQuote.distanceKm,
+      distanceSource: storeQuote.distanceSource,
+      warehouseId: storeQuote.warehouseId,
+      warehouseName: storeQuote.warehouseName,
+      baseFee: storeQuote.baseFee,
+      perKmFee: storeQuote.perKmFee,
+      includedDistanceKm: storeQuote.includedDistanceKm,
+      chargeableExtraKm: storeQuote.chargeableExtraKm,
+      distanceFee: storeQuote.distanceFee,
+      localDeliveryFee: storeQuote.localDeliveryFee,
+      productShippingFee: storeQuote.productShippingFee,
+      shiprocketCourierFee: storeQuote.shiprocketCourierFee,
+      shiprocketCourierId: storeQuote.shiprocketCourierId,
+      shiprocketCourierName: storeQuote.shiprocketCourierName,
+      shiprocketQuoteEtd: storeQuote.shiprocketQuoteEtd,
+      shiprocketCodCharge: storeQuote.shiprocketCodCharge,
+      chargeableWeightKg: storeQuote.chargeableWeightKg,
+      shiprocketQuoteExpiresAt: storeQuote.shiprocketQuoteExpiresAt,
+      deliveryFee: storeQuote.deliveryFee,
+      etaText: storeQuote.etaText,
+      ...(verifiedRazorpay ? { razorpayOrderId: verifiedRazorpay.orderId, razorpayPaymentId: verifiedRazorpay.paymentId } : {}),
+    };
 
-      const created = await db.tx(DB, async (t) => {
-        const row = await t.queryOne(
-          `INSERT INTO commerza_orders (
+    const created = await db.tx(DB, async (t) => {
+      const row = await t.queryOne(
+        `INSERT INTO commerza_orders (
          order_number, parent_order_number, is_multi_store, pmid, customer_clid, referral_member_regno, cashback_amount, customer_name, customer_phone, customer_email,
          delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
          delivery_method, order_source, delivery_fee, delivery_distance_km, delivery_breakdown_json,
@@ -5459,88 +5459,88 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
          @method, @orderSource, @fee, @distKm, @breakdown::jsonb,
          @sub, @total, @payStatus, 'pending', @items::jsonb, @note
        ) RETURNING *`,
-          {
-            orderNumber,
-            parentOrderNumber: baseOrderNo,
-            isMultiStore: quote.stores.length > 1,
-            pmid,
-            customerClid,
-            referralMemberRegno,
-            cashbackAmount: referralMemberRegno ? Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) : 0,
-            name: customerName,
-            phone: customerPhone,
-            email: customerEmail,
-            addr: address,
-            pin: pincode,
-            state: String(b.state || '').trim().slice(0, 100),
-            lat: quote.customerLocation.latitude,
-            lng: quote.customerLocation.longitude,
-            method: storeQuote.deliveryMethod,
-            orderSource: String(b.orderSource || b.source || 'customer').toLowerCase().slice(0, 30),
-            note: String(b.notes || b.note || '').trim().slice(0, 500),
-            fee: deliveryFee,
-            distKm: Number(storeQuote.distanceKm || 0),
-            breakdown: JSON.stringify(breakdown),
-            sub: shopSubtotal,
-            total: totalAmount,
-            payStatus: verifiedRazorpay
-              ? 'paid'
-              : (String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending'),
-            items: JSON.stringify(storeQuote.items),
-          }
-        );
-        await orderStock.recordTx(t, row.id, storeQuote.items, taken);
-        const routing = await routeOrderToTerritoryFranchise(row, storeQuote, t);
-        return { row, routing };
-      });
-      unsaved.delete(storeQuote);
-      const { row, routing } = created;
-      if (row && customerClid && referralMemberRegno) {
-        await db.exec(DB,
-          `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
+        {
+          orderNumber,
+          parentOrderNumber: baseOrderNo,
+          isMultiStore: quote.stores.length > 1,
+          pmid,
+          customerClid,
+          referralMemberRegno,
+          cashbackAmount: referralMemberRegno ? Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) : 0,
+          name: customerName,
+          phone: customerPhone,
+          email: customerEmail,
+          addr: address,
+          pin: pincode,
+          state: String(b.state || '').trim().slice(0, 100),
+          lat: quote.customerLocation.latitude,
+          lng: quote.customerLocation.longitude,
+          method: storeQuote.deliveryMethod,
+          orderSource: String(b.orderSource || b.source || 'customer').toLowerCase().slice(0, 30),
+          note: String(b.notes || b.note || '').trim().slice(0, 500),
+          fee: deliveryFee,
+          distKm: Number(storeQuote.distanceKm || 0),
+          breakdown: JSON.stringify(breakdown),
+          sub: shopSubtotal,
+          total: totalAmount,
+          payStatus: verifiedRazorpay
+            ? 'paid'
+            : (String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'payment_pending'),
+          items: JSON.stringify(storeQuote.items),
+        }
+      );
+      await orderStock.recordTx(t, row.id, storeQuote.items, taken);
+      const routing = await routeOrderToTerritoryFranchise(row, storeQuote, t);
+      return { row, routing };
+    });
+    unsaved.delete(storeQuote);
+    const { row, routing } = created;
+    if (row && customerClid && referralMemberRegno) {
+      await db.exec(DB,
+        `INSERT INTO dbo.commerza_customer_cashback (clid, order_id, member_regno, amount, status)
          VALUES (@clid, @orderId, @member, @amount, 'pending') ON CONFLICT (order_id) DO NOTHING`,
-          { clid: customerClid, orderId: row.id, member: referralMemberRegno, amount: Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) });
-      }
-      if (row && sharersBySprid.size > 0) {
-        await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
-          .catch((e) => console.error('recordOrderSharePoints:', e.message));
-      }
-      if (routing.routingStatus === 'sent_to_shop') {
-        emitShopOrderEvent(pmid, 'new_order', {
-          id: row.id,
-          orderNumber: row.order_number,
-          customerName: row.customer_name,
-          totalAmount: Number(row.total_amount || 0),
-          deliveryMethod: row.delivery_method,
-          createdAt: row.created_at,
-        });
-        const methodLabel = String(row.delivery_method || '').toLowerCase() === 'local'
-          ? 'Local Delivery'
-          : String(row.delivery_method || '').toLowerCase() === 'pickup'
-            ? 'Store Pickup'
-            : 'Shiprocket';
-        webPush.sendToShop(pmid, {
-          title: `New Order #${row.order_number} (${methodLabel})`,
-          body: `${row.customer_name || 'Customer'} • ₹${Math.round(Number(row.total_amount || 0))} — Click to review & accept.`,
-          icon: '/zzoon-logo.png',
-          url: '/orders',
-          tag: `new-order-${row.id}`,
-        }).catch(() => { });
-      }
-      createdOrders.push({
-        ...row,
-        parentOrderNumber: baseOrderNo,
-        isMultiStore: quote.stores.length > 1,
-        storeName: storeQuote.storeName,
-        deliveryBreakdown: breakdown,
-        routingMode: routing.routingMode,
-        routingStatus: routing.routingStatus,
-        franchiseId: routing.franchiseId || null,
-        franchiseCode: routing.franchiseCode || '',
-        franchiseName: routing.franchiseName || '',
-        warehouse: routing.warehouseSnapshot || null,
-      });
+        { clid: customerClid, orderId: row.id, member: referralMemberRegno, amount: Number((Number(shopSubtotal || 0) * 0.05).toFixed(2)) });
     }
+    if (row && sharersBySprid.size > 0) {
+      await sharePoints.recordOrderSharePoints({ orderId: row.id, buyerClid: customerClid, items: storeQuote.items, sharersBySprid })
+        .catch((e) => console.error('recordOrderSharePoints:', e.message));
+    }
+    if (routing.routingStatus === 'sent_to_shop') {
+      emitShopOrderEvent(pmid, 'new_order', {
+        id: row.id,
+        orderNumber: row.order_number,
+        customerName: row.customer_name,
+        totalAmount: Number(row.total_amount || 0),
+        deliveryMethod: row.delivery_method,
+        createdAt: row.created_at,
+      });
+      const methodLabel = String(row.delivery_method || '').toLowerCase() === 'local'
+        ? 'Local Delivery'
+        : String(row.delivery_method || '').toLowerCase() === 'pickup'
+          ? 'Store Pickup'
+          : 'Shiprocket';
+      webPush.sendToShop(pmid, {
+        title: `New Order #${row.order_number} (${methodLabel})`,
+        body: `${row.customer_name || 'Customer'} • ₹${Math.round(Number(row.total_amount || 0))} — Click to review & accept.`,
+        icon: '/zzoon-logo.png',
+        url: '/orders',
+        tag: `new-order-${row.id}`,
+      }).catch(() => {});
+    }
+    createdOrders.push({
+      ...row,
+      parentOrderNumber: baseOrderNo,
+      isMultiStore: quote.stores.length > 1,
+      storeName: storeQuote.storeName,
+      deliveryBreakdown: breakdown,
+      routingMode: routing.routingMode,
+      routingStatus: routing.routingStatus,
+      franchiseId: routing.franchiseId || null,
+      franchiseCode: routing.franchiseCode || '',
+      franchiseName: routing.franchiseName || '',
+      warehouse: routing.warehouseSnapshot || null,
+    });
+  }
   } catch (e) {
     await orderStock.release([...unsaved].flatMap((s) => s.items), taken)
       .catch((err) => console.error('[orderStock] release after a failed order:', err.message));
@@ -5604,10 +5604,10 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
 
   let row;
   try {
-    row = await db.tx(DB, async (t) => {
-      const taken = await orderStock.takeTx(t, lines.filter((l) => own.has(l.sprid)));
-      const saved = await t.queryOne(
-        `INSERT INTO commerza_orders (
+  row = await db.tx(DB, async (t) => {
+  const taken = await orderStock.takeTx(t, lines.filter((l) => own.has(l.sprid)));
+  const saved = await t.queryOne(
+    `INSERT INTO commerza_orders (
        order_number, pmid, customer_name, customer_phone, customer_email,
        delivery_address, delivery_pincode, delivery_state, customer_latitude, customer_longitude,
        delivery_method, order_source, delivery_fee, subtotal, total_amount,
@@ -5618,29 +5618,29 @@ router.post('/api/partner/orders', ...guard, requireApprovedSubscription, asyncH
        @method, @orderSource, @fee, @sub, @total,
        @payStatus, 'accepted', @items::jsonb
      ) RETURNING *`,
-        {
-          orderNumber,
-          pmid,
-          name: customerName,
-          phone: customerPhone,
-          email: String(b.email || b.customerEmail || '').trim(),
-          addr: address,
-          pin: pincode,
-          state: String(b.state || '').trim().slice(0, 100),
-          lat: b.latitude !== undefined ? Number(b.latitude) : null,
-          lng: b.longitude !== undefined ? Number(b.longitude) : null,
-          method,
-          orderSource,
-          fee: deliveryFee,
-          sub: subtotal,
-          total: totalAmount,
-          payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
-          items: JSON.stringify(items),
-        }
-      );
-      await orderStock.recordTx(t, saved.id, items, taken);
-      return saved;
-    });
+    {
+      orderNumber,
+      pmid,
+      name: customerName,
+      phone: customerPhone,
+      email: String(b.email || b.customerEmail || '').trim(),
+      addr: address,
+      pin: pincode,
+      state: String(b.state || '').trim().slice(0, 100),
+      lat: b.latitude !== undefined ? Number(b.latitude) : null,
+      lng: b.longitude !== undefined ? Number(b.longitude) : null,
+      method,
+      orderSource,
+      fee: deliveryFee,
+      sub: subtotal,
+      total: totalAmount,
+      payStatus: String(b.paymentMethod || '').toUpperCase() === 'COD' ? 'cod_pending' : 'paid',
+      items: JSON.stringify(items),
+    }
+  );
+  await orderStock.recordTx(t, saved.id, items, taken);
+  return saved;
+  });
   } catch (e) {
     if (!(e instanceof orderStock.StockError)) throw e;
     return res.status(409).json({ status: 'false', code: 'OUT_OF_STOCK', message: e.message, unavailableItems: e.unavailableItems });
@@ -6097,88 +6097,88 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
         shiprocketWarning = 'Configure a Shiprocket pickup location for the order warehouse before booking this shipment.';
         orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
       } else {
-        const actualWeight = items.reduce(
-          (sum, item) => sum + Number(item.weightKg || warehouseSnapshot.defaultWeightKg || 0.5) * Number(item.qty || item.quantity || 1),
-          0
-        );
-        const volumetricWeight = items.reduce(
-          (sum, item) => sum + (
-            Number(item.lengthCm || warehouseSnapshot.defaultLengthCm || 15)
-            * Number(item.breadthCm || warehouseSnapshot.defaultBreadthCm || 15)
-            * Number(item.heightCm || warehouseSnapshot.defaultHeightCm || 10)
-            / 5000
-          ) * Number(item.qty || item.quantity || 1),
-          0
-        );
-        const chargeableWeight = Math.max(0.5, actualWeight, volumetricWeight);
-        const srPayload = {
-          order_id: updated.order_number,
-          order_date: new Date(updated.created_at).toISOString().slice(0, 16).replace('T', ' '),
-          pickup_location: pickupLocation,
-          billing_customer_name: updated.customer_name || 'Customer',
-          billing_last_name: '',
-          billing_address: updated.delivery_address || 'NA',
-          billing_city: String(updated.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || 'City',
-          billing_pincode: updated.delivery_pincode || '110001',
-          billing_state: updated.delivery_state || 'State',
-          billing_country: 'India',
-          billing_email: updated.customer_email || 'customer@commerzaa.com',
-          billing_phone: updated.customer_phone || '9999999999',
-          shipping_is_billing: true,
-          order_items: items.length
-            ? items.map((it) => ({
-              name: it.title || it.name || 'Product',
-              sku: it.sku || `SKU-${it.sprid || 1}`,
-              units: it.qty || it.quantity || 1,
-              selling_price: it.price || updated.total_amount,
-            }))
-            : [{ name: 'Marketplace Order', sku: updated.order_number, units: 1, selling_price: updated.total_amount }],
-          payment_method: updated.payment_status === 'paid' ? 'Prepaid' : 'COD',
-          sub_total: Number(updated.subtotal),
-          length: Number(warehouseSnapshot.defaultLengthCm || settings?.default_length_cm || 15),
-          breadth: Number(warehouseSnapshot.defaultBreadthCm || settings?.default_breadth_cm || 15),
-          height: Number(warehouseSnapshot.defaultHeightCm || settings?.default_height_cm || 10),
-          weight: chargeableWeight,
-        };
-        try {
-          const srRes = await shiprocket.createAdhocOrder(srPayload);
-          let awbData = null;
-          if (srRes.shipment_id) {
-            try { awbData = await shiprocket.assignAwb(srRes.shipment_id, courierId || undefined); } catch (_) { /* optional */ }
-          }
-          awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
-          courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
-          await db.query(
-            DB,
-            `INSERT INTO commerza_shipments (
+      const actualWeight = items.reduce(
+        (sum, item) => sum + Number(item.weightKg || warehouseSnapshot.defaultWeightKg || 0.5) * Number(item.qty || item.quantity || 1),
+        0
+      );
+      const volumetricWeight = items.reduce(
+        (sum, item) => sum + (
+          Number(item.lengthCm || warehouseSnapshot.defaultLengthCm || 15)
+          * Number(item.breadthCm || warehouseSnapshot.defaultBreadthCm || 15)
+          * Number(item.heightCm || warehouseSnapshot.defaultHeightCm || 10)
+          / 5000
+        ) * Number(item.qty || item.quantity || 1),
+        0
+      );
+      const chargeableWeight = Math.max(0.5, actualWeight, volumetricWeight);
+      const srPayload = {
+        order_id: updated.order_number,
+        order_date: new Date(updated.created_at).toISOString().slice(0, 16).replace('T', ' '),
+        pickup_location: pickupLocation,
+        billing_customer_name: updated.customer_name || 'Customer',
+        billing_last_name: '',
+        billing_address: updated.delivery_address || 'NA',
+        billing_city: String(updated.delivery_address || '').split(',').slice(-2, -1)[0]?.trim() || 'City',
+        billing_pincode: updated.delivery_pincode || '110001',
+        billing_state: updated.delivery_state || 'State',
+        billing_country: 'India',
+        billing_email: updated.customer_email || 'customer@commerzaa.com',
+        billing_phone: updated.customer_phone || '9999999999',
+        shipping_is_billing: true,
+        order_items: items.length
+          ? items.map((it) => ({
+            name: it.title || it.name || 'Product',
+            sku: it.sku || `SKU-${it.sprid || 1}`,
+            units: it.qty || it.quantity || 1,
+            selling_price: it.price || updated.total_amount,
+          }))
+          : [{ name: 'Marketplace Order', sku: updated.order_number, units: 1, selling_price: updated.total_amount }],
+        payment_method: updated.payment_status === 'paid' ? 'Prepaid' : 'COD',
+        sub_total: Number(updated.subtotal),
+        length: Number(warehouseSnapshot.defaultLengthCm || settings?.default_length_cm || 15),
+        breadth: Number(warehouseSnapshot.defaultBreadthCm || settings?.default_breadth_cm || 15),
+        height: Number(warehouseSnapshot.defaultHeightCm || settings?.default_height_cm || 10),
+        weight: chargeableWeight,
+      };
+      try {
+        const srRes = await shiprocket.createAdhocOrder(srPayload);
+        let awbData = null;
+        if (srRes.shipment_id) {
+          try { awbData = await shiprocket.assignAwb(srRes.shipment_id, courierId || undefined); } catch (_) { /* optional */ }
+        }
+        awbCode = awbData?.response?.data?.awb_code || srRes.awb_code || null;
+        courierName = awbData?.response?.data?.courier_name || srRes.courier_name || null;
+        await db.query(
+          DB,
+          `INSERT INTO commerza_shipments (
              order_id, pmid, provider, shiprocket_order_id, shiprocket_shipment_id,
              awb_code, courier_name, tracking_url, status, raw_payload
            ) VALUES (
              @oid, @pmid, 'shiprocket', @srOid, @srSid, @awb, @courier, @trackUrl, @status, @raw::jsonb
            )`,
-            {
-              oid: updated.id,
-              pmid,
-              srOid: srRes.order_id ? String(srRes.order_id) : null,
-              srSid: srRes.shipment_id ? String(srRes.shipment_id) : null,
-              awb: awbCode,
-              courier: courierName,
-              trackUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : null,
-              status: srRes.status || 'booked',
-              raw: JSON.stringify({ order: srRes, awb: awbData }),
-            }
-          );
-          await db.query(DB, `UPDATE commerza_orders SET fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`, { oid: updated.id });
-          shiprocketBooked = true;
-          orderEmails.notifyOrderStatus(id, 'shipped', {
-            awbCode,
-            courierName,
-            trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
-          });
-        } catch (srErr) {
-          shiprocketWarning = srErr?.message || 'Approved for courier dispatch, but Shiprocket booking failed.';
-          orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
-        }
+          {
+            oid: updated.id,
+            pmid,
+            srOid: srRes.order_id ? String(srRes.order_id) : null,
+            srSid: srRes.shipment_id ? String(srRes.shipment_id) : null,
+            awb: awbCode,
+            courier: courierName,
+            trackUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : null,
+            status: srRes.status || 'booked',
+            raw: JSON.stringify({ order: srRes, awb: awbData }),
+          }
+        );
+        await db.query(DB, `UPDATE commerza_orders SET fulfillment_status = 'shipped', updated_at = NOW() WHERE id = @oid`, { oid: updated.id });
+        shiprocketBooked = true;
+        orderEmails.notifyOrderStatus(id, 'shipped', {
+          awbCode,
+          courierName,
+          trackingUrl: awbCode ? `https://shiprocket.co/tracking/${awbCode}` : '',
+        });
+      } catch (srErr) {
+        shiprocketWarning = srErr?.message || 'Approved for courier dispatch, but Shiprocket booking failed.';
+        orderEmails.notifyOrderStatus(id, updated.fulfillment_status);
+      }
       }
     } else {
       if (req.body?.bookShiprocket && !shiprocket.isConfigured()) {
