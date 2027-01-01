@@ -85,10 +85,26 @@ async function sendToTokens(tokens, title, body, data = {}, fcmOpts = {}) {
   for (const token of cleanTokens) {
     try {
       const isDataOnly = stringData.type === 'order_picked' || stringData.dataOnly === 'true';
-      const isRiderAlert =
-        stringData.type === 'new_local_order' ||
+      const isNewOrderAlert = stringData.type === 'new_local_order' || stringData.type === 'new_order';
+      const isEarningAlert =
         stringData.type === 'delivery_earning' ||
         stringData.type === 'earning';
+      const androidNotification = isNewOrderAlert
+        ? {
+            channel_id: 'zzoon_rider_high_alert_v4',
+            sound: 'rider_high_alert',
+            default_vibrate_timings: false,
+            vibrate_timings: ['0s', '0.5s', '0.2s', '0.5s', '0.2s', '0.5s'],
+            notification_priority: 'PRIORITY_MAX',
+          }
+        : isEarningAlert
+          ? {
+              channel_id: 'zzoon_rider_alerts_v2',
+              default_sound: true,
+              default_vibrate_timings: true,
+              notification_priority: 'PRIORITY_HIGH',
+            }
+          : null;
       const payload = isDataOnly
         ? {
             message: {
@@ -102,15 +118,10 @@ async function sendToTokens(tokens, title, body, data = {}, fcmOpts = {}) {
               token,
               notification: { title: String(title || 'ZzOON'), body: String(body || '') },
               data: stringData,
-              android: isRiderAlert
+              android: androidNotification
                 ? {
                     priority: 'high',
-                    notification: {
-                      channel_id: 'zzoon_rider_alerts_v2',
-                      default_sound: true,
-                      default_vibrate_timings: true,
-                      notification_priority: 'PRIORITY_MAX',
-                    },
+                    notification: androidNotification,
                   }
                 : { priority: 'high' },
             },

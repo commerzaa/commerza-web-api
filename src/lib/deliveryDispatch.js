@@ -190,10 +190,14 @@ async function insertRiderNotifications(riders, primaryOrder, siblings, tier, ti
     if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
       distKm = haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng);
     }
+    const scope = String(r.rider_scope || 'partner').toLowerCase();
+    const riderRoleLabel = typeof tierLabel === 'function'
+      ? tierLabel(r)
+      : (scope === 'franchise' ? 'Franchise Rider' : (scope === 'partner' ? 'Partner Rider' : (tierLabel || 'Nearby Rider')));
     const title = stopCount > 1
       ? `New ${stopCount}-Store Order #${parentNo}`
       : `New ${sourceLabel} Order #${parentNo}`;
-    const body = `${stopText} (${distKm.toFixed(1)} km away • ${tierLabel}) • Earn ₹${totalFee.toFixed(0)} • Tap to pick before another rider accepts.`;
+    const body = `${stopText} (${distKm.toFixed(1)} km away • ${riderRoleLabel}) • Earn ₹${totalFee.toFixed(0)} • Tap to pick before another rider accepts.`;
 
     const row = await db.queryOne(
       DB,
@@ -220,10 +224,11 @@ async function insertRiderNotifications(riders, primaryOrder, siblings, tier, ti
   }
 
   if (inserted.length > 0) {
+    const pushLabel = typeof tierLabel === 'string' && tierLabel ? tierLabel : 'Pickup Alert';
     fcmPush.notifyRiderIds(
       inserted.map((n) => n.uid),
       stopCount > 1 ? `New ${stopCount}-Store Order #${parentNo}` : `New ${sourceLabel} Order #${parentNo}`,
-      `${stopText} • Earn ₹${totalFee.toFixed(0)} • ${tierLabel} — Tap to pick.`,
+      `${stopText} • Earn ₹${totalFee.toFixed(0)} • ${pushLabel} — Tap to pick.`,
       {
         type: 'new_local_order',
         orderId: primaryOrder.id,
@@ -239,11 +244,36 @@ async function insertRiderNotifications(riders, primaryOrder, siblings, tier, ti
 }
 
 /**
- * 3-Tier Local Delivery Dispatch:
+ * Resolve effective serviceable pincodes for a rider:
+ *   - Explicit rider pincode on commerza_partner_staff if set
+ *   - Otherwise for partner riders: their shop's portal_master.pincode
+ *   - Otherwise for franchise riders: their franchise's primary + extra pincodes
+ */
+function getRiderEffectivePincodes(r) {
+  const raw = String(r.raw_pincode || r.pincode || '').trim();
+  if (raw) return [raw];
+  const scope = String(r.rider_scope || 'partner').toLowerCase();
+  if (scope === 'partner') {
+    const shopPin = String(r.partner_shop_pincode || '').trim();
+    return shopPin ? [shopPin] : [];
+  }
+  if (scope === 'franchise') {
+    const pins = [
+      String(r.franchise_primary_pincode || '').trim(),
+      ...(Array.isArray(r.franchise_extra_pincodes) ? r.franchise_extra_pincodes.map((p) => String(p || '').trim()) : []),
+    ].filter(Boolean);
+    return [...new Set(pins)];
+  }
+  return [];
+}
+
+/**
+ * Simultaneous Pincode-Based Local Delivery Dispatch:
  *   - Wait until ALL active local sibling orders under parent_order_number are accepted by their shops.
- *   - Tier 1 (T+0 min): Notify partner's own active & available riders (matching any shop pmid in the parent order).
- *   - Tier 2 (T+5 min, or immediate if Tier 1 has 0 riders): Notify territory franchise riders.
- *   - Tier 3 (T+10 min, or immediate if Tier 2 has 0 riders): Notify active part-time / nearby network riders.
+ *   - Immediately (T+0) notify ALL active & available riders in that selected pincode — both
+ *     partner riders AND franchise riders (plus any active pincode-matched riders) simultaneously,
+ *     with NO priority window or delay for partner riders. First rider to accept locks the order.
+ *   - Tier 3 fallback (T+5 min if still unassigned): expand to nearby network/part-time riders within 15km.
  */
 async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null, radiusKm = FALLBACK_NETWORK_RADIUS_KM } = {}) {
   const status = await checkParentReadyForDispatch(orderOrParentNo);
@@ -264,101 +294,93 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
   const franchiseIds = [...new Set(siblings.map((s) => Number(s.franchise_id || 0)).filter((n) => n > 0))];
   const pickupLat = primaryOrder.shop_lat != null ? Number(primaryOrder.shop_lat) : null;
   const pickupLng = primaryOrder.shop_lng != null ? Number(primaryOrder.shop_lng) : null;
-  const pickupPincode = String(primaryOrder.shop_pincode || '').trim();
-  const currentTier = Math.max(...siblings.map((s) => Number(s.dispatch_tier || 0)), 0);
+  const siblingPincodes = [
+    ...new Set(
+      siblings
+        .map((s) => String(s.shop_pincode || s.delivery_pincode || '').trim())
+        .filter(Boolean)
+    ),
+  ];
+  const pickupPincode = siblingPincodes[0] || '';
 
-  // Load all active & available riders once
+  // Load all active & available riders with their shop/franchise pincode fallbacks
   const allRiders = await db.query(
     DB,
-    `SELECT id, pmid, full_name, current_latitude, current_longitude,
-            COALESCE(rider_scope, 'partner') AS rider_scope, franchise_id,
-            COALESCE(pincode, '') AS pincode
-     FROM dbo.commerza_partner_staff
-     WHERE (user_type = 'delivery_boy' OR role = 'delivery_boy')
-       AND is_active = TRUE
-       AND is_available = TRUE`
+    `SELECT u.id, u.pmid, u.full_name, u.current_latitude, u.current_longitude,
+            COALESCE(u.rider_scope, 'partner') AS rider_scope, u.franchise_id,
+            COALESCE(TRIM(u.pincode), '') AS raw_pincode,
+            COALESCE(TRIM(pm.pincode), '') AS partner_shop_pincode,
+            COALESCE(TRIM(f.pincode), '') AS franchise_primary_pincode,
+            ARRAY(
+              SELECT fp.pincode FROM dbo.commerza_franchise_pincodes fp
+              WHERE fp.franchise_id = u.franchise_id AND fp.is_active = TRUE
+            ) AS franchise_extra_pincodes
+     FROM dbo.commerza_partner_staff u
+     LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+     LEFT JOIN dbo.commerza_franchises f ON f.id = u.franchise_id
+     WHERE (u.user_type = 'delivery_boy' OR u.role = 'delivery_boy')
+       AND u.is_active = TRUE
+       AND u.is_available = TRUE`
   );
 
-  const riderMatchesPickupLocation = (r, maxKm, { allowNoLocationForOwnShop = false } = {}) => {
-    const hasCoords =
-      pickupLat != null && pickupLng != null &&
-      r.current_latitude != null && r.current_longitude != null;
-    if (hasCoords) {
-      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= maxKm;
+  const riderMatchesPickupPincode = (r) => {
+    const rPins = getRiderEffectivePincodes(r);
+    if (siblingPincodes.length > 0 && rPins.length > 0) {
+      return rPins.some((pin) => siblingPincodes.includes(pin));
     }
-    const rPin = String(r.pincode || '').trim();
-    if (pickupPincode && rPin) {
-      return rPin === pickupPincode;
+    const scope = String(r.rider_scope || 'partner').toLowerCase();
+    // Fallback only if pincode is missing on rider/shop
+    if (scope === 'partner' && rPins.length === 0 && shopPmids.includes(Number(r.pmid))) {
+      return true;
     }
-    return allowNoLocationForOwnShop && !rPin;
+    if (scope === 'franchise' && rPins.length === 0 && franchiseIds.length > 0 && franchiseIds.includes(Number(r.franchise_id))) {
+      return true;
+    }
+    if (siblingPincodes.length === 0 && pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
+      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= Math.max(radiusKm, DEFAULT_RADIUS_KM);
+    }
+    return false;
   };
 
-  // Tier 1 candidates: store's own riders within radius / pincode
-  const tier1Riders = allRiders.filter(
-    (r) =>
-      shopPmids.includes(Number(r.pmid)) &&
-      String(r.rider_scope || 'partner') === 'partner' &&
-      riderMatchesPickupLocation(r, Math.max(radiusKm, DEFAULT_RADIUS_KM), { allowNoLocationForOwnShop: true })
-  );
-  // Tier 2 candidates: territory franchise riders (matching franchise_id AND within radius / pincode)
-  const tier2Riders = allRiders.filter((r) => {
-    if (tier1Riders.some((t1) => t1.id === r.id)) return false;
-    if (String(r.rider_scope || '') !== 'franchise') return false;
-    if (franchiseIds.length > 0 && r.franchise_id != null && !franchiseIds.includes(Number(r.franchise_id))) {
-      return false;
-    }
-    return riderMatchesPickupLocation(r, radiusKm, { allowNoLocationForOwnShop: false });
-  });
-  // Tier 3 candidates: active part-time / freelance riders within fallback radius / pincode
-  const tier3Riders = allRiders.filter((r) => {
-    if (tier1Riders.some((t1) => t1.id === r.id)) return false;
-    if (tier2Riders.some((t2) => t2.id === r.id)) return false;
-    const scope = String(r.rider_scope || '');
+  // All active riders in the selected pincode (partner + franchise + pincode-matched riders simultaneously)
+  const pincodeRiders = allRiders.filter(riderMatchesPickupPincode);
+
+  // Wider network fallback candidates (only used if order remains unpicked after TIER_ESCALATION_MINUTES)
+  const networkFallbackRiders = allRiders.filter((r) => {
+    if (pincodeRiders.some((p) => p.id === r.id)) return false;
+    const scope = String(r.rider_scope || '').toLowerCase();
     if (scope !== 'part_time' && scope !== 'network') return false;
-    return riderMatchesPickupLocation(r, Math.max(radiusKm, 15), { allowNoLocationForOwnShop: false });
+    if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
+      return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= Math.max(radiusKm, 15);
+    }
+    return pickupPincode ? getRiderEffectivePincodes(r).includes(pickupPincode) : false;
   });
 
-  const requestedStartTier = targetTier || (currentTier === 0 ? 1 : currentTier);
-  let chosenTier = requestedStartTier;
+  let chosenTier = 2;
   let notified = [];
 
-  if (requestedStartTier <= 1) {
-    if (tier1Riders.length > 0) {
-      chosenTier = 1;
-      notified = await insertRiderNotifications(tier1Riders, primaryOrder, siblings, 1, 'Store Rider', pickupLat, pickupLng);
-    } else {
-      // Only skip Tier 1 immediately if this shop has ZERO registered active partner riders;
-      // otherwise hold at Tier 1 so partner riders get the 5-minute priority window.
-      const registeredPartner = await db.queryOne(
-        DB,
-        `SELECT id FROM dbo.commerza_partner_staff
-         WHERE pmid = ANY(@pmids::bigint[])
-           AND COALESCE(rider_scope, 'partner') = 'partner'
-           AND is_active = TRUE
-         LIMIT 1`,
-        { pmids: shopPmids }
-      );
-      if (registeredPartner) {
-        chosenTier = 1;
-      } else if (tier2Riders.length > 0) {
-        chosenTier = 2;
-        notified = await insertRiderNotifications(tier2Riders, primaryOrder, siblings, 2, 'Franchise Rider', pickupLat, pickupLng);
-      } else if (tier3Riders.length > 0) {
-        chosenTier = 3;
-        notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
-      }
-    }
-  } else if (requestedStartTier === 2) {
-    if (tier2Riders.length > 0) {
-      chosenTier = 2;
-      notified = await insertRiderNotifications(tier2Riders, primaryOrder, siblings, 2, 'Franchise Rider', pickupLat, pickupLng);
-    } else if (tier3Riders.length > 0) {
-      chosenTier = 3;
-      notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+  if (targetTier === 3) {
+    chosenTier = 3;
+    if (networkFallbackRiders.length > 0) {
+      notified = await insertRiderNotifications(networkFallbackRiders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
     }
   } else {
-    chosenTier = 3;
-    notified = await insertRiderNotifications(tier3Riders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+    // Immediate simultaneous dispatch to ALL active partner & franchise riders in the pincode
+    chosenTier = 2;
+    if (pincodeRiders.length > 0) {
+      notified = await insertRiderNotifications(
+        pincodeRiders,
+        primaryOrder,
+        siblings,
+        2,
+        pickupPincode ? `Pincode ${pickupPincode}` : 'Pickup Alert',
+        pickupLat,
+        pickupLng
+      );
+    } else if (networkFallbackRiders.length > 0) {
+      chosenTier = 3;
+      notified = await insertRiderNotifications(networkFallbackRiders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+    }
   }
 
   // Persist dispatch tier & start timestamp across ALL sibling orders
@@ -458,6 +480,7 @@ module.exports = {
   ensureDispatchSchema,
   haversineKm,
   parentKeyOf,
+  getRiderEffectivePincodes,
   checkParentReadyForDispatch,
   startOrEscalateLocalDispatch,
   notifyNearbyDeliveryBoys,
