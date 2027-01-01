@@ -484,7 +484,7 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
   const regno = Number(req.user?.plid || 0);
   if (!regno) return res.json({ status: 'true', notifications: [] });
 
-  const [mm, kyc, deposits, bulk] = await Promise.all([
+  const [mm, kyc, deposits, bulk, cashbackCredits] = await Promise.all([
     queryOne('affiliate', 'SELECT kycstatus, panno, kycidnumber FROM dbo.member_master WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
     queryOne('affiliate', 'SELECT allstatus, photoremark, idfruntimgremark, panremark, bankremark, updateddate FROM dbo.tbl_member_kyc_details WHERE regno = @r LIMIT 1', { r: regno }).catch(() => null),
     query('affiliate', 'SELECT tfhid, amount, status, paymentmodename, referencenumber, remark, created_on FROM dbo.tbl_deposit_request WHERE regno = @r ORDER BY tfhid DESC LIMIT 5', { r: regno }).catch(() => []),
@@ -493,6 +493,11 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
                        FROM dbo.commerza_bulk_commissions c JOIN dbo.commerza_bulk_orders o ON o.id = c.order_id
                        WHERE c.member_regno = @r AND c.status = 'earned' GROUP BY o.id HAVING SUM(c.amount) > 0
                        ORDER BY MAX(c.id) DESC LIMIT 5`, { r: regno }).catch(() => []),
+    query('affiliate', `SELECT processid, cr_amount, remarks, traceno, processdate
+                        FROM dbo.money_statements
+                        WHERE regno = @r AND COALESCE(cr_amount, 0) > 0
+                          AND (remarks ILIKE '%Cashback%' OR remarks ILIKE '%Generation%' OR remarks ILIKE '%Direct Referral%' OR traceno LIKE 'MPAY-%' OR traceno LIKE 'SQR-%')
+                        ORDER BY processid DESC LIMIT 10`, { r: regno }).catch(() => []),
   ]);
 
   const notifications = [];
@@ -565,6 +570,27 @@ router.get('/api/member/notifications', auth, asyncHandler(async (req, res) => {
         date: d.created_on || null,
       });
     }
+  }
+
+  for (const c of cashbackCredits || []) {
+    const isGen = /generation/i.test(String(c.remarks || ''));
+    const isDir = /direct referral/i.test(String(c.remarks || ''));
+    const isQr = String(c.traceno || '').startsWith('MPAY-');
+    notifications.push({
+      id: `cashback-${c.processid}`,
+      type: isQr ? 'qr_pay' : isGen ? 'cashback_generation' : isDir ? 'cashback_direct' : 'cashback',
+      status: 'approved',
+      title: isQr
+        ? `QR Payment Received (₹${Number(c.cr_amount || 0).toFixed(2)})`
+        : isGen
+          ? `Generation Cashback (₹${Number(c.cr_amount || 0).toFixed(2)})`
+          : isDir
+            ? `Direct Referral Cashback (₹${Number(c.cr_amount || 0).toFixed(2)})`
+            : `Cashback Credited (₹${Number(c.cr_amount || 0).toFixed(2)})`,
+      reason: String(c.remarks || 'Credited to your Income Wallet.'),
+      href: '/member/reports',
+      date: c.processdate || null,
+    });
   }
 
   for (const b of bulk) {

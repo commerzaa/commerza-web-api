@@ -7078,7 +7078,26 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
     ? String(b.riderScope)
     : 'partner';
   const franchiseId = userType === 'delivery_boy' && b.franchiseId ? parseInt(b.franchiseId, 10) || null : null;
-  const riderPincode = userType === 'delivery_boy' ? String(b.pincode || '').trim() : '';
+  let riderPincode = userType === 'delivery_boy' ? String(b.pincode || '').trim() : '';
+  if (userType === 'delivery_boy') {
+    if (!riderPincode) {
+      if (riderScope === 'partner') {
+        riderPincode = String(await db.scalar(DB, 'SELECT COALESCE(pincode, \'\') FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid }) || '').trim();
+      } else if (riderScope === 'franchise' && franchiseId) {
+        riderPincode = String(await db.scalar(
+          DB,
+          `SELECT COALESCE(NULLIF(TRIM(f.pincode), ''), (SELECT fp.pincode FROM dbo.commerza_franchise_pincodes fp WHERE fp.franchise_id = f.id AND fp.is_active = TRUE LIMIT 1), '')
+           FROM dbo.commerza_franchises f WHERE f.id = @fid LIMIT 1`,
+          { fid: franchiseId }
+        ) || '').trim();
+      } else if (riderScope === 'part_time') {
+        riderPincode = '676552';
+      }
+    }
+    if (!/^\d{6}$/.test(riderPincode)) {
+      return res.status(400).json({ status: 'false', message: 'Delivery pincode (6 digits) is required for riders' });
+    }
+  }
   try {
     const row = await db.queryOne(
       DB,
@@ -7089,9 +7108,7 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
        ) VALUES (
          @pmid, @userType, @role, @name, @email, @phone, @pw,
          @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId,
-         CASE WHEN @userType = 'delivery_boy'
-           THEN COALESCE(NULLIF(@riderPincode, ''), (SELECT COALESCE(pincode, '') FROM portal_master WHERE pmid = @pmid LIMIT 1), '')
-           ELSE '' END,
+         @riderPincode,
          @actorId, @actorName, @actorId, @actorName
        )
        RETURNING ${TEAM_COLUMNS}`,
@@ -7160,6 +7177,10 @@ router.patch('/api/partner/users/:id', ...guard, requireTeamManager, asyncHandle
   if (conflict) return res.status(409).json({ status: 'false', message: conflict });
 
   const isRider = existing.user_type === 'delivery_boy';
+  const editPincode = isRider && b.pincode !== undefined ? String(b.pincode || '').trim() : null;
+  if (editPincode !== null && editPincode !== '' && !/^\d{6}$/.test(editPincode)) {
+    return res.status(400).json({ status: 'false', message: 'Delivery pincode must be 6 digits' });
+  }
   const newPassword = input.password ? hashStaffPassword(input.password) : null;
   const deactivate = b.is_active !== undefined && !b.is_active;
 
@@ -7179,6 +7200,7 @@ router.patch('/api/partner/users/:id', ...guard, requireTeamManager, asyncHandle
            vehicle_type = COALESCE(@vehicleType, vehicle_type),
            vehicle_number = COALESCE(@vehicleNumber, vehicle_number),
            license_number = COALESCE(@licenseNumber, license_number),
+           pincode = COALESCE(NULLIF(@pincode, ''), pincode),
            updated_by_plid = @actorId,
            updated_by_name = @actorName,
            updated_at = NOW()
@@ -7197,6 +7219,7 @@ router.patch('/api/partner/users/:id', ...guard, requireTeamManager, asyncHandle
         vehicleType: isRider && b.vehicleType ? b.vehicleType : null,
         vehicleNumber: isRider && input.vehicleNumber !== undefined ? input.vehicleNumber : null,
         licenseNumber: isRider && input.licenseNumber !== undefined ? input.licenseNumber : null,
+        pincode: editPincode,
         actorId: Number(req.user.plid || 0),
         actorName: actorName(req),
       }
