@@ -1,12 +1,14 @@
 'use strict';
 /**
- * Product notifications, for the back office bell (admin) and the partner panel bell (seller):
+ * Product and KYC notifications, for the back office bell (admin) and the partner panel bell and devices (seller):
  *
  *   productSubmitted   seller adds a product / variant, or sends a rejected one again   -> admin
  *   productsImported   seller uploads an Excel file (live at once, no approval)          -> admin
  *   productsReviewed   admin approves / rejects variants                                 -> seller
  *   bulkRequested      seller sends bulk details of a product                            -> admin
  *   bulkReviewed       admin approves / rejects a bulk request                           -> seller
+ *   priceReviewed      admin approves / rejects a new MRP / price or an offer            -> seller
+ *   kycReviewed        admin approves / rejects KYC, or some of its documents            -> seller
  *   stockChanged       stock falls to LOW_STOCK_AT, or runs out                          -> seller and admin
  *
  * Call these after the change is committed, without await: they are best effort and never throw, so a notification that
@@ -174,6 +176,70 @@ const bulkReviewed = bestEffort('bulkReviewed', async ({ id, status }) => {
   });
 });
 
+/** id: the reviewed commerza_product_price_requests row. */
+const priceReviewed = bestEffort('priceReviewed', async ({ id }) => {
+  const r = await db.queryOne(
+    DB,
+    `SELECT r.pmid, r.mprid, r.kind, r.status, r.new_mrp, r.new_price, r.reject_reason, mp.producttitle AS title,
+            (SELECT COUNT(DISTINCT x.sprid)::int FROM dbo.commerza_product_price_requests x
+             WHERE x.mprid = r.mprid AND x.kind = r.kind AND x.status = r.status AND x.reviewed_at > NOW() - INTERVAL '${REPEAT_WINDOW}') AS n
+     FROM dbo.commerza_product_price_requests r JOIN ims_masterproduct mp ON mp.mprid = r.mprid WHERE r.id = @id`,
+    { id }
+  );
+  if (!r || !['approved', 'rejected'].includes(r.status)) return;
+  const approved = r.status === 'approved';
+  const offer = r.kind === 'offer';
+  const name = `"${cut(r.title, 200)}"${r.n > 1 ? ` (${r.n} variants)` : ''}`;
+  const prices = offer || r.n > 1 ? '' : ` MRP ₹${Number(r.new_mrp)}, selling price ₹${Number(r.new_price)}.`;
+  await toSeller({
+    pmid: Number(r.pmid), type: `${r.kind}_${r.status}`, ref: `${r.kind}_${r.status}:${r.mprid}`,
+    title: `${offer ? 'Offer' : 'Price change'} ${r.status}`,
+    message: `${offer ? 'Your offer on' : 'The new price of'} ${name} was ${r.status} by admin.${approved ? prices : ` The current price stays.${withReason(r.reject_reason)}`}`,
+    link: offer ? '/offer-products' : '/products',
+  });
+});
+
+/** Shops that use this member's KYC: linked to the member, or (older shops) with the member's login id, email or phone. */
+async function shopsOfMember(regno) {
+  const { findMemberByRegno, memberLoginId } = require('./memberAccount');
+  const m = await findMemberByRegno(regno);
+  if (!m) return [];
+  const rows = await db.query(
+    DB,
+    `SELECT DISTINCT pl.pmid FROM portal_login pl LEFT JOIN dbo.commerza_partner_business_type b ON b.pmid = pl.pmid
+     WHERE pl.pmid > 0 AND (b.member_regno = @regno OR (COALESCE(b.member_regno, 0) = 0 AND (
+       lower(pl.loginid) = ANY(@logins::text[])
+       OR (@email <> '' AND lower(COALESCE(pl.emailid, '')) = @email)
+       OR (@phone <> '' AND COALESCE(pl.phone::text, '') = @phone))))`,
+    {
+      regno: Number(m.regno),
+      logins: [memberLoginId(m), m.loginid].map((v) => String(v || '').trim().toLowerCase()).filter(Boolean),
+      email: String(m.emailid || '').trim().toLowerCase(), phone: String(m.mobile || '').trim(),
+    }
+  );
+  return rows.map((r) => Number(r.pmid));
+}
+
+/**
+ * One of: { regno } the member's KYC, for all shops of the member; { pmid } the KYC of one shop.
+ * status: 'approved' | 'rejected' | 'changes_rejected' (the KYC stays approved) | 'partial' (some documents approved, the
+ * rest still being checked). documents: { approved: [names], rejected: [names], waiting: [names] }, when reviewed one by one.
+ */
+const kycReviewed = bestEffort('kycReviewed', async ({ regno, pmid, status, remark, documents = {} }) => {
+  const names = (k) => (documents[k] || []).join(', ');
+  const again = ' Correct it in Shop Profile & KYC and send it again.';
+  const note = {
+    approved: ['KYC approved', 'Your KYC was approved by admin.'],
+    rejected: ['KYC rejected', `Your KYC was rejected by admin${names('rejected') ? `: ${names('rejected')}` : ''}.${withReason(remark)}${again}`],
+    changes_rejected: ['KYC changes rejected', `The changes to your KYC were rejected by admin. Your KYC stays approved.${withReason(remark)}${again}`],
+    partial: ['KYC update', `Approved by admin: ${names('approved')}. Still being checked: ${names('waiting')}.`],
+  }[status];
+  if (!note) return;
+  for (const id of regno ? await shopsOfMember(regno) : [Number(pmid)]) {
+    if (id > 0) await toSeller({ pmid: id, type: `kyc_${status}`, ref: 'kyc', title: note[0], message: note[1], link: '/profile' });
+  }
+});
+
 /** 'out' | 'low' when the change crosses a limit, else null: a stock of 2 going to 1 was already announced at 3. */
 function stockAlert(before, after) {
   const b = Number(before || 0);
@@ -210,5 +276,6 @@ const stockChanged = bestEffort('stockChanged', async ({ sprid, before, after })
 });
 
 module.exports = {
-  LOW_STOCK_AT, stockAlert, productSubmitted, productsImported, productsReviewed, bulkRequested, bulkReviewed, stockChanged,
+  LOW_STOCK_AT, stockAlert, productSubmitted, productsImported, productsReviewed, bulkRequested, bulkReviewed,
+  priceReviewed, kycReviewed, stockChanged,
 };

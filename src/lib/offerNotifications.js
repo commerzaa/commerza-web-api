@@ -14,6 +14,9 @@
  * The same call announces an approved bulk price of these products ("Best choice!", lib/bulkPrice.js) once the website
  * sells them: when admin approves the bulk details (modules/bulk-details.js), or the product itself afterwards.
  *
+ * It also announces a new product ("New product!") the first time the website sells it, once per product: a size added
+ * later, or the same product approved again, is not new.
+ *
  * announceProvider(pmid) does the same for a new professional or service provider, as soon as customers can book them:
  * the profile is approved and the package is active, whichever admin approves last. Once per provider and category.
  *
@@ -47,6 +50,16 @@ const bulkKey = (t) => `bulk|${t.minQty}|${t.price.toFixed(2)}`;
 
 /** Identifies a provider (portal_master pm, commerza_shop_details sd) in one category. Kept with sprid 0. */
 const PROVIDER_KEY = "concat_ws('|', 'provider', pm.pmid, COALESCE(sd.professional_category_id, sd.service_category_id, 0))";
+
+/**
+ * Identifies a new product (ims_subproduct sp). Kept with sprid 0, as it is announced once whatever its sizes. The same
+ * text is the bulk_key of its notification, which tells it apart from an offer.
+ */
+const NEW_KEY = "concat_ws('|', 'new', sp.mprid)";
+/** A product added longer ago than this is not announced as new when it is approved (again). */
+const NEW_WITHIN = '60 days';
+/** How long a new product stays in the bell. */
+const NEW_SHOWN_MS = 14 * 24 * 60 * 60 * 1000;
 
 let ready = null;
 function ensureOfferNotificationSchema() {
@@ -164,6 +177,25 @@ function buildBulkNotification(deals) {
   };
 }
 
+/** Notification for one shop's new products: "Cotton Kurti, ₹800 (MRP ₹1,000)." Rows: every size on sale. */
+function buildNewProductNotification(rows, nowMs = Date.now()) {
+  const first = rows[0];
+  const sizes = rows.filter((r) => Number(r.mprid) === Number(first.mprid)).map((r) => ({ r, ...sellingPrice(r, nowMs) }));
+  const priced = sizes.filter((x) => x.price > 0).sort((a, b) => a.price - b.price);
+  const { r, price, mrp } = priced[0] || sizes[0]; // the lowest price leads
+  const others = new Set(rows.map((x) => Number(x.mprid))).size - 1;
+  const from = priced.length > 1 && priced[priced.length - 1].price > price ? 'from ' : '';
+  const cost = price > 0 ? `, ${from}${rupees(price)}${mrp > price ? ` (MRP ${rupees(mrp)})` : ''}` : '';
+  return {
+    pmid: Number(r.pmid),
+    sprid: Number(r.sprid),
+    title: others > 0 ? 'New products!' : 'New product!',
+    body: `${String(r.producttitle || '').trim()}${cost}${others > 0 ? ` and ${others} more new product${others === 1 ? '' : 's'}` : ''}.`,
+    endsAt: new Date(nowMs + NEW_SHOWN_MS),
+    bulkKey: `new|${Number(r.mprid)}`,
+  };
+}
+
 /** Full address of an uploaded image: a browser notification is shown outside the website. '' when there is none. */
 function publicImageUrl(raw) {
   const s = String(raw || '').trim();
@@ -186,7 +218,7 @@ async function listOfferNotifications(ids = null) {
      JOIN dbo.portal_master pm ON pm.pmid = n.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = n.pmid
      WHERE (n.ends_at IS NULL OR n.ends_at > NOW()) AND ${ON_SALE}
-       AND CASE WHEN n.bulk_key IS NULL THEN sp.offer_type IS NOT NULL ELSE EXISTS (
+       AND CASE WHEN n.bulk_key IS NULL THEN sp.offer_type IS NOT NULL WHEN n.bulk_key LIKE 'new|%' THEN true ELSE EXISTS (
          SELECT 1 FROM dbo.commerza_bulk_listings l
          WHERE l.sprid = n.sprid AND l.status = 'approved' AND ${BULK_KEY} = n.bulk_key
            AND (l.available_qty IS NULL OR l.available_qty >= l.min_qty)) END
@@ -222,6 +254,28 @@ async function listOfferNotifications(ids = null) {
   }));
 }
 
+/** Sizes on sale of these new products. */
+const NEW_ROWS_SQL = `
+  SELECT sp.sprid, sp.mprid, mp.producttitle, pm.pmid, sp.actualprice, sp.sellmrp, sp.dap, sp.offer_type,
+         sp.offer_start_at, sp.offer_end_at, sp.offer_daily_start, sp.offer_daily_end
+  FROM dbo.ims_subproduct sp
+  JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+  JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+  WHERE sp.mprid = ANY(@mprids::bigint[]) AND ${ON_SALE}
+  ORDER BY sp.mprid DESC, sp.sprid`;
+
+/** Queues the products of these just approved sizes that were not on sale before. */
+const QUEUE_NEW_SQL = `
+  INSERT INTO dbo.commerza_offer_notification_items (sprid, offer_key)
+  SELECT DISTINCT 0, ${NEW_KEY}
+  FROM dbo.ims_subproduct sp
+  JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+  JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
+  WHERE sp.sprid = ANY(@ids::bigint[]) AND ${ON_SALE} AND mp.createddate > NOW() - INTERVAL '${NEW_WITHIN}'
+    AND NOT EXISTS (SELECT 1 FROM dbo.ims_subproduct o
+                    WHERE o.mprid = sp.mprid AND COALESCE(o.isverified, 0) = 1 AND o.sprid <> ALL(@ids::bigint[]))
+  ON CONFLICT (sprid, offer_key) DO NOTHING`;
+
 /** Turns the waiting offers into notifications (one per shop) and shows them on open pages. Returns how many. */
 async function processWaitingOffers() {
   // Taken first, so two servers never announce the same offer twice.
@@ -251,8 +305,11 @@ async function processWaitingOffers() {
   const waiting = new Set(claimed.map((c) => `${c.sprid} ${c.offer_key}`));
   const bulk = claimed.filter((c) => c.offer_key.startsWith('bulk|'));
   const deals = (await bulkDeals(bulk.map((c) => c.sprid))).filter((d) => waiting.has(`${d.r.sprid} ${bulkKey(d.tier)}`));
+  const fresh = claimed.filter((c) => c.offer_key.startsWith('new|')).map((c) => Number(c.offer_key.split('|')[1]));
+  const newRows = fresh.length ? await db.query(DB, NEW_ROWS_SQL, { mprids: fresh }) : [];
   const ids = [];
   for (const n of [
+    ...byShop(newRows, (r) => r.pmid).map((list) => buildNewProductNotification(list)),
     ...byShop(rows, (r) => r.pmid).map((list) => buildNotification(list)),
     ...byShop(deals, (d) => d.r.pmid).map((list) => buildBulkNotification(list)),
   ]) {
@@ -351,8 +408,11 @@ function scheduleProcessing() {
   timer.unref?.();
 }
 
-/** Announces the approved variants among `sprids` that have an offer or a bulk price. Never throws: the approval is already saved. */
-async function announceOffers(sprids) {
+/**
+ * Announces the approved variants among `sprids` that have an offer or a bulk price, and with `newProducts` the products
+ * the website did not sell before. Never throws: the approval is already saved.
+ */
+async function announceOffers(sprids, { newProducts = false } = {}) {
   const ids = [...new Set((sprids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
   if (!ids.length) return 0;
   try {
@@ -368,6 +428,8 @@ async function announceOffers(sprids) {
       { ids }
     );
     if (added) scheduleProcessing();
+    const newAdded = newProducts ? await db.exec(DB, QUEUE_NEW_SQL, { ids }) : 0;
+    if (newAdded) scheduleProcessing();
     let bulkAdded = 0;
     for (const { r, tier } of await bulkDeals(ids)) {
       bulkAdded += await db.exec(
@@ -378,11 +440,11 @@ async function announceOffers(sprids) {
       );
     }
     if (bulkAdded) scheduleProcessing();
-    return added + bulkAdded;
+    return added + newAdded + bulkAdded;
   } catch (e) {
     console.error('[offer-notifications] not announced:', e.message);
     return 0;
   }
 }
 
-module.exports = { ensureOfferNotificationSchema, announceProvider, isProviderListed, announceOffers, buildNotification, listOfferNotifications, processWaitingOffers };
+module.exports = { ensureOfferNotificationSchema, announceProvider, isProviderListed, announceOffers, buildNotification, buildNewProductNotification, NEW_ROWS_SQL, QUEUE_NEW_SQL, listOfferNotifications, processWaitingOffers };

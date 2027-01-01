@@ -22,7 +22,7 @@
  *
  * Entries (dbo.commerza_bulk_commissions) are what each one earned per level. Each merchant's total of the order is credited
  * to the income wallet of the member who owns the shop (affiliate member_performance.availablecommissionwallet, statement
- * money_statements.traceno = bulk-order-<id>), which the member withdraws in the Member Portal. The shop is notified and emailed.
+ * money_statements.traceno = bulk-order-<id>), which the member withdraws in the Member Portal. The shop is notified (bell, phone / computer) and emailed.
  */
 const crypto = require('crypto');
 const db = require('../db');
@@ -487,8 +487,8 @@ async function setCommission(orderId, key) {
     for (const r of receivers) {
       const note = {
         pmid: r.pmid,
-        title: `${rupees(r.amount)} bulk commission added to your member wallet`,
-        message: `${what}. Taken by ${r.pmid === Number(o.pmid) ? 'you' : taker}, area ${w.area}. Your share: ${r.levels.join(' + ')}. Member wallet balance: ${rupees(balances.get(r.regno))}. Withdraw it in the Member Portal.`,
+        title: `You earned ${rupees(r.amount)} bulk commission`,
+        message: `${rupees(r.amount)} was added to your member wallet for ${what}. Taken by ${r.pmid === Number(o.pmid) ? 'you' : taker}, area ${w.area}. Your share: ${r.levels.join(' + ')}. Member wallet balance: ${rupees(balances.get(r.regno))}. Withdraw it in the Member Portal.`,
       };
       await notifyPartner(t, { ...note, type: 'bulk_commission', link: '/bulk/commission' });
       mails.push({ ...note, name: r.name });
