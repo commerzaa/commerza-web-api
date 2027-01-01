@@ -466,6 +466,39 @@ router.post('/api/storefront/member-pay/transfer', ...customerGuard, asyncHandle
              AND COALESCE(wallet_type, 'income') = 'income'`, { pmid: target.id }) || 0);
     }
 
+    try {
+      const fcmPush = require('../lib/fcmPush');
+      fcmPush.notifyCustomerClid(
+        clid,
+        '💸 QR Payment Sent',
+        `₹${amount.toFixed(2)} paid to ${target.name} (${trace}).`,
+        { type: 'qr_pay', direction: 'debit', transactionId: trace }
+      ).catch(() => {});
+
+      if (target.targetType === 'member') {
+        fcmPush.notifyMemberByRegno(
+          target.id,
+          '💰 QR Payment Received!',
+          `₹${amount.toFixed(2)} received from ${debitResult.customerName} in your Income Wallet.`,
+          { type: 'qr_pay', direction: 'credit', transactionId: trace }
+        ).catch(() => {});
+      } else {
+        const partnerNotifs = require('../lib/partnerNotifications');
+        await partnerNotifs.ensureNotificationSchema();
+        await partnerNotifs.notifyPartner(
+          { exec: (sql, p) => db.exec('shopping', sql, p) },
+          {
+            pmid: target.id,
+            type: 'qr_pay',
+            title: '💰 QR Payment Received',
+            message: `₹${amount.toFixed(2)} paid by ${debitResult.customerName} (${trace}).`,
+            link: '/wallet?walletType=income',
+            ref: `qrpay:${trace}`,
+          }
+        );
+      }
+    } catch { /* best effort */ }
+
     return res.json({
       status: 'true',
       message: `₹${amount.toFixed(2)} paid to ${target.name}.`,
@@ -552,6 +585,39 @@ router.get('/api/storefront/member-pay/history', ...customerGuard, asyncHandler(
        LIMIT @limit`,
       { regno: payerWallet.regno, limit }
     );
+    try {
+      const fcmPush = require('../lib/fcmPush');
+      fcmPush.notifyCustomerClid(
+        clid,
+        '💸 QR Payment Sent',
+        `₹${amount.toFixed(2)} paid to ${target.name} (${trace}).`,
+        { type: 'qr_pay', direction: 'debit', transactionId: trace }
+      ).catch(() => {});
+
+      if (target.targetType === 'member') {
+        fcmPush.notifyMemberByRegno(
+          target.id,
+          '💰 QR Payment Received!',
+          `₹${amount.toFixed(2)} received from ${debitResult.customerName} in your Income Wallet.`,
+          { type: 'qr_pay', direction: 'credit', transactionId: trace }
+        ).catch(() => {});
+      } else {
+        const partnerNotifs = require('../lib/partnerNotifications');
+        await partnerNotifs.ensureNotificationSchema();
+        await partnerNotifs.notifyPartner(
+          { exec: (sql, p) => db.exec('shopping', sql, p) },
+          {
+            pmid: target.id,
+            type: 'qr_pay',
+            title: '💰 QR Payment Received',
+            message: `₹${amount.toFixed(2)} paid by ${debitResult.customerName} (${trace}).`,
+            link: '/wallet?walletType=income',
+            ref: `qrpay:${trace}`,
+          }
+        );
+      }
+    } catch { /* best effort */ }
+
     return res.json({ status: 'true', walletType: payerWallet.type, balance: payerWallet.balance, history: rows });
   }
 

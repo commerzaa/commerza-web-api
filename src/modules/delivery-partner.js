@@ -395,7 +395,24 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
     ? rawScope
     : (req.body?.franchiseId ? 'franchise' : (req.body?.pmid ? 'partner' : 'part_time'));
   const franchiseId = req.body?.franchiseId ? parseInt(req.body.franchiseId, 10) || null : null;
-  const requestedPincode = String(req.body?.pincode || '').trim();
+  let requestedPincode = String(req.body?.pincode || '').trim();
+  if (!requestedPincode) {
+    if (riderScope === 'partner') {
+      requestedPincode = String(await db.scalar(DB, 'SELECT COALESCE(pincode, \'\') FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid }) || '').trim();
+    } else if (riderScope === 'franchise' && franchiseId) {
+      requestedPincode = String(await db.scalar(
+        DB,
+        `SELECT COALESCE(NULLIF(TRIM(f.pincode), ''), (SELECT fp.pincode FROM dbo.commerza_franchise_pincodes fp WHERE fp.franchise_id = f.id AND fp.is_active = TRUE LIMIT 1), '')
+         FROM dbo.commerza_franchises f WHERE f.id = @fid LIMIT 1`,
+        { fid: franchiseId }
+      ) || '').trim();
+    } else if (riderScope === 'part_time') {
+      requestedPincode = '676552';
+    }
+  }
+  if (!/^\d{6}$/.test(requestedPincode)) {
+    return res.status(400).json({ status: 'false', message: 'Delivery pincode (6 digits) is required' });
+  }
   const pwHash = hashStaffPassword(password);
   const created = await db.queryOne(
     DB,
@@ -405,7 +422,7 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
      ) VALUES (
        @pmid, @fullName, @email, @phone, @pwHash, 'delivery_boy', 'delivery_boy',
        @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId,
-       COALESCE(NULLIF(@requestedPincode, ''), (SELECT COALESCE(pincode, '') FROM portal_master WHERE pmid = @pmid LIMIT 1), ''),
+       @requestedPincode,
        FALSE, TRUE
      ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, pincode, is_available, created_at`,
     { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber, riderScope, franchiseId, requestedPincode }

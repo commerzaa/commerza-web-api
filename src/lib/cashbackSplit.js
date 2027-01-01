@@ -513,6 +513,37 @@ async function applyAffiliateCashbackSplit(opts) {
   else await db.tx('affiliate', applyWithTransaction);
 
   const effectiveAdminPool = round2(split.baseAdminPool + unallocatedDirectToAdmin + unallocatedGenToAdmin);
+  try {
+    const fcmPush = require('./fcmPush');
+    const shopLabel = opts.shopName || 'Commerzaa Shop';
+    if (opts.creditSelfToMember && selfRegno > 0 && split.selfNet > 0) {
+      fcmPush.notifyMemberByRegno(
+        selfRegno,
+        '🎉 Cashback Credited!',
+        `₹${split.selfNet.toFixed(2)} self cashback from ${shopLabel} (${orderNo}) added to your Income Wallet.`,
+        { type: 'cashback', orderNo, screen: 'wallet' }
+      ).catch(() => {});
+    }
+    if (directCredited && directCredited.regno > 0 && directCredited.net > 0) {
+      fcmPush.notifyMemberByRegno(
+        directCredited.regno,
+        '🤝 Direct Referral Cashback!',
+        `You earned ₹${directCredited.net.toFixed(2)} (20% Direct Referral) from ${shopLabel} (${orderNo}).`,
+        { type: 'cashback_direct', orderNo, screen: 'wallet' }
+      ).catch(() => {});
+    }
+    for (const lvl of levelsCredited) {
+      if (lvl.regno > 0 && lvl.net > 0) {
+        fcmPush.notifyMemberByRegno(
+          lvl.regno,
+          `🌳 Level ${lvl.level} Generation Cashback!`,
+          `You earned ₹${lvl.net.toFixed(2)} (Level ${lvl.level} Generation) from ${shopLabel} (${orderNo}).`,
+          { type: 'cashback_generation', level: String(lvl.level), orderNo, screen: 'wallet' }
+        ).catch(() => {});
+      }
+    }
+  } catch { /* best effort */ }
+
   return {
     split: {
       ...split,

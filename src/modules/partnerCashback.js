@@ -1086,6 +1086,13 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
        WHERE id = @id`,
       { id, remark: remark || 'Rejected by seller' }
     );
+    const fcmPush = require('../lib/fcmPush');
+    const rejMsg = `Your cashback bill request (₹${Number(row.bill_amount || 0).toFixed(2)}) was rejected${remark ? `: ${remark}` : '.'}`;
+    if (Number(row.customer_clid || 0) > 0) {
+      fcmPush.notifyCustomerClid(Number(row.customer_clid), '❌ Cashback Request Rejected', rejMsg, { type: 'cashback', status: 'rejected', requestId: String(id) }).catch(() => {});
+    } else if (Number(row.customer_regno || 0) > 0) {
+      fcmPush.notifyMemberByRegno(Number(row.customer_regno), '❌ Cashback Request Rejected', rejMsg, { type: 'cashback', status: 'rejected', requestId: String(id) }).catch(() => {});
+    }
     return res.json({ status: 'true', message: 'QR cashback request rejected' });
   }
 
@@ -1415,6 +1422,15 @@ router.post('/api/partner/cashback/qr-requests/:id/action', ...guard, requireKyc
       finalRemark,
     }
   );
+
+  if (isCustomerRequester && memberRegno <= 0 && customerClid > 0 && affRes.split.selfNet > 0) {
+    require('../lib/fcmPush').notifyCustomerClid(
+      customerClid,
+      '🎉 Cashback Credited!',
+      `₹${affRes.split.selfNet.toFixed(2)} cashback from ${shopName} added to your Customer Wallet!`,
+      { type: 'cashback', requestId: String(id), orderNo: row.order_no || `SQR-${id}` }
+    ).catch(() => {});
+  }
 
   res.json({
     status: 'true',
@@ -1748,6 +1764,22 @@ router.post('/api/storefront/shop-qr/submit', optionalAuth, asyncHandler(async (
       note,
     }
   );
+
+  try {
+    const partnerNotifs = require('../lib/partnerNotifications');
+    await partnerNotifs.ensureNotificationSchema();
+    await partnerNotifs.notifyPartner(
+      { exec: (sql, p) => db.exec(DB, sql, p) },
+      {
+        pmid: Number(shop.pmid),
+        type: 'qr_cashback_request',
+        title: '🧾 New Cashback Bill Request',
+        message: `${custName} submitted a ₹${Math.max(0, billAmount).toFixed(2)} bill (${Math.max(0, cpPoints).toFixed(2)} CP) for approval.`,
+        link: '/cashback/qr-requests',
+        ref: `sqr:${created.id}`,
+      }
+    );
+  } catch { /* best effort */ }
 
   res.json({
     status: 'true',
