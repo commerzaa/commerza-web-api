@@ -487,7 +487,7 @@ router.get('/api/storefront/products', readLimiter, asyncHandler(async (req, res
     LEFT JOIN LATERAL (
       SELECT abpid, bonus_type, bonus_value, member_share_percent
       FROM dbo.affiliate_bonus_on_product a
-      WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+      WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true AND (a.starts_on IS NULL OR a.starts_on <= NOW()) AND (a.expires_on IS NULL OR a.expires_on > NOW())
       ORDER BY a.abpid DESC LIMIT 1
     ) ab ON TRUE
   `;
@@ -621,7 +621,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
      LEFT JOIN LATERAL (
        SELECT abpid, bonus_type, bonus_value, member_share_percent
        FROM dbo.affiliate_bonus_on_product a
-       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true AND (a.starts_on IS NULL OR a.starts_on <= NOW()) AND (a.expires_on IS NULL OR a.expires_on > NOW())
        ORDER BY a.abpid DESC LIMIT 1
      ) ab ON TRUE
      WHERE sp.sprid = @sprid
@@ -668,7 +668,7 @@ router.get('/api/storefront/products/:id', readLimiter, asyncHandler(async (req,
      LEFT JOIN LATERAL (
        SELECT abpid, bonus_type, bonus_value, member_share_percent
        FROM dbo.affiliate_bonus_on_product a
-       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true
+       WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true AND (a.starts_on IS NULL OR a.starts_on <= NOW()) AND (a.expires_on IS NULL OR a.expires_on > NOW())
        ORDER BY a.abpid DESC LIMIT 1
      ) ab ON TRUE
      WHERE sp.mprid = @mprid AND COALESCE(sp.isactive, true) = true AND COALESCE(sp.isverified, 0) = 1 AND ${productOnWebsiteSql()}
@@ -1056,6 +1056,43 @@ router.get('/api/storefront/bookings', auth, requireType('customer', 'member'), 
     { clid, phone }
   );
   res.json({ status: 'true', bookings });
+}));
+
+router.post('/api/share-click', asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const { parseShareCode, revokeExpiredAffiliateBonuses } = require('../lib/sharePoints');
+  await revokeExpiredAffiliateBonuses();
+  const sprid = parseInt(String(req.body?.sprid || 0), 10) || 0;
+  const sref = String(req.body?.sref || '').trim();
+  const parsed = parseShareCode(sref);
+  if (!sprid || !parsed) return res.json({ status: 'false', ignored: true });
+
+  const activeAff = await db.queryOne(
+    DB,
+    `SELECT abpid FROM dbo.affiliate_bonus_on_product
+     WHERE sprid = @sprid AND UPPER(TRIM(COALESCE(status,''))) = 'A'
+       AND COALESCE(is_active, false) = true
+       AND (starts_on IS NULL OR starts_on <= NOW())
+       AND (expires_on IS NULL OR expires_on > NOW())
+     LIMIT 1`,
+    { sprid }
+  );
+  if (!activeAff) return res.json({ status: 'false', expired: true });
+
+  await db.exec(
+    DB,
+    `INSERT INTO dbo.commerza_share_clicks (sprid, sharer_regno, sharer_pmid, visitor_clid, visitor_name, sref)
+     VALUES (@sprid, @regno, @pmid, @clid, @vname, @sref)`,
+    {
+      sprid,
+      regno: parsed.kind === 'member' ? parsed.id : null,
+      pmid: parsed.kind === 'partner' ? parsed.id : null,
+      clid: req.user?.clid ? Number(req.user.clid) : null,
+      vname: String(req.user?.fullName || req.user?.name || 'Visitor').slice(0, 150),
+      sref: sref.slice(0, 120),
+    }
+  );
+  res.json({ status: 'true' });
 }));
 
 module.exports = router;

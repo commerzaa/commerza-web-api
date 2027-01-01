@@ -4613,6 +4613,7 @@ router.get('/api/partner/share-points', ...guard, asyncHandler(async (req, res) 
 
 router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await sharePoints.revokeExpiredAffiliateBonuses();
   const pmid = Number(req.user.pmid);
   const search = String(req.query.search || '').trim();
   const statusFilter = String(req.query.status || '').trim().toUpperCase();
@@ -4635,6 +4636,12 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
             UPPER(TRIM(COALESCE(ab.status, ''))) AS aff_status,
             COALESCE(ab.is_active, false) AS aff_active,
             COALESCE(ab.member_share_percent, 50) AS member_share_percent,
+            COALESCE(ab.generation_share_percent, 40) AS generation_share_percent,
+            ab.starts_on,
+            ab.expires_on,
+            COALESCE(ab.submitted_by_name, '') AS submitted_by_name,
+            COALESCE(ab.submitted_by_login, '') AS submitted_by_login,
+            COALESCE(ab.submitted_by_role, '') AS submitted_by_role,
             COALESCE(ab.remark, '') AS remark,
             ab.created_on, ab.updated_on
        FROM dbo.ims_subproduct sp
@@ -4651,13 +4658,16 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
     params
   );
 
-  const filtered = statusFilter
-    ? rows.filter((r) => (r.aff_status || 'NONE') === statusFilter)
-    : rows;
-
-  res.json({
-    status: 'true',
-    items: filtered.map((r) => ({
+  const nowMs = Date.now();
+  const mapped = rows.map((r) => {
+    const rawStatus = r.aff_status || 'NONE';
+    const isExpired = Boolean(rawStatus === 'A' && r.expires_on && new Date(r.expires_on).getTime() <= nowMs);
+    const isScheduled = Boolean(rawStatus === 'A' && !isExpired && r.starts_on && new Date(r.starts_on).getTime() > nowMs);
+    const effectiveStatus = isExpired ? 'E' : rawStatus;
+    const memberSharePercent = Number(r.member_share_percent ?? 50);
+    const generationSharePercent = 0;
+    const adminSharePercent = Math.round(Math.max(0, 100 - memberSharePercent) * 100) / 100;
+    return {
       sprid: Number(r.sprid),
       productTitle: r.producttitle || '',
       productCode: r.productcode || '',
@@ -4668,13 +4678,31 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
       bonusType: r.bonus_type ? String(r.bonus_type).toUpperCase() : '',
       bonusValue: Number(r.bonus_value || 0),
       redeemDays: Number(r.redeem_after_days || 0),
-      status: r.aff_status || 'NONE',
-      isActive: Boolean(r.aff_active),
-      memberSharePercent: Number(r.member_share_percent ?? 50),
-      remark: r.remark || '',
+      status: effectiveStatus,
+      isActive: Boolean(r.aff_active) && !isExpired && !isScheduled,
+      isExpired,
+      isScheduled,
+      startsOn: r.starts_on || null,
+      expiresOn: r.expires_on || null,
+      memberSharePercent,
+      generationSharePercent,
+      adminSharePercent,
+      submittedByName: r.submitted_by_name || '',
+      submittedByLogin: r.submitted_by_login || '',
+      submittedByRole: r.submitted_by_role || '',
+      remark: isExpired ? 'Affiliate offer expired' : (r.remark || ''),
       createdOn: r.created_on || null,
       updatedOn: r.updated_on || null,
-    })),
+    };
+  });
+
+  const filtered = statusFilter
+    ? mapped.filter((r) => r.status === statusFilter)
+    : mapped;
+
+  res.json({
+    status: 'true',
+    items: filtered,
   });
 }));
 
@@ -4687,6 +4715,26 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
   const bonusType = String(b.bonusType || '').trim().toUpperCase();
   const bonusValue = Number(b.bonusValue);
   const redeemDays = Math.max(0, Math.min(365, parseInt(String(b.redeemDays ?? 15), 10) || 0));
+  const rawStarts = String(b.startsOn || '').trim();
+  const rawExpires = String(b.expiresOn || '').trim();
+  let startsOn = null;
+  let expiresOn = null;
+  if (rawStarts) {
+    const normStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStarts) ? `${rawStarts}T00:00:00` : rawStarts;
+    const sd = new Date(normStart);
+    if (Number.isNaN(sd.getTime())) return res.status(400).json({ status: 'false', message: 'Invalid Start Date' });
+    startsOn = sd.toISOString();
+  }
+  if (rawExpires) {
+    const normalized = /^\d{4}-\d{2}-\d{2}$/.test(rawExpires) ? `${rawExpires}T23:59:59` : rawExpires;
+    const d = new Date(normalized);
+    if (Number.isNaN(d.getTime())) return res.status(400).json({ status: 'false', message: 'Invalid End Date' });
+    if (d.getTime() <= Date.now()) return res.status(400).json({ status: 'false', message: 'End Date must be in the future' });
+    expiresOn = d.toISOString();
+  }
+  if (startsOn && expiresOn && new Date(expiresOn).getTime() <= new Date(startsOn).getTime()) {
+    return res.status(400).json({ status: 'false', message: 'End Date must be after Start Date' });
+  }
 
   if (!sprids.length) return res.status(400).json({ status: 'false', message: 'Select at least one product' });
   if (!['F', 'P'].includes(bonusType)) return res.status(400).json({ status: 'false', message: "Bonus Type must be 'F' (Fixed ₹) or 'P' (Percentage %)" });
@@ -4710,16 +4758,47 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
     }
   }
 
+  const shopRow = await db.queryOne(
+    DB,
+    `SELECT COALESCE(NULLIF(pm.companyname, ''), NULLIF(pm.seller_name, ''), 'Partner') AS shop_name,
+            COALESCE(NULLIF(pl.loginid, ''), NULLIF(pm.comemailid, ''), '') AS login_id
+     FROM dbo.portal_master pm
+     LEFT JOIN dbo.portal_login pl ON pl.pmid = pm.pmid
+     WHERE pm.pmid = @pmid LIMIT 1`,
+    { pmid }
+  );
+  const actorName = String(req.user.fullName || req.user.name || shopRow?.shop_name || 'Partner').trim().slice(0, 150);
+  const actorLogin = String(req.user.loginId || req.user.userName || shopRow?.login_id || `PM${pmid}`).trim().slice(0, 80);
+  const actorRole = String(req.user.staffId ? 'Partner Staff' : 'Partner Owner').slice(0, 40);
+
   let nextId = Number(await db.scalar(DB, 'SELECT COALESCE(MAX(abpid), 0) + 1 FROM dbo.affiliate_bonus_on_product'));
   const abpids = [];
   for (const prod of prods) {
+    const prev = await db.queryOne(DB, 'SELECT abpid FROM dbo.affiliate_bonus_on_product WHERE sprid = @sprid ORDER BY abpid DESC LIMIT 1', { sprid: prod.sprid });
+    const roundedVal = Math.round(bonusValue * 100) / 100;
     await db.exec(
       DB,
       `INSERT INTO dbo.affiliate_bonus_on_product
-         (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent, generation_share_percent)
+         (abpid, sprid, bonus_type, bonus_value, created_on, created_by, updated_on, updated_by, is_active, redeem_after_days, status, remark, merchant_id, member_share_percent, generation_share_percent, starts_on, expires_on, submitted_by_name, submitted_by_login, submitted_by_role)
        VALUES
-         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, false, @days, 'P', 'Waiting for admin approval', @pmid, 50, 40)`,
-      { id: nextId, sprid: prod.sprid, type: bonusType, val: Math.round(bonusValue * 100) / 100, pmid, days: redeemDays }
+         (@id, @sprid, @type, @val, NOW(), @pmid, NOW(), @pmid, false, @days, 'P', 'Waiting for admin approval', @pmid, 50, 0, @startsOn, @expiresOn, @actorName, @actorLogin, @actorRole)`,
+      { id: nextId, sprid: prod.sprid, type: bonusType, val: roundedVal, pmid, days: redeemDays, startsOn, expiresOn, actorName, actorLogin, actorRole }
+    );
+    await db.exec(
+      DB,
+      `INSERT INTO dbo.affiliate_bonus_history
+         (abpid, sprid, merchant_id, action, bonus_type, bonus_value, redeem_after_days, member_share_percent, generation_share_percent, admin_share_percent, starts_on, expires_on, actor_name, actor_login, actor_role, remark)
+       VALUES
+         (@abpid, @sprid, @pmid, @action, @type, @val, @days, 50, 0, 50, @startsOn, @expiresOn, @actorName, @actorLogin, @actorRole, @remark)`,
+      {
+        abpid: nextId, sprid: prod.sprid, pmid,
+        action: prev ? 'Renewed' : 'Submitted',
+        type: bonusType, val: roundedVal, days: redeemDays, startsOn, expiresOn,
+        actorName, actorLogin, actorRole,
+        remark: startsOn && expiresOn
+          ? `${startsOn.slice(0, 10)} to ${expiresOn.slice(0, 10)}`
+          : expiresOn ? `Valid until ${expiresOn.slice(0, 10)}` : 'Submitted for admin approval',
+      }
     );
     abpids.push(nextId);
     nextId += 1;
@@ -4734,6 +4813,70 @@ router.post('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, r
     abpids,
     count: abpids.length,
   });
+}));
+
+router.get('/api/partner/affiliate-history', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const rows = await db.query(
+    DB,
+    `SELECT h.*, mp.producttitle, mp.productcode
+     FROM dbo.affiliate_bonus_history h
+     JOIN dbo.ims_subproduct sp ON sp.sprid = h.sprid
+     JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
+     WHERE h.merchant_id = @pmid
+     ORDER BY h.id DESC
+     LIMIT 200`,
+    { pmid }
+  );
+  res.json({ status: 'true', history: rows });
+}));
+
+router.post('/api/partner/affiliate-bonus/:abpid/revoke', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const abpid = parseInt(String(req.params.abpid || 0), 10) || 0;
+  if (!abpid) return res.status(400).json({ status: 'false', message: 'Invalid affiliate request id' });
+
+  const row = await db.queryOne(
+    DB,
+    `UPDATE dbo.affiliate_bonus_on_product
+     SET status = 'R',
+         is_active = false,
+         remark = 'Revoked by Partner',
+         updated_on = NOW(),
+         updated_by = @pmid
+     WHERE abpid = @id AND merchant_id = @pmid
+     RETURNING *`,
+    { id: abpid, pmid }
+  );
+  if (!row) return res.status(404).json({ status: 'false', message: 'Affiliate request not found' });
+
+  const pct = Number(row.member_share_percent ?? 50);
+  const adminPct = Math.round(Math.max(0, 100 - pct) * 100) / 100;
+  await db.exec(
+    DB,
+    `INSERT INTO dbo.affiliate_bonus_history
+       (abpid, sprid, merchant_id, action, bonus_type, bonus_value, redeem_after_days, member_share_percent, generation_share_percent, admin_share_percent, starts_on, expires_on, actor_name, actor_login, actor_role, remark)
+     VALUES
+       (@abpid, @sprid, @pmid, 'Revoked by Partner', @type, @val, @days, @pct, 0, @adminPct, @startsOn, @expiresOn, @actorName, @actorLogin, @actorRole, 'Revoked by Partner')`,
+    {
+      abpid: Number(row.abpid),
+      sprid: Number(row.sprid),
+      pmid,
+      type: String(row.bonus_type || 'F'),
+      val: Number(row.bonus_value || 0),
+      days: Number(row.redeem_after_days || 0),
+      pct, adminPct,
+      startsOn: row.starts_on || null,
+      expiresOn: row.expires_on || null,
+      actorName: String(req.user.fullName || req.user.name || 'Partner').slice(0, 150),
+      actorLogin: String(req.user.loginId || req.user.userName || `PM${pmid}`).slice(0, 80),
+      actorRole: String(req.user.staffId ? 'Partner Staff' : 'Partner Owner').slice(0, 40),
+    }
+  );
+
+  res.json({ status: 'true', message: 'Affiliate product link revoked.' });
 }));
 
 router.get('/api/partner/affiliate-shares', ...guard, asyncHandler(async (req, res) => {

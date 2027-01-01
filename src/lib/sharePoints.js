@@ -96,7 +96,10 @@ async function reserveOrderSharePoints(orderId, pmid) {
     if (existing) return { requiredCp: Number(existing.cp || 0), alreadyReserved: true };
 
     const points = await t.query(
-      `SELECT id, sprid, sharer_regno, sharer_pmid, buyer_clid, points, seller_offered_amount
+      `SELECT id, sprid, sharer_regno, sharer_pmid, buyer_clid, points, seller_offered_amount,
+              abpid, COALESCE(sharer_percent, 50) AS sharer_percent,
+              0::numeric(5,2) AS gen_percent,
+              COALESCE(admin_percent, 50) AS admin_percent
        FROM dbo.commerza_share_points
        WHERE order_id = @id AND status = 'pending' AND (points > 0 OR seller_offered_amount > 0)
        ORDER BY id FOR UPDATE`,
@@ -160,16 +163,25 @@ async function reserveOrderSharePoints(orderId, pmid) {
     );
     for (const row of points) {
       const beneficiaryRegno = Number(row.sharer_regno || beneficiaryByPmid.get(Number(row.sharer_pmid || 0)) || 0);
+      const totalOffered = Number(row.seller_offered_amount || row.points || 0);
+      const distJson = JSON.stringify({
+        abpid: row.abpid ? Number(row.abpid) : null,
+        sharerPercent: Number(row.sharer_percent ?? 50),
+        genPercent: Number(row.gen_percent ?? 40),
+        adminPercent: Number(row.admin_percent ?? 10),
+        totalOffered,
+      });
       await t.exec(
         `INSERT INTO dbo.commerza_order_cp_holds
-           (order_id, share_point_id, pmid, sprid, beneficiary_regno, buyer_clid, buyer_member_regno, cp_points, replacement_days, status)
-         VALUES (@orderId, @sharePointId, @pmid, @sprid, @regno, @buyerClid, @buyerRegno, @cp, @days, 'held')
+           (order_id, share_point_id, pmid, sprid, beneficiary_regno, buyer_clid, buyer_member_regno, cp_points, replacement_days, distribution_json, status)
+         VALUES (@orderId, @sharePointId, @pmid, @sprid, @regno, @buyerClid, @buyerRegno, @cp, @days, @distJson::jsonb, 'held')
          ON CONFLICT (share_point_id) DO NOTHING`,
         {
           orderId, sharePointId: Number(row.id), pmid, sprid: Number(row.sprid), regno: beneficiaryRegno,
           buyerClid: Number(row.buyer_clid || 0) || null,
           buyerRegno: buyerRegnoByClid.get(Number(row.buyer_clid || 0)) || null,
-          cp: Number(row.seller_offered_amount || row.points || 0), days: daysBySprid.get(Number(row.sprid)) ?? 7,
+          cp: totalOffered, days: daysBySprid.get(Number(row.sprid)) ?? 7,
+          distJson,
         }
       );
     }
@@ -225,51 +237,121 @@ async function markOrderSharePointsDelivered(orderId) {
 }
 
 async function creditOrderCpSplit(hold) {
-  const { calculateClusterOfferSplit, creditCustomerWallet, applyAffiliateCashbackSplit } = require('./cashbackSplit');
+  const { round2, deductAdminAndTds, creditMemberIncomeWallet, insertMoneyStatement } = require('./cashbackSplit');
+  const { getGenerationUplineParents } = require('./generationTree');
   const regno = Number(hold.beneficiary_regno || 0);
   const clid = Number(hold.buyer_clid || 0);
   const buyerRegno = Number(hold.buyer_member_regno || 0);
-  const totalCp = Number(hold.cp_points || 0) * CP_TO_RUPEE;
+  const totalCp = round2(Number(hold.cp_points || 0) * CP_TO_RUPEE);
   if (!clid) throw new Error('The buyer must have a signed-in customer account to receive the order CP share.');
   if (!regno || !(totalCp > 0)) throw new Error('The share-link referrer is not linked to a member account.');
+
+  let dist = hold.distribution_json && typeof hold.distribution_json === 'object' ? hold.distribution_json : {};
+  if (dist.sharerPercent === undefined) {
+    const spRow = await db.queryOne(
+      DB,
+      'SELECT sharer_percent, gen_percent, admin_percent FROM dbo.commerza_share_points WHERE id = @id LIMIT 1',
+      { id: Number(hold.share_point_id || 0) }
+    );
+    dist = {
+      sharerPercent: Number(spRow?.sharer_percent ?? 50),
+      genPercent: Number(spRow?.gen_percent ?? 40),
+      adminPercent: Number(spRow?.admin_percent ?? 10),
+    };
+  }
+  const sharerPct = Math.max(0, Math.min(100, Number(dist.sharerPercent ?? 50)));
+  const genPct = 0;
+  const sharerGross = round2((totalCp * sharerPct) / 100);
+  const genPoolGross = 0;
+  const adminBaseGross = round2(Math.max(0, totalCp - sharerGross));
+
   const trace = `ORDER-CP-${hold.id}`;
-  const split = calculateClusterOfferSplit(totalCp);
-  const buyerMember = buyerRegno > 0
-    ? await db.queryOne('affiliate', 'SELECT regno FROM dbo.member_master WHERE regno = @regno LIMIT 1', { regno: buyerRegno })
-    : null;
-  if (!buyerMember) {
-    const creditRes = await db.tx(DB, async (t) => creditCustomerWallet(t, {
-      clid, loginid: String(clid), amount: split.selfNet,
-      remark: `Order CP buyer share (50%) · order ${hold.order_id}`,
-      trace: `${trace}-BUYER`,
-    }));
-    if (!creditRes?.alreadyCredited && split.selfNet > 0) {
-      require('./fcmPush').notifyCustomerClid(
-        clid,
-        'Order Cashback Credited!',
-        `₹${split.selfNet.toFixed(2)} buyer cashback for order #${hold.order_id} has been added to your wallet.`,
-        { type: 'cashback', amount: String(split.selfNet), orderId: String(hold.order_id) }
-      );
+  const sharerPayout = deductAdminAndTds(sharerGross);
+  let sharerCredited = false;
+  if (sharerPayout.net > 0) {
+    await db.tx('affiliate', async (tAff) => {
+      const refNo = `${trace}-SHARER`;
+      if (await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @refNo LIMIT 1', { refNo })) return;
+      const mem = await tAff.queryOne("SELECT COALESCE(NULLIF(loginid,''), NULLIF(username,''), 'CG'||regno::text) AS login FROM dbo.member_master WHERE regno = @r", { r: regno });
+      const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
+        regno, loginid: mem?.login || `CG${regno}`,
+        gross: sharerPayout.gross, adminCharge: sharerPayout.adminCharge, tds: sharerPayout.tdsAmount, net: sharerPayout.net,
+        extraColumn: 'referralincome',
+      });
+      await insertMoneyStatement(tAff, {
+        regno, crAmount: sharerPayout.net, adminCharge: sharerPayout.adminCharge, tds: sharerPayout.tdsAmount,
+        oldBal, balance: newBal,
+        remarks: `Affiliate Product Share (${sharerPct}%) · Order #${hold.order_id}`,
+        refNo, typeId: 40, transactionType: 2,
+      });
+      sharerCredited = true;
+    });
+  }
+
+  const perLevelGross = round2(genPoolGross / 10);
+  const parents = (buyerRegno > 0 && perLevelGross > 0)
+    ? await getGenerationUplineParents(buyerRegno, 10, { includeSelf: false, eligibleOnly: true })
+    : [];
+  let allocatedGenGross = 0;
+  let levelsPaid = 0;
+
+  if (parents.length > 0 && perLevelGross > 0) {
+    const levelPayout = deductAdminAndTds(perLevelGross);
+    const opid = `CPH-${hold.id}`;
+    const commPer = totalCp > 0 ? round2((perLevelGross / totalCp) * 100) : 0;
+    for (const parent of parents) {
+      if (levelPayout.net <= 0) continue;
+      await db.tx('affiliate', async (tAff) => {
+        const refNo = `${trace}-GEN-L${parent.level}`;
+        if (await tAff.scalar('SELECT 1 FROM dbo.money_statements WHERE traceno = @refNo LIMIT 1', { refNo })) return;
+        const pMem = await tAff.queryOne("SELECT COALESCE(NULLIF(loginid,''), NULLIF(username,''), 'CG'||regno::text) AS login FROM dbo.member_master WHERE regno = @r", { r: parent.regno });
+        const bMem = await tAff.queryOne("SELECT COALESCE(NULLIF(loginid,''), NULLIF(username,''), 'CG'||regno::text) AS login FROM dbo.member_master WHERE regno = @r", { r: buyerRegno });
+        const { oldBal, newBal } = await creditMemberIncomeWallet(tAff, {
+          regno: parent.regno, loginid: pMem?.login || `CG${parent.regno}`,
+          gross: levelPayout.gross, adminCharge: levelPayout.adminCharge, tds: levelPayout.tdsAmount, net: levelPayout.net,
+          extraColumn: 'levelincome',
+        });
+        await insertMoneyStatement(tAff, {
+          regno: parent.regno, crAmount: levelPayout.net, adminCharge: levelPayout.adminCharge, tds: levelPayout.tdsAmount,
+          oldBal, balance: newBal,
+          remarks: `Affiliate Order Gen L${parent.level} · Order #${hold.order_id}`,
+          refNo, typeId: 41, transactionType: 2,
+        });
+        await tAff.exec("SELECT pg_advisory_xact_lock(hashtext('level_income_liid'))");
+        if (!(await tAff.scalar('SELECT 1 FROM dbo.level_income WHERE opid = @opid AND level = @level LIMIT 1', { opid, level: parent.level }))) {
+          const liid = Number(await tAff.scalar('SELECT COALESCE(MAX(liid), 0) + 1 FROM dbo.level_income'));
+          await tAff.exec(
+            `INSERT INTO dbo.level_income
+               (liid, opid, fromid, toid, amount, income, level, type, date, remark, payid, status, active, isskip,
+                kit_price, comm_per, tds_amt, tds_per, admin_amt, admin_per, member_active, tds_section_id, levelincometype, ishold, kid)
+             VALUES
+               (@liid, @opid, @from, @to, @amt, @net, @level, 'Affiliate Order Generation', NOW(), @remark, 0, true, true, false,
+                @amt, @per, @tds, 5, @adm, 5, 1, 0, 1, 0, 0)`,
+            {
+              liid, opid,
+              from: String(bMem?.login || `CG${buyerRegno}`).slice(0, 30),
+              to: String(pMem?.login || `CG${parent.regno}`).slice(0, 30),
+              amt: totalCp, net: levelPayout.net, level: parent.level, per: commPer,
+              tds: levelPayout.tdsAmount, adm: levelPayout.adminCharge,
+              remark: `Affiliate Gen L${parent.level}: Order #${hold.order_id}`.slice(0, 75),
+            }
+          );
+        }
+      });
+      allocatedGenGross = round2(allocatedGenGross + perLevelGross);
+      levelsPaid += 1;
     }
   }
-  const result = await applyAffiliateCashbackSplit({
-    pmid: Number(hold.pmid),
-    shopName: `Shop #${hold.pmid}`,
-    orderNo: trace,
-    totalCp,
-    selfMemberRegno: buyerMember ? buyerRegno : 0,
-    directReferrerRegno: regno,
-    creditSelfToMember: Boolean(buyerMember),
-    startAtSelf: true,
-    fromLabel: `Order ${hold.order_id}`,
-    idempotencyPrefix: trace,
-  });
+
+  const unallocatedGenGross = round2(Math.max(0, genPoolGross - allocatedGenGross));
+  const adminPool = round2(adminBaseGross + unallocatedGenGross);
+
   return {
-    buyerGross: split.selfGross, buyerNet: split.selfNet,
-    directGross: split.directGross, directNet: result.split.directCreditedAmount,
-    generationGross: split.generationPool, generationPaid: result.split.allocatedGenGross,
-    adminPool: result.split.adminPool,
-    generationLevelsPaid: result.levelsCredited.length,
+    buyerGross: 0, buyerNet: 0,
+    directGross: sharerPayout.gross, directNet: sharerCredited ? sharerPayout.net : sharerPayout.net,
+    generationGross: genPoolGross, generationPaid: allocatedGenGross,
+    adminPool,
+    generationLevelsPaid: levelsPaid,
   };
 }
 
@@ -446,10 +528,10 @@ function parseShareCode(code) {
   return { kind, id };
 }
 
-/** Storefront address used in share links (SHOPPING_SITE_URL / STOREFRONT_URL, else https://commerzaa.com). */
+/** Storefront address used in share links (SHOPPING_SITE_URL / STOREFRONT_URL, else https://zzoon.in). */
 function storefrontBaseUrl() {
   const configured = String(process.env.STOREFRONT_URL || config.app?.ShoppingSite || '').trim().replace(/\/+$/, '');
-  return configured || 'https://commerzaa.com';
+  return configured || 'https://zzoon.in';
 }
 
 function productShareUrl(sprid, code) {
@@ -496,11 +578,15 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     db.query(DB, 'SELECT sprid, cashback_points FROM dbo.commerza_product_meta WHERE sprid = ANY(@sprids::bigint[])', { sprids }),
     db.query(
       DB,
-      `SELECT DISTINCT ON (sprid) sprid, bonus_type, bonus_value,
+      `SELECT DISTINCT ON (sprid) abpid, sprid, bonus_type, bonus_value,
               COALESCE(member_share_percent, 50) AS member_share_percent,
-              COALESCE(generation_share_percent, 0) AS generation_share_percent
+              COALESCE(generation_share_percent, 40) AS generation_share_percent
        FROM dbo.affiliate_bonus_on_product
-       WHERE sprid = ANY(@sprids::bigint[]) AND UPPER(TRIM(COALESCE(status, ''))) = 'A' AND COALESCE(is_active, false) = true
+       WHERE sprid = ANY(@sprids::bigint[])
+         AND UPPER(TRIM(COALESCE(status, ''))) = 'A'
+         AND COALESCE(is_active, false) = true
+         AND (starts_on IS NULL OR starts_on <= NOW())
+         AND (expires_on IS NULL OR expires_on > NOW())
        ORDER BY sprid, abpid DESC`,
       { sprids }
     ),
@@ -520,22 +606,32 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     let genPool = 0;
     let perUnit = 0;
 
+    let abpid = null;
+    let sharerPct = 50;
+    let genPct = 0;
+    let adminPct = 50;
+
     if (aff) {
+      abpid = Number(aff.abpid);
       const unitPrice = Number(it.price || it.unitPrice || priceBySprid.get(sprid) || 0);
       const bVal = Number(aff.bonus_value || 0);
       const offeredPerUnit = String(aff.bonus_type || '').toUpperCase() === 'P'
         ? (unitPrice * bVal) / 100
         : bVal;
-      const pct = Math.max(0, Math.min(100, Number(aff.member_share_percent ?? 50)));
-      const genPct = Math.max(0, Math.min(100 - pct, Number(aff.generation_share_percent ?? 0)));
+      sharerPct = Math.max(0, Math.min(100, Number(aff.member_share_percent ?? 50)));
+      genPct = 0;
+      adminPct = Math.round(Math.max(0, 100 - sharerPct) * 100) / 100;
       sellerOfferedTotal = Number((offeredPerUnit * qty).toFixed(2));
-      memberPoints = Number(((sellerOfferedTotal * pct) / 100).toFixed(2));
+      memberPoints = Number(((sellerOfferedTotal * sharerPct) / 100).toFixed(2));
       genPool = Number(((sellerOfferedTotal * genPct) / 100).toFixed(2));
       perUnit = Number((memberPoints / qty).toFixed(2));
     } else {
       perUnit = cpBySprid.get(sprid) || 0;
       memberPoints = Number((perUnit * qty).toFixed(2));
       sellerOfferedTotal = memberPoints;
+      sharerPct = 100;
+      genPct = 0;
+      adminPct = 0;
     }
 
     if (memberPoints <= 0 && sellerOfferedTotal <= 0) continue;
@@ -543,8 +639,8 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
     const ref = sharersBySprid.get(sprid);
     await db.exec(DB,
       `INSERT INTO dbo.commerza_share_points
-         (sharer_pmid, sharer_regno, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, seller_offered_amount, admin_share_amount, generation_pool_amount, status)
-       VALUES (@pmid, @regno, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, @sellerOffered, @adminShare, @genPool, 'pending')
+         (sharer_pmid, sharer_regno, buyer_clid, order_id, sprid, product_title, quantity, points_per_unit, points, seller_offered_amount, admin_share_amount, generation_pool_amount, abpid, sharer_percent, gen_percent, admin_percent, status)
+       VALUES (@pmid, @regno, @buyer, @orderId, @sprid, @title, @qty, @perUnit, @points, @sellerOffered, @adminShare, @genPool, @abpid, @sharerPct, @genPct, @adminPct, 'pending')
        ON CONFLICT (order_id, sprid) DO NOTHING`,
       {
         pmid: ref.kind === 'partner' ? ref.id : null,
@@ -552,6 +648,7 @@ async function recordOrderSharePoints({ orderId, buyerClid, items, sharersBySpri
         buyer: buyerClid || null, orderId, sprid,
         title: String(it.name || it.title || '').slice(0, 300), qty, perUnit, points: memberPoints,
         sellerOffered: sellerOfferedTotal, adminShare, genPool,
+        abpid, sharerPct, genPct, adminPct,
       });
     total += memberPoints;
   }
@@ -872,6 +969,42 @@ async function convertSharePoints({ pmid, regno, points, destination }) {
   return { id: conversion.id, points: pts, amount, destination };
 }
 
+let lastRevokeExpiredAt = 0;
+async function revokeExpiredAffiliateBonuses(force = false) {
+  const now = Date.now();
+  if (!force && now - lastRevokeExpiredAt < 30000) return 0;
+  lastRevokeExpiredAt = now;
+  const expired = await db.query(
+    DB,
+    `UPDATE dbo.affiliate_bonus_on_product
+     SET status = 'E',
+         is_active = false,
+         remark = 'Expired & auto-revoked',
+         updated_on = NOW()
+     WHERE UPPER(TRIM(COALESCE(status, ''))) = 'A'
+       AND expires_on IS NOT NULL
+       AND expires_on <= NOW()
+     RETURNING abpid, sprid, merchant_id, bonus_type, bonus_value, redeem_after_days, member_share_percent, generation_share_percent, starts_on, expires_on`
+  ).catch(() => []);
+  for (const r of expired) {
+    const pct = Number(r.member_share_percent ?? 50);
+    const adminPct = Math.round(Math.max(0, 100 - pct) * 100) / 100;
+    await db.exec(
+      DB,
+      `INSERT INTO dbo.affiliate_bonus_history
+         (abpid, sprid, merchant_id, action, bonus_type, bonus_value, redeem_after_days, member_share_percent, generation_share_percent, admin_share_percent, starts_on, expires_on, actor_name, actor_login, actor_role, remark)
+       VALUES
+         (@abpid, @sprid, @pmid, 'Expired (Auto-Revoked)', @type, @val, @days, @pct, 0, @adminPct, @startsOn, @expiresOn, 'System', 'system', 'System', 'Expired & auto-revoked')`,
+      {
+        abpid: Number(r.abpid), sprid: Number(r.sprid), pmid: r.merchant_id ? Number(r.merchant_id) : null,
+        type: String(r.bonus_type || 'F'), val: Number(r.bonus_value || 0), days: Number(r.redeem_after_days || 0),
+        pct, adminPct, startsOn: r.starts_on || null, expiresOn: r.expires_on || null,
+      }
+    ).catch(() => {});
+  }
+  return expired.length;
+}
+
 module.exports = {
   convertSharePoints,
   parseCashbackPoints,
@@ -891,4 +1024,6 @@ module.exports = {
   recordOrderSharePoints,
   settleOrderSharePoints,
   partnerSharePoints,
+  parseShareCode,
+  revokeExpiredAffiliateBonuses,
 };
