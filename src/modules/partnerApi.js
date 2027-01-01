@@ -6247,6 +6247,107 @@ router.post('/api/partner/orders/:id/approve', ...guard, requireApprovedSubscrip
   });
 }));
 
+// Broadcast order to Part-Time & Network Zzoon Rider App riders
+router.post('/api/partner/orders/:id/dispatch-riders', ...guard, asyncHandler(async (req, res) => {
+  await ensureDispatchSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const order = await db.queryOne(
+    DB,
+    `SELECT * FROM dbo.commerza_orders WHERE id = @id AND pmid = @pmid LIMIT 1`,
+    { id, pmid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
+  if (String(order.fulfillment_status || '') === 'cancelled' || String(order.fulfillment_status || '') === 'delivered') {
+    return res.status(400).json({ status: 'false', message: 'Cannot dispatch a completed or cancelled order' });
+  }
+  const targetTier = Number(req.body?.tier || 3);
+  const dispatchInfo = await startOrEscalateLocalDispatch(order, { targetTier });
+  const notifiedCount = Array.isArray(dispatchInfo?.notified) ? dispatchInfo.notified.length : 0;
+  res.json({
+    status: 'true',
+    message: notifiedCount > 0
+      ? `Broadcast sent to ${notifiedCount} active rider(s) on Zzoon Rider App.`
+      : 'No active nearby/part-time riders found online right now.',
+    dispatch: dispatchInfo,
+    notifiedCount,
+  });
+}));
+
+// Optional handoff: Shop explicitly passes an order to its Town Franchise
+router.post('/api/partner/orders/:id/pass-to-franchise', ...guard, asyncHandler(async (req, res) => {
+  await ensureCommerzaSchema();
+  const pmid = Number(req.user.pmid);
+  const id = parseInt(req.params.id, 10);
+  const order = await db.queryOne(
+    DB,
+    `SELECT o.id, o.pmid, o.order_number, o.warehouse_id, r.franchise_id, r.routing_status
+     FROM dbo.commerza_orders o
+     LEFT JOIN dbo.commerza_order_routing r ON r.order_id = o.id
+     WHERE o.id = @id AND o.pmid = @pmid LIMIT 1`,
+    { id, pmid }
+  );
+  if (!order) return res.status(404).json({ status: 'false', message: 'Order not found' });
+
+  let franchiseId = order.franchise_id ? Number(order.franchise_id) : null;
+  let franchiseName = '';
+  if (!franchiseId) {
+    const wh = await db.queryOne(
+      DB,
+      `SELECT pincode FROM dbo.commerza_warehouses WHERE id = @wid OR (pmid = @pmid AND is_active = TRUE) ORDER BY is_primary DESC, id ASC LIMIT 1`,
+      { wid: Number(order.warehouse_id || 0), pmid }
+    );
+    const pin = String(wh?.pincode || '').trim();
+    if (/^\d{6}$/.test(pin)) {
+      const fr = await db.queryOne(
+        DB,
+        `SELECT DISTINCT f.id, f.name
+         FROM dbo.commerza_franchises f
+         LEFT JOIN dbo.commerza_franchise_pincodes fp ON fp.franchise_id = f.id AND fp.is_active = TRUE AND fp.pincode = @pin
+         WHERE UPPER(f.status) = 'ACTIVE' AND LOWER(COALESCE(f.approval_status, 'approved')) = 'approved'
+           AND (f.pincode = @pin OR fp.pincode = @pin)
+         ORDER BY f.id ASC LIMIT 1`,
+        { pin }
+      );
+      if (fr) {
+        franchiseId = Number(fr.id);
+        franchiseName = fr.name || '';
+      }
+    }
+  } else {
+    const fr = await db.queryOne(DB, 'SELECT name FROM dbo.commerza_franchises WHERE id = @id LIMIT 1', { id: franchiseId });
+    franchiseName = fr?.name || '';
+  }
+
+  if (!franchiseId) {
+    return res.status(400).json({ status: 'false', message: 'No active Town Franchise found for your store pincode. Use Send to Zzoon Rider App instead.' });
+  }
+
+  await db.tx(DB, async (t) => {
+    await t.exec(
+      `UPDATE dbo.commerza_order_routing
+       SET routing_mode = 'town_franchise',
+           franchise_id = @fid,
+           routing_status = 'awaiting_franchise_approval',
+           updated_at = NOW()
+       WHERE order_id = @orderId`,
+      { orderId: id, fid: franchiseId }
+    );
+    await t.exec(
+      `INSERT INTO dbo.commerza_order_routing_events (order_id, actor_type, actor_id, action, from_status, to_status, reason)
+       VALUES (@orderId, 'partner', @pmid, 'passed_to_franchise', @fromSt, 'awaiting_franchise_approval', 'Partner passed order to Town Franchise for delivery')`,
+      { orderId: id, pmid, fromSt: String(order.routing_status || 'sent_to_shop') }
+    );
+  });
+
+  res.json({
+    status: 'true',
+    message: `Order #${order.order_number} passed to ${franchiseName || 'Town Franchise'} for delivery.`,
+    franchiseId,
+    franchiseName,
+  });
+}));
+
 // Eligible riders grouped by tier for manual assignment by the partner (Own -> Franchise -> Part-time/Nearby)
 router.get('/api/partner/orders/:id/eligible-riders', ...guard, asyncHandler(async (req, res) => {
   await ensureDispatchSchema();

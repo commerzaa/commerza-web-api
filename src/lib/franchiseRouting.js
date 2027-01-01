@@ -90,18 +90,11 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
   const invalidWarehouse = !validWarehousePin;
   const franchise = matches.length === 1 ? matches[0] : null;
   const quickOrder = String(storeQuote.deliveryMethod || orderRow.delivery_method || '').toLowerCase() === 'local';
-  // Local delivery (within 5 km by road) bypasses Town Franchise approval and goes directly to the partner shop.
-  // We still store franchiseId (when uniquely matched) so Tier 2 rider dispatch can notify that franchise's riders after 5 minutes.
-  const requiresAdminReview = !quickOrder && (conflict || invalidWarehouse);
-  const routingMode = quickOrder
-    ? 'direct_to_shop'
-    : (requiresAdminReview ? 'admin_review' : (franchise ? 'town_franchise' : 'direct_to_shop'));
-  const routingStatus = quickOrder
-    ? 'sent_to_shop'
-    : (requiresAdminReview ? 'franchise_escalated' : (franchise ? 'awaiting_franchise_approval' : 'sent_to_shop'));
-  const franchiseSlaMinutes = quickOrder ? 5 : 15;
+  // All orders (local, shiprocket, pickup) go directly to the partner shop first without waiting for franchise approval.
+  // We still store franchiseId (when uniquely matched) passively for optional Tier 2 rider fallback and reporting.
+  const routingMode = 'direct_to_shop';
+  const routingStatus = 'sent_to_shop';
   const shopSlaMinutes = quickOrder ? 5 : 10;
-  const franchiseDueAt = new Date(Date.now() + franchiseSlaMinutes * 60 * 1000);
   const shopDueAt = new Date(Date.now() + shopSlaMinutes * 60 * 1000);
   const snapshot = {
     id: warehouse.id,
@@ -156,11 +149,9 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
     }
   );
 
-  const sentToShopAt = routingStatus === 'sent_to_shop' ? new Date() : null;
-  const slaDueAt = routingStatus === 'awaiting_franchise_approval'
-    ? franchiseDueAt
-    : (routingStatus === 'sent_to_shop' ? shopDueAt : null);
-  const escalatedAt = routingStatus === 'franchise_escalated' ? new Date() : null;
+  const sentToShopAt = new Date();
+  const slaDueAt = shopDueAt;
+  const escalatedAt = null;
 
   await exec(
     `INSERT INTO dbo.commerza_order_routing (
@@ -190,16 +181,10 @@ async function routeOrderToTerritoryFranchise(orderRow, storeQuote, transaction)
      )`,
     {
       orderId: Number(orderRow.id),
-      action: quickOrder
-        ? 'local_direct_to_shop'
-        : (invalidWarehouse ? 'warehouse_pincode_missing' : (conflict ? 'territory_conflict' : (franchise ? 'routed_to_franchise' : 'routed_direct_to_shop'))),
+      action: 'routed_direct_to_shop',
       status: routingStatus,
-      reason: quickOrder
-        ? 'Local delivery (within 5 km by road) skips franchise approval and is sent directly to the partner shop'
-        : (invalidWarehouse
-          ? 'The selected warehouse does not have a valid six-digit pincode'
-          : (conflict ? 'More than one active franchise covers the warehouse pincode' : '')),
-      metadata: JSON.stringify({ warehouseId: warehouse.id, warehousePincode: warehousePin }),
+      reason: 'Order sent directly to the partner shop for acceptance and Local/Shiprocket dispatch',
+      metadata: JSON.stringify({ warehouseId: warehouse.id, warehousePincode: warehousePin, deliveryMethod: orderRow.delivery_method || storeQuote.deliveryMethod || '' }),
     }
   );
 
