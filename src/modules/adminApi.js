@@ -3359,7 +3359,13 @@ router.get('/api/admin/member-kyc', ...guard, asyncHandler(async (req, res) => {
        mm.kycstatus = true
        OR COALESCE(mm.panno, '') <> ''
        OR COALESCE(mm.kycidnumber, '') <> ''
-       OR k.regno IS NOT NULL
+       OR COALESCE(k.allstatus, 0) > 0
+       OR COALESCE(k.panstatus, 0) > 0
+       OR COALESCE(k.bankstatus, 0) > 0
+       OR COALESCE(k.idfruntimgstatus, 0) > 0
+       OR COALESCE(k.photostatus, 0) > 0
+       OR COALESCE(k.pcidno, '') <> ''
+       OR COALESCE(k.accountno, '') <> ''
      )
      ORDER BY mm.regno DESC`
   );
