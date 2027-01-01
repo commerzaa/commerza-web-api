@@ -6902,16 +6902,20 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
     ? String(b.riderScope)
     : 'partner';
   const franchiseId = userType === 'delivery_boy' && b.franchiseId ? parseInt(b.franchiseId, 10) || null : null;
+  const riderPincode = userType === 'delivery_boy' ? String(b.pincode || '').trim() : '';
   try {
     const row = await db.queryOne(
       DB,
       `INSERT INTO commerza_partner_staff AS u (
          pmid, user_type, role, full_name, email, phone, password,
-         vehicle_type, vehicle_number, license_number, rider_scope, franchise_id,
+         vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, pincode,
          created_by_plid, created_by_name, updated_by_plid, updated_by_name
        ) VALUES (
          @pmid, @userType, @role, @name, @email, @phone, @pw,
          @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId,
+         CASE WHEN @userType = 'delivery_boy'
+           THEN COALESCE(NULLIF(@riderPincode, ''), (SELECT COALESCE(pincode, '') FROM portal_master WHERE pmid = @pmid LIMIT 1), '')
+           ELSE '' END,
          @actorId, @actorName, @actorId, @actorName
        )
        RETURNING ${TEAM_COLUMNS}`,
@@ -6928,6 +6932,7 @@ router.post('/api/partner/users', ...guard, requireTeamManager, asyncHandler(asy
         licenseNumber: userType === 'delivery_boy' ? input.licenseNumber : '',
         riderScope,
         franchiseId,
+        riderPincode,
         actorId: Number(req.user.plid || 0),
         actorName: actorName(req),
       }
