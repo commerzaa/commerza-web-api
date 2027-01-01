@@ -7,8 +7,8 @@ const { emitShopOrderEvent } = require('./shopEvents');
 const DB = 'shopping';
 const DEFAULT_RADIUS_KM = 5.0;
 const FALLBACK_NETWORK_RADIUS_KM = 10.0;
-const TIER_ESCALATION_MINUTES = 5;
-const ESCALATION_POLL_MS = 30 * 1000;
+const PART_TIME_ESCALATION_SECONDS = 60;
+const ESCALATION_POLL_MS = 10 * 1000;
 
 let dispatchSchemaEnsured = false;
 async function ensureDispatchSchema() {
@@ -60,6 +60,8 @@ async function ensureDispatchSchema() {
        body TEXT NOT NULL DEFAULT '',
        distance_km NUMERIC(8,2) NOT NULL DEFAULT 0,
        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+       declined_at TIMESTAMP,
+       decline_reason VARCHAR(300) NOT NULL DEFAULT '',
        created_at TIMESTAMP NOT NULL DEFAULT NOW()
      );
 
@@ -74,6 +76,8 @@ async function ensureDispatchSchema() {
        ADD COLUMN IF NOT EXISTS body TEXT NOT NULL DEFAULT '',
        ADD COLUMN IF NOT EXISTS distance_km NUMERIC(8,2) NOT NULL DEFAULT 0,
        ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE,
+       ADD COLUMN IF NOT EXISTS declined_at TIMESTAMP,
+       ADD COLUMN IF NOT EXISTS decline_reason VARCHAR(300) NOT NULL DEFAULT '',
        ADD COLUMN IF NOT EXISTS created_at TIMESTAMP NOT NULL DEFAULT NOW();
 
      CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_notif_uid_order_id
@@ -342,18 +346,25 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
     return false;
   };
 
-  // All active riders in the selected pincode (partner + franchise + pincode-matched riders simultaneously)
-  const pincodeRiders = allRiders.filter(riderMatchesPickupPincode);
+  // Phase 1 (T+0): Active shop (partner) riders + active franchise riders in the selected pincode
+  const primaryPincodeRiders = allRiders.filter((r) => {
+    const scope = String(r.rider_scope || 'partner').toLowerCase();
+    if (scope !== 'partner' && scope !== 'franchise') return false;
+    return riderMatchesPickupPincode(r);
+  });
 
-  // Wider network fallback candidates (only used if order remains unpicked after TIER_ESCALATION_MINUTES)
-  const networkFallbackRiders = allRiders.filter((r) => {
-    if (pincodeRiders.some((p) => p.id === r.id)) return false;
+  // Phase 2 (1 min timeout or all shop+franchise riders declined): Active part-time riders in the pincode
+  const partTimePincodeRiders = allRiders.filter((r) => {
+    if (primaryPincodeRiders.some((p) => p.id === r.id)) return false;
     const scope = String(r.rider_scope || '').toLowerCase();
     if (scope !== 'part_time' && scope !== 'network') return false;
+    if (siblingPincodes.length > 0) {
+      return riderMatchesPickupPincode(r);
+    }
     if (pickupLat != null && pickupLng != null && r.current_latitude != null && r.current_longitude != null) {
       return haversineKm(Number(r.current_latitude), Number(r.current_longitude), pickupLat, pickupLng) <= Math.max(radiusKm, 15);
     }
-    return pickupPincode ? getRiderEffectivePincodes(r).includes(pickupPincode) : false;
+    return false;
   });
 
   let chosenTier = 2;
@@ -361,15 +372,24 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
 
   if (targetTier === 3) {
     chosenTier = 3;
-    if (networkFallbackRiders.length > 0) {
-      notified = await insertRiderNotifications(networkFallbackRiders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
+    if (partTimePincodeRiders.length > 0) {
+      notified = await insertRiderNotifications(
+        partTimePincodeRiders,
+        primaryOrder,
+        siblings,
+        3,
+        pickupPincode ? `Part-Time Rider • ${pickupPincode}` : 'Part-Time Rider',
+        pickupLat,
+        pickupLng
+      );
     }
   } else {
-    // Immediate simultaneous dispatch to ALL active partner & franchise riders in the pincode
+    // Immediate simultaneous dispatch ONLY to active shop & franchise riders in the pincode.
+    // Part-time riders are notified after 1 minute (or immediately if all notified riders decline).
     chosenTier = 2;
-    if (pincodeRiders.length > 0) {
+    if (primaryPincodeRiders.length > 0) {
       notified = await insertRiderNotifications(
-        pincodeRiders,
+        primaryPincodeRiders,
         primaryOrder,
         siblings,
         2,
@@ -377,9 +397,6 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
         pickupLat,
         pickupLng
       );
-    } else if (networkFallbackRiders.length > 0) {
-      chosenTier = 3;
-      notified = await insertRiderNotifications(networkFallbackRiders, primaryOrder, siblings, 3, 'Part-Time Rider', pickupLat, pickupLng);
     }
   }
 
@@ -416,6 +433,138 @@ async function startOrEscalateLocalDispatch(orderOrParentNo, { targetTier = null
 }
 
 /**
+ * Record a rider's decline on an unassigned local order.
+ * If all notified shop & franchise riders (dispatch_tier <= 2) have declined,
+ * immediately escalate to active part-time riders in the selected pincode.
+ */
+async function recordRiderDeclineAndMaybeEscalate(orderId, riderUid, reason = '') {
+  await ensureDispatchSchema();
+  const id = parseInt(orderId, 10);
+  const uid = parseInt(riderUid, 10);
+  if (!Number.isInteger(id) || !Number.isInteger(uid)) {
+    return { ok: false, reason: 'invalid_ids' };
+  }
+
+  const order = await db.queryOne(
+    DB,
+    `SELECT o.id, o.pmid, o.order_number, COALESCE(NULLIF(o.parent_order_number, ''), o.order_number) AS parent_order_number,
+            o.order_source, o.delivery_fee, o.fulfillment_status, o.assigned_delivery_user_id, o.dispatch_tier
+     FROM dbo.commerza_orders o
+     WHERE o.id = @id
+     LIMIT 1`,
+    { id }
+  );
+  if (!order) return { ok: false, reason: 'not_found' };
+  if (order.assigned_delivery_user_id != null) {
+    return { ok: false, alreadyAssigned: true };
+  }
+
+  const parentNo = String(order.parent_order_number || order.order_number || `CMZ-${id}`);
+  const cleanReason = String(reason || '').trim().slice(0, 300);
+
+  await db.exec(
+    DB,
+    `INSERT INTO dbo.commerza_delivery_notifications
+       (uid, order_id, order_number, parent_order_number, pmid, order_source, dispatch_tier, title, body, distance_km, is_read, declined_at, decline_reason)
+     VALUES
+       (@uid, @orderId, @orderNumber, @parentNo, @pmid, @orderSource, @tier, @title, @body, 0, TRUE, NOW(), @reason)
+     ON CONFLICT (uid, order_id) DO UPDATE
+       SET declined_at = NOW(),
+           is_read = TRUE,
+           decline_reason = CASE WHEN COALESCE(EXCLUDED.decline_reason, '') <> '' THEN EXCLUDED.decline_reason ELSE dbo.commerza_delivery_notifications.decline_reason END`,
+    {
+      uid,
+      orderId: Number(order.id),
+      orderNumber: String(order.order_number || `CMZ-${order.id}`),
+      parentNo,
+      pmid: Number(order.pmid || 1),
+      orderSource: String(order.order_source || 'customer'),
+      tier: Number(order.dispatch_tier || 2),
+      title: `Order #${parentNo}`,
+      body: 'Declined by rider',
+      reason: cleanReason,
+    }
+  );
+
+  // Also mark any sibling notification rows matching parentNo as declined for this rider
+  await db.exec(
+    DB,
+    `UPDATE dbo.commerza_delivery_notifications
+     SET declined_at = NOW(), is_read = TRUE
+     WHERE uid = @uid AND parent_order_number = @parentNo AND declined_at IS NULL`,
+    { uid, parentNo }
+  );
+
+  let escalatedToPartTime = false;
+  let notifiedPartTimeCount = 0;
+
+  if (Number(order.dispatch_tier || 0) <= 2 && ['accepted', 'preparing'].includes(String(order.fulfillment_status || '').toLowerCase())) {
+    const counts = await db.queryOne(
+      DB,
+      `SELECT
+         COUNT(*)::int AS total_notified,
+         COUNT(*) FILTER (WHERE declined_at IS NULL)::int AS pending_count
+       FROM dbo.commerza_delivery_notifications
+       WHERE (order_id = @id OR parent_order_number = @parentNo)
+         AND dispatch_tier <= 2`,
+      { id: Number(order.id), parentNo }
+    );
+    const totalNotified = Number(counts?.total_notified || 0);
+    const pendingCount = Number(counts?.pending_count || 0);
+    if (totalNotified > 0 && pendingCount === 0) {
+      const esc = await startOrEscalateLocalDispatch(parentNo, { targetTier: 3 });
+      escalatedToPartTime = Boolean(esc?.dispatched);
+      notifiedPartTimeCount = Array.isArray(esc?.notified) ? esc.notified.length : 0;
+    }
+  }
+
+  return { ok: true, escalatedToPartTime, notifiedPartTimeCount };
+}
+
+/**
+ * Notify a directly assigned shop rider when partner clicks "Accept with Rider".
+ */
+async function notifyAssignedShopRider(order, rider) {
+  if (!order?.id || !rider?.id) return;
+  await ensureDispatchSchema();
+  const parentNo = parentKeyOf(order);
+  const title = `Assigned Order #${parentNo}`;
+  const body = `Shop assigned Order #${parentNo} to you. Head to the store for pickup!`;
+  await db.queryOne(
+    DB,
+    `INSERT INTO dbo.commerza_delivery_notifications
+       (uid, order_id, order_number, parent_order_number, pmid, order_source, dispatch_tier, title, body, distance_km, is_read)
+     VALUES
+       (@uid, @orderId, @orderNumber, @parentNo, @pmid, @orderSource, 1, @title, @body, 0, FALSE)
+     ON CONFLICT (uid, order_id) DO UPDATE
+       SET title = EXCLUDED.title, body = EXCLUDED.body, is_read = FALSE`,
+    {
+      uid: Number(rider.id),
+      orderId: Number(order.id),
+      orderNumber: String(order.order_number || `CMZ-${order.id}`),
+      parentNo,
+      pmid: Number(order.pmid || 1),
+      orderSource: String(order.order_source || 'customer'),
+      title,
+      body,
+    }
+  ).catch(() => {});
+
+  fcmPush.notifyRiderIds(
+    [Number(rider.id)],
+    title,
+    body,
+    {
+      type: 'new_local_order',
+      orderId: order.id,
+      orderNumber: parentNo,
+      parentOrderNumber: parentNo,
+      assignedDirect: 'true',
+    }
+  ).catch(() => {});
+}
+
+/**
  * Backward-compatible helper used by partnerApi.js and manual creation endpoints.
  */
 async function notifyNearbyDeliveryBoys(order, opts = {}) {
@@ -424,42 +573,26 @@ async function notifyNearbyDeliveryBoys(order, opts = {}) {
 }
 
 /**
- * Periodic escalation worker (every 30s):
- *   - Tier 1 -> Tier 2 (Franchise riders) after 5 minutes with no rider accepted
- *   - Tier 2 -> Tier 3 (Part-time / network riders) after 5 more minutes with no rider accepted
+ * Periodic escalation worker (every 10s):
+ *   - After 1 minute (60s) with no shop/franchise rider accepting, notify active part-time riders in the pincode.
  */
 function startDispatchEscalationJob() {
   const tick = async () => {
     try {
       await ensureDispatchSchema();
-      const dueTier2 = await db.query(
+      const duePartTime = await db.query(
         DB,
         `SELECT DISTINCT COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number
          FROM dbo.commerza_orders
          WHERE lower(COALESCE(delivery_method, '')) = 'local'
            AND assigned_delivery_user_id IS NULL
            AND lower(COALESCE(fulfillment_status, '')) IN ('accepted', 'preparing')
-           AND dispatch_tier = 1
+           AND dispatch_tier IN (1, 2)
            AND dispatch_started_at IS NOT NULL
-           AND dispatch_started_at <= NOW() - (@mins::int * INTERVAL '1 minute')`,
-        { mins: TIER_ESCALATION_MINUTES }
+           AND dispatch_started_at <= NOW() - (@secs::int * INTERVAL '1 second')`,
+        { secs: PART_TIME_ESCALATION_SECONDS }
       );
-      for (const row of dueTier2) {
-        await startOrEscalateLocalDispatch(row.parent_order_number, { targetTier: 2 }).catch(() => {});
-      }
-
-      const dueTier3 = await db.query(
-        DB,
-        `SELECT DISTINCT COALESCE(NULLIF(parent_order_number, ''), order_number) AS parent_order_number
-         FROM dbo.commerza_orders
-         WHERE lower(COALESCE(delivery_method, '')) = 'local'
-           AND assigned_delivery_user_id IS NULL
-           AND lower(COALESCE(fulfillment_status, '')) IN ('accepted', 'preparing')
-           AND dispatch_tier = 2
-           AND COALESCE(dispatch_tier_updated_at, dispatch_started_at) <= NOW() - (@mins::int * INTERVAL '1 minute')`,
-        { mins: TIER_ESCALATION_MINUTES }
-      );
-      for (const row of dueTier3) {
+      for (const row of duePartTime) {
         await startOrEscalateLocalDispatch(row.parent_order_number, { targetTier: 3 }).catch(() => {});
       }
     } catch (e) {
@@ -475,7 +608,7 @@ function startDispatchEscalationJob() {
 module.exports = {
   DEFAULT_RADIUS_KM,
   FALLBACK_NETWORK_RADIUS_KM,
-  TIER_ESCALATION_MINUTES,
+  PART_TIME_ESCALATION_SECONDS,
   HAVERSINE_SQL,
   ensureDispatchSchema,
   haversineKm,
@@ -483,6 +616,8 @@ module.exports = {
   getRiderEffectivePincodes,
   checkParentReadyForDispatch,
   startOrEscalateLocalDispatch,
+  recordRiderDeclineAndMaybeEscalate,
+  notifyAssignedShopRider,
   notifyNearbyDeliveryBoys,
   startDispatchEscalationJob,
 };
