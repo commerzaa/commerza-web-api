@@ -648,13 +648,13 @@ router.post('/api/member/AffiliateShare/Products', auth, asyncHandler(async (req
        JOIN dbo.portal_master pm ON pm.pmid = mp.companyid
        LEFT JOIN dbo.commerza_product_meta meta ON meta.sprid = sp.sprid
        LEFT JOIN LATERAL (
-         SELECT abpid, bonus_type, bonus_value, redeem_after_days, member_share_percent
+         SELECT abpid, bonus_type, bonus_value, redeem_after_days, member_share_percent, updated_on
          FROM dbo.affiliate_bonus_on_product a
          WHERE a.sprid = sp.sprid AND UPPER(TRIM(COALESCE(a.status, ''))) = 'A' AND COALESCE(a.is_active, false) = true AND (a.starts_on IS NULL OR a.starts_on <= NOW()) AND (a.expires_on IS NULL OR a.expires_on > NOW())
          ORDER BY a.abpid DESC LIMIT 1
        ) ab ON TRUE
       WHERE ${where.join(' AND ')}
-      ORDER BY COALESCE(ab.bonus_value, meta.cashback_points, 0) DESC, sp.sprid DESC
+      ORDER BY ab.updated_on DESC NULLS LAST, ab.abpid DESC NULLS LAST, COALESCE(ab.bonus_value, meta.cashback_points, 0) DESC, sp.sprid DESC
       LIMIT @limit OFFSET @offset`,
     params
   );
@@ -700,63 +700,113 @@ router.post('/api/member/AffiliateShare/ShareReport', auth, asyncHandler(async (
     params.like = `%${search}%`;
   }
 
-  const [rows, clickRows] = await Promise.all([
+  const [rows, clickRows, clickStats] = await Promise.all([
     query(
       'shopping',
       `SELECT sp.id, sp.order_id, sp.sprid, sp.product_title, sp.quantity, sp.points_per_unit, sp.points,
               sp.status, sp.created_at, sp.credited_at,
+              COALESCE(o.order_number, '') AS order_number,
+              COALESCE(o.fulfillment_status, '') AS fulfillment_status,
+              COALESCE(h.status, '') AS hold_status,
+              h.release_at,
               COALESCE(NULLIF(cl.fname, ''), cl.loginid, '') AS buyer_name
          FROM dbo.commerza_share_points sp
+         LEFT JOIN dbo.commerza_orders o ON o.id = sp.order_id
+         LEFT JOIN dbo.commerza_order_cp_holds h ON h.share_point_id = sp.id
          LEFT JOIN dbo.tbl_customerlogin cl ON cl.clid = sp.buyer_clid
         WHERE ${where.join(' AND ')}
         ORDER BY sp.id DESC
         LIMIT 200`,
       params
     ),
-    statusFilter ? Promise.resolve([]) : query(
+    (statusFilter === '1' || statusFilter === '3' || statusFilter === '4') ? Promise.resolve([]) : query(
       'shopping',
       `SELECT c.id, c.sprid, c.visitor_name, c.clicked_at,
-              COALESCE(mp.producttitle, 'Product') AS product_title
+              COALESCE(mp.producttitle, 'Product') AS product_title,
+              ROW_NUMBER() OVER (
+                PARTITION BY c.sprid, COALESCE(NULLIF(c.visitor_clid::text, ''), NULLIF(c.visitor_key, ''), NULLIF(c.ip_address, ''), c.id::text)
+                ORDER BY c.id ASC
+              )::int AS visit_no
          FROM dbo.commerza_share_clicks c
          LEFT JOIN dbo.ims_subproduct sp ON sp.sprid = c.sprid
          LEFT JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
         WHERE c.sharer_regno = @regno
           ${search ? "AND (lower(COALESCE(mp.producttitle, '')) LIKE @like OR lower(COALESCE(c.visitor_name, '')) LIKE @like)" : ''}
         ORDER BY c.id DESC
-        LIMIT 100`,
+        LIMIT 200`,
       params
+    ),
+    query(
+      'shopping',
+      `SELECT COUNT(*)::int AS total_visits,
+              COUNT(DISTINCT COALESCE(NULLIF(visitor_clid::text, ''), NULLIF(visitor_key, ''), NULLIF(ip_address, ''), id::text))::int AS unique_visitors
+         FROM dbo.commerza_share_clicks
+        WHERE sharer_regno = @regno`,
+      { regno }
     ),
   ]);
 
-  const orderData = rows.map((r) => ({
-    PRODUCTTITLE: `${r.product_title} (${r.quantity} × ₹${Number(r.points_per_unit || 0)})`,
-    LINK: sharePointsLib.productShareUrl(Number(r.sprid), memberCode),
-    SHARE_TO_NAME: r.buyer_name || `Order #${r.order_id}`,
-    CREATED_ON: r.created_at,
-    LAST_UPDATED_ON: r.credited_at || r.created_at,
-    COMPLETE_FLAG: r.status === 'credited' ? 3 : 1,
-    REMARK: r.status === 'reversed' ? 'Order cancelled' : r.status === 'credited' ? 'Credited to wallet' : 'Pending delivery',
-    READY_FOR_REDEEM_ON: r.status === 'credited' ? 'Credited' : r.status === 'reversed' ? 'Reversed' : 'On delivery',
-    USER_RECEIVE_AMT: Number(r.points || 0),
-  }));
+  const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+  const orderData = rows.map((r) => {
+    const gross = Number(r.points || 0);
+    const net = round2(gross * 0.9025);
+    const tax = round2(gross - net);
+    const isReversed = r.status === 'reversed' || r.fulfillment_status === 'cancelled';
+    const isCredited = !isReversed && r.status === 'credited';
+    const releaseStr = r.release_at ? new Date(r.release_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
+    return {
+      PRODUCTTITLE: `${r.product_title} (${r.order_number || `#${r.order_id}`} · ${r.quantity} × ₹${Number(r.points_per_unit || 0)})`,
+      LINK: sharePointsLib.productShareUrl(Number(r.sprid), memberCode),
+      SHARE_TO_NAME: r.buyer_name || `Order #${r.order_id}`,
+      CREATED_ON: r.created_at,
+      LAST_UPDATED_ON: r.credited_at || r.created_at,
+      COMPLETE_FLAG: isCredited ? 3 : isReversed ? 4 : 1,
+      STATUS_KEY: isCredited ? 'credited' : isReversed ? 'reversed' : 'pending',
+      REMARK: isReversed ? 'Order cancelled / returned' : isCredited ? 'Credited to wallet' : 'Pending delivery / hold',
+      READY_FOR_REDEEM_ON: isCredited ? 'Credited' : isReversed ? 'Reversed' : (releaseStr ? `Hold until ${releaseStr}` : 'On delivery'),
+      USER_RECEIVE_AMT: gross,
+      NET_AMT: net,
+      TAX_AMT: tax,
+      QTY: Number(r.quantity || 1),
+    };
+  });
 
   const clickData = clickRows.map((c) => ({
     PRODUCTTITLE: c.product_title || `Product #${c.sprid}`,
     LINK: sharePointsLib.productShareUrl(Number(c.sprid), memberCode),
-    SHARE_TO_NAME: c.visitor_name || 'Visitor',
+    SHARE_TO_NAME: (c.visitor_name && c.visitor_name !== 'Visitor') ? c.visitor_name : 'Unknown Visit',
     CREATED_ON: c.clicked_at,
     LAST_UPDATED_ON: c.clicked_at,
     COMPLETE_FLAG: 0,
-    REMARK: 'Link clicked / visited',
-    READY_FOR_REDEEM_ON: 'Visited',
+    STATUS_KEY: 'visited',
+    VISIT_NO: Number(c.visit_no || 1),
+    REMARK: Number(c.visit_no || 1) > 1 ? `Repeat visit (#${c.visit_no})` : 'Link clicked / visited',
+    READY_FOR_REDEEM_ON: `Visit #${c.visit_no || 1}`,
     USER_RECEIVE_AMT: 0,
+    NET_AMT: 0,
+    TAX_AMT: 0,
+    QTY: 0,
   }));
 
   const data = [...orderData, ...clickData].sort(
     (a, b) => new Date(b.CREATED_ON || 0).getTime() - new Date(a.CREATED_ON || 0).getTime()
   );
 
-  res.json([{ status: 'true', message: 'success', data }]);
+  const activeOrders = orderData.filter((o) => o.STATUS_KEY !== 'reversed');
+  const pendingGross = round2(activeOrders.filter((o) => o.STATUS_KEY === 'pending').reduce((s, o) => s + o.USER_RECEIVE_AMT, 0));
+  const creditedNet = round2(activeOrders.filter((o) => o.STATUS_KEY === 'credited').reduce((s, o) => s + o.NET_AMT, 0));
+  const taxDeducted = round2(activeOrders.filter((o) => o.STATUS_KEY === 'credited').reduce((s, o) => s + o.TAX_AMT, 0));
+  const totalVisits = Number(clickStats?.[0]?.total_visits || 0);
+  const uniqueVisitors = Number(clickStats?.[0]?.unique_visitors || 0);
+  const totalOrders = activeOrders.length;
+  const totalQty = activeOrders.reduce((s, o) => s + Number(o.QTY || 0), 0);
+
+  res.json([{
+    status: 'true',
+    message: 'success',
+    summary: { total_visits: totalVisits, unique_visitors: uniqueVisitors, total_orders: totalOrders, total_qty: totalQty, pending_gross: pendingGross, credited_net: creditedNet, tax_deducted: taxDeducted },
+    data,
+  }]);
 }));
 
 module.exports = router;

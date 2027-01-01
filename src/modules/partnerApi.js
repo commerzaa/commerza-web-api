@@ -4644,7 +4644,13 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
             COALESCE(ab.submitted_by_login, '') AS submitted_by_login,
             COALESCE(ab.submitted_by_role, '') AS submitted_by_role,
             COALESCE(ab.remark, '') AS remark,
-            ab.created_on, ab.updated_on
+            ab.created_on, ab.updated_on,
+            COALESCE(clk.clicks_count, 0) AS clicks_count,
+            COALESCE(shp.shared_orders, 0) AS shared_orders,
+            COALESCE(shp.sold_qty, 0) AS sold_qty,
+            COALESCE(shp.total_offered, 0) AS total_offered,
+            COALESCE(shp.pending_cp, 0) AS pending_cp,
+            COALESCE(shp.credited_cp, 0) AS credited_cp
        FROM dbo.ims_subproduct sp
        JOIN dbo.ims_masterproduct mp ON mp.mprid = sp.mprid
        LEFT JOIN dbo.product_category pc ON pc.catid = mp.catid
@@ -4653,6 +4659,20 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
          WHERE a.sprid = sp.sprid
          ORDER BY a.abpid DESC LIMIT 1
        ) ab ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*)::int AS clicks_count
+         FROM dbo.commerza_share_clicks c
+         WHERE c.sprid = sp.sprid
+       ) clk ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT COUNT(*)::int AS shared_orders,
+                COALESCE(SUM(p.quantity), 0)::int AS sold_qty,
+                COALESCE(SUM(p.seller_offered_amount), 0)::float AS total_offered,
+                COALESCE(SUM(p.seller_offered_amount) FILTER (WHERE p.status = 'pending'), 0)::float AS pending_cp,
+                COALESCE(SUM(p.seller_offered_amount) FILTER (WHERE p.status = 'credited'), 0)::float AS credited_cp
+         FROM dbo.commerza_share_points p
+         WHERE p.sprid = sp.sprid AND p.status <> 'reversed'
+       ) shp ON TRUE
       WHERE ${where.join(' AND ')}
       ORDER BY ab.updated_on DESC NULLS LAST, sp.sprid DESC
       LIMIT 300`,
@@ -4694,6 +4714,12 @@ router.get('/api/partner/affiliate-bonus', ...guard, asyncHandler(async (req, re
       remark: isExpired ? 'Affiliate offer expired' : (r.remark || ''),
       createdOn: r.created_on || null,
       updatedOn: r.updated_on || null,
+      clicksCount: Number(r.clicks_count || 0),
+      sharedOrders: Number(r.shared_orders || 0),
+      soldQty: Number(r.sold_qty || 0),
+      totalOffered: Number(r.total_offered || 0),
+      pendingCp: Number(r.pending_cp || 0),
+      creditedCp: Number(r.credited_cp || 0),
     };
   });
 

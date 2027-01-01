@@ -346,9 +346,13 @@ async function _runEnsureCommerzaSchema() {
       sharer_pmid BIGINT,
       visitor_clid BIGINT,
       visitor_name VARCHAR(150) NOT NULL DEFAULT '',
+      visitor_key VARCHAR(80) NOT NULL DEFAULT '',
+      ip_address VARCHAR(64) NOT NULL DEFAULT '',
       sref VARCHAR(120) NOT NULL DEFAULT '',
       clicked_at TIMESTAMP NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE dbo.commerza_share_clicks ADD COLUMN IF NOT EXISTS visitor_key VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_share_clicks ADD COLUMN IF NOT EXISTS ip_address VARCHAR(64) NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS ix_commerza_share_clicks_sharer ON dbo.commerza_share_clicks (sharer_regno, clicked_at DESC);
     DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'

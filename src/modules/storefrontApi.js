@@ -1058,7 +1058,7 @@ router.get('/api/storefront/bookings', auth, requireType('customer', 'member'), 
   res.json({ status: 'true', bookings });
 }));
 
-router.post('/api/share-click', asyncHandler(async (req, res) => {
+router.post('/api/share-click', optionalAuth, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
   const { parseShareCode, revokeExpiredAffiliateBonuses } = require('../lib/sharePoints');
   await revokeExpiredAffiliateBonuses();
@@ -1079,16 +1079,31 @@ router.post('/api/share-click', asyncHandler(async (req, res) => {
   );
   if (!activeAff) return res.json({ status: 'false', expired: true });
 
+  const visitorKey = String(req.body?.visitorKey || '').trim().slice(0, 80);
+  const ipAddress = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim().slice(0, 64);
+  let clid = req.user?.clid ? Number(req.user.clid) : null;
+  let vname = 'Unknown Visit';
+  if (clid) {
+    const cust = await db.queryOne(DB, "SELECT COALESCE(NULLIF(fname,''), NULLIF(loginid,''), '') AS name FROM dbo.tbl_customerlogin WHERE clid = @clid LIMIT 1", { clid });
+    if (cust?.name) vname = cust.name;
+    else if (req.user?.fullName || req.user?.name) vname = String(req.user.fullName || req.user.name);
+    else vname = `Customer #${clid}`;
+  } else if (req.user?.plid) {
+    vname = String(req.user.fullName || req.user.userName || `Member #${req.user.plid}`);
+  }
+
   await db.exec(
     DB,
-    `INSERT INTO dbo.commerza_share_clicks (sprid, sharer_regno, sharer_pmid, visitor_clid, visitor_name, sref)
-     VALUES (@sprid, @regno, @pmid, @clid, @vname, @sref)`,
+    `INSERT INTO dbo.commerza_share_clicks (sprid, sharer_regno, sharer_pmid, visitor_clid, visitor_name, visitor_key, ip_address, sref)
+     VALUES (@sprid, @regno, @pmid, @clid, @vname, @vkey, @ip, @sref)`,
     {
       sprid,
       regno: parsed.kind === 'member' ? parsed.id : null,
       pmid: parsed.kind === 'partner' ? parsed.id : null,
-      clid: req.user?.clid ? Number(req.user.clid) : null,
-      vname: String(req.user?.fullName || req.user?.name || 'Visitor').slice(0, 150),
+      clid,
+      vname: vname.slice(0, 150),
+      vkey: visitorKey,
+      ip: ipAddress,
       sref: sref.slice(0, 120),
     }
   );
