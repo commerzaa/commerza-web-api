@@ -22,7 +22,8 @@ const PINCODE_CACHE = new Map();
 const GEO_CACHE = new Map();
 const ROUTE_CACHE = new Map();
 const CACHE_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
-const OSRM_BASE_URL = String(process.env.OSRM_BASE_URL || '').trim().replace(/\/+$/, '');
+const OSRM_BASE_URL = String(process.env.OSRM_BASE_URL || 'https://router.project-osrm.org').trim().replace(/\/+$/, '');
+const HAVERSINE_ROAD_FACTOR = Math.max(1, Number(process.env.HAVERSINE_ROAD_FACTOR ?? 1.25));
 
 const NIGHT_START_HOUR = Number(process.env.NIGHT_DELIVERY_START_HOUR ?? 21); // 9:00 PM IST
 const NIGHT_END_HOUR = Number(process.env.NIGHT_DELIVERY_END_HOUR ?? 8);     // 8:00 AM IST
@@ -285,7 +286,6 @@ async function geocodeLocation({ pincode, city, state } = {}) {
     }
   }
 
-  setCached(GEO_CACHE, cacheKey, null);
   return null;
 }
 
@@ -293,6 +293,15 @@ function toFiniteCoord(val) {
   if (val === null || val === undefined || val === '') return null;
   const n = Number(val);
   return Number.isFinite(n) ? n : null;
+}
+
+function validCoordPair(lat, lng) {
+  const la = toFiniteCoord(lat);
+  const ln = toFiniteCoord(lng);
+  if (la == null || ln == null) return null;
+  if (la < -90 || la > 90 || ln < -180 || ln > 180) return null;
+  if (la === 0 && ln === 0) return null;
+  return { latitude: la, longitude: ln };
 }
 
 async function roadDistanceKm(fromLat, fromLng, toLat, toLng) {
@@ -310,20 +319,21 @@ async function roadDistanceKm(fromLat, fromLng, toLat, toLng) {
       if (!response.ok) throw new Error(`OSRM returned HTTP ${response.status}`);
       const data = await response.json();
       const distanceKm = Number(data?.routes?.[0]?.distance) / 1000;
-      if (data?.code !== 'Ok' || !Number.isFinite(distanceKm) || distanceKm <= 0) {
+      if (data?.code !== 'Ok' || !Number.isFinite(distanceKm) || distanceKm < 0) {
         throw new Error('OSRM did not return a usable route');
       }
       const result = { distanceKm: Number(distanceKm.toFixed(2)), distanceSource: 'osrm' };
       setCached(ROUTE_CACHE, cacheKey, result);
       return result;
     } catch (error) {
-      console.warn(`[deliveryPricing] OSRM unavailable; using flagged straight-line fallback: ${error.message}`);
+      console.warn(`[deliveryPricing] OSRM unavailable; using road-adjusted fallback: ${error.message}`);
     }
   }
 
+  const straightKm = haversineKm(fromLat, fromLng, toLat, toLng);
   const result = {
-    distanceKm: haversineKm(fromLat, fromLng, toLat, toLng),
-    distanceSource: 'haversine_fallback',
+    distanceKm: Number((straightKm * HAVERSINE_ROAD_FACTOR).toFixed(2)),
+    distanceSource: 'haversine_road_estimate',
   };
   setCached(ROUTE_CACHE, cacheKey, result);
   return result;
@@ -350,13 +360,20 @@ async function calculateStoreDeliveryQuotes({
   const resolvedCity = String(city || pincodeInfo?.city || '').trim();
   const resolvedState = String(state || pincodeInfo?.state || '').trim();
 
-  let custLat = toFiniteCoord(latitude);
-  let custLng = toFiniteCoord(longitude);
+  const validatedCust = validCoordPair(latitude, longitude);
+  let custLat = validatedCust?.latitude ?? null;
+  let custLng = validatedCust?.longitude ?? null;
   if (custLat == null || custLng == null) {
     const geo = await geocodeLocation({ pincode: cleanPin, city: resolvedCity, state: resolvedState });
     if (geo) {
       custLat = geo.latitude;
       custLng = geo.longitude;
+    }
+  } else if (/^\d{6}$/.test(cleanPin)) {
+    const pinGeo = await geocodeLocation({ pincode: cleanPin, city: resolvedCity, state: resolvedState });
+    if (pinGeo && haversineKm(custLat, custLng, pinGeo.latitude, pinGeo.longitude) > 35) {
+      custLat = pinGeo.latitude;
+      custLng = pinGeo.longitude;
     }
   }
 
@@ -492,6 +509,7 @@ async function calculateStoreDeliveryQuotes({
       COALESCE(w.default_breadth_cm, ds.default_breadth_cm, 15) AS warehouse_breadth_cm,
       COALESCE(w.default_height_cm, ds.default_height_cm, 10) AS warehouse_height_cm,
               COALESCE(ds.local_delivery_enabled, TRUE) AS local_delivery_enabled,
+              COALESCE(ds.local_pincodes, '') AS local_pincodes,
               COALESCE(ds.local_radius_km, 10) AS local_radius_km,
       COALESCE(ds.local_fee, 20) AS local_fee,
       COALESCE(ds.per_km_fee, 30) AS per_km_fee,
@@ -556,8 +574,13 @@ async function calculateStoreDeliveryQuotes({
       distanceSource = distance.distanceSource;
     }
 
+    const localPincodes = String(shop?.local_pincodes || '')
+      .split(/[\s,;]+/)
+      .map((p) => p.trim())
+      .filter((p) => /^\d{6}$/.test(p));
+    const pincodeAllowed = localPincodes.length === 0 || !/^\d{6}$/.test(cleanPin) || localPincodes.includes(cleanPin);
     const withinLocalRadius = distanceKm != null && distanceKm <= localRadiusKm;
-    const localEligible = localDeliveryEnabled && withinLocalRadius;
+    const localEligible = localDeliveryEnabled && withinLocalRadius && pincodeAllowed;
     const includedDistanceKm = Number(shop?.included_distance_km ?? 2);
     const baseFee = Number(shop?.local_fee ?? 20);
     const perKmFee = Number(shop?.per_km_fee ?? 30);
@@ -782,6 +805,8 @@ async function calculateStoreDeliveryQuotes({
 module.exports = {
   lookupPincode,
   geocodeLocation,
+  roadDistanceKm,
+  validCoordPair,
   isNightDeliveryWindow,
   calculateStoreDeliveryQuotes,
 };

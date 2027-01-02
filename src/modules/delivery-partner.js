@@ -145,10 +145,10 @@ function formatOrderForApp(row) {
     .filter(Boolean)
     .join(', ');
 
-  const storedDist = Number(row.delivery_distance_km || 0);
+  const hasStoredDist = row.delivery_distance_km != null && Number.isFinite(Number(row.delivery_distance_km));
   const computedDist =
-    storedDist > 0
-      ? storedDist
+    hasStoredDist
+      ? Number(row.delivery_distance_km)
       : (row.shop_latitude != null && row.shop_longitude != null && row.customer_latitude != null && row.customer_longitude != null
           ? haversineKm(Number(row.shop_latitude), Number(row.shop_longitude), Number(row.customer_latitude), Number(row.customer_longitude))
           : 2.5);

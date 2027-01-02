@@ -5417,13 +5417,13 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   }
   const reqDeliveryMode = String(b.deliveryMethod || 'auto').trim().toLowerCase();
   if (reqDeliveryMode === 'local') {
-    const outOfLocal5Km = quote.stores.filter((s) => s.distanceKm == null || s.distanceKm > 5);
-    if (outOfLocal5Km.length > 0) {
+    const outOfLocalRange = quote.stores.filter((s) => s.distanceKm == null || s.distanceKm > Number(s.localRadiusKm || 5));
+    if (outOfLocalRange.length > 0) {
       return res.status(400).json({
         status: 'false',
         code: 'LOCAL_RANGE_EXCEEDED',
-        message: 'For local delivery, all selected stores must be within 5 km by road.',
-        stores: outOfLocal5Km.map((s) => ({ pmid: s.pmid, storeName: s.storeName, distanceKm: s.distanceKm })),
+        message: 'For local delivery, all selected stores must be within their configured local delivery road radius.',
+        stores: outOfLocalRange.map((s) => ({ pmid: s.pmid, storeName: s.storeName, distanceKm: s.distanceKm, localRadiusKm: s.localRadiusKm })),
       });
     }
   }
@@ -6285,6 +6285,15 @@ router.post('/api/partner/orders/:id/dispatch-riders', ...guard, asyncHandler(as
   if (String(order.fulfillment_status || '') === 'cancelled' || String(order.fulfillment_status || '') === 'delivered') {
     return res.status(400).json({ status: 'false', message: 'Cannot dispatch a completed or cancelled order' });
   }
+  if (order.assigned_delivery_user_id) {
+    await notifyAssignedShopRider(order, { id: Number(order.assigned_delivery_user_id) });
+    const riderLabel = String(order.assigned_delivery_name || '').trim() || `Rider #${order.assigned_delivery_user_id}`;
+    return res.json({
+      status: 'true',
+      message: `Notification sent to assigned rider (${riderLabel}) on Zzoon Rider App.`,
+      notifiedCount: 1,
+    });
+  }
   const targetTier = Number(req.body?.tier || 3);
   const dispatchInfo = await startOrEscalateLocalDispatch(order, { targetTier });
   const notifiedCount = Array.isArray(dispatchInfo?.notified) ? dispatchInfo.notified.length : 0;
@@ -6492,6 +6501,8 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
   );
   const updatedRow = updatedRows.find((r) => Number(r.id) === id) || updatedRows[0];
   if (!updatedRow) return res.status(404).json({ status: 'false', message: 'Order not found' });
+
+  await notifyAssignedShopRider({ ...beforeAssign, id, pmid }, rider);
 
   if (updatedRow.fulfillment_status === 'out_for_delivery') {
     await orderSms.sendDeliveryOtp(id);
