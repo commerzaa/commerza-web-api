@@ -1,0 +1,3183 @@
+{
+  "startedAt": "2027-01-02T03:21:18.534Z",
+  "runTag": "078534",
+  "pincode": "670101",
+  "accounts": {
+    "sellerMember": {
+      "role": "Seller",
+      "regno": 100325,
+      "username": "CG100325",
+      "email": "kerala_seller_078534@example.com",
+      "mobile": "9885341001",
+      "password": "1111",
+      "pincode": "670101",
+      "memberToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJwbGlkIjoxMDAzMjUsInVzZXJOYW1lIjoiS0wwNzg1MzQxIiwidXNlclR5cGUiOiJtZW1iZXIiLCJjbGlkIjoxMDAzMjUsImlhdCI6MTc5ODg2MDA5MCwiZXhwIjoxNzk5NDY0ODkwfQ.VGmAab1_c-V7Y-tpx-FUWwGo7Ijyl5joVftAiPsEPXU",
+      "pmid": 213,
+      "partnerLoginId": "CG100325",
+      "partnerPassword": "Seller@1111"
+    },
+    "franchiseMember": {
+      "role": "Franchise",
+      "regno": 100326,
+      "username": "CG100326",
+      "email": "kerala_franchise_078534@example.com",
+      "mobile": "9885341002",
+      "password": "1111",
+      "pincode": "670101",
+      "memberToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJwbGlkIjoxMDAzMjYsInVzZXJOYW1lIjoiS0wwNzg1MzQyIiwidXNlclR5cGUiOiJtZW1iZXIiLCJjbGlkIjoxMDAzMjYsImlhdCI6MTc5ODg2MDA5NiwiZXhwIjoxNzk5NDY0ODk2fQ.lXg794RewScLaUazYlse2VrbhVpXeAVx3_ezHEAHpv8",
+      "franchiseId": 39,
+      "franchisePhone": "9685348802",
+      "franchisePassword": "Franch@1111"
+    },
+    "customerMember": {
+      "role": "Customer",
+      "regno": 100327,
+      "username": "CG100327",
+      "email": "kerala_customer_078534@example.com",
+      "mobile": "9885341003",
+      "password": "1111",
+      "pincode": "670101",
+      "memberToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJwbGlkIjoxMDAzMjcsInVzZXJOYW1lIjoiS0wwNzg1MzQzIiwidXNlclR5cGUiOiJtZW1iZXIiLCJjbGlkIjoxMDAzMjcsImlhdCI6MTc5ODg2MDEwMSwiZXhwIjoxNzk5NDY0OTAxfQ.b7VQWeebYN-wWVCvpcd2kL256WP0qsCTOIpzbhHmJbM"
+    },
+    "sellerRider": {
+      "id": 28,
+      "name": "Kerala Rider 078534",
+      "email": "rider_078534@example.com",
+      "phone": "9785349901",
+      "password": "Rider@1111",
+      "pincode": "670101"
+    }
+  },
+  "products": [
+    {
+      "index": 1,
+      "sprid": 511,
+      "title": "Thalassery Special Item 1 (078534)",
+      "mrp": 125,
+      "price": 113
+    },
+    {
+      "index": 2,
+      "sprid": 512,
+      "title": "Thalassery Special Item 2 (078534)",
+      "mrp": 150,
+      "price": 135
+    },
+    {
+      "index": 3,
+      "sprid": 513,
+      "title": "Thalassery Special Item 3 (078534)",
+      "mrp": 175,
+      "price": 158
+    },
+    {
+      "index": 4,
+      "sprid": 514,
+      "title": "Thalassery Special Item 4 (078534)",
+      "mrp": 200,
+      "price": 180
+    },
+    {
+      "index": 5,
+      "sprid": 515,
+      "title": "Thalassery Special Item 5 (078534)",
+      "mrp": 225,
+      "price": 203
+    },
+    {
+      "index": 6,
+      "sprid": 516,
+      "title": "Thalassery Special Item 6 (078534)",
+      "mrp": 250,
+      "price": 225
+    },
+    {
+      "index": 7,
+      "sprid": 517,
+      "title": "Thalassery Special Item 7 (078534)",
+      "mrp": 275,
+      "price": 248
+    },
+    {
+      "index": 8,
+      "sprid": 518,
+      "title": "Thalassery Special Item 8 (078534)",
+      "mrp": 300,
+      "price": 270
+    },
+    {
+      "index": 9,
+      "sprid": 519,
+      "title": "Thalassery Special Item 9 (078534)",
+      "mrp": 325,
+      "price": 293
+    },
+    {
+      "index": 10,
+      "sprid": 520,
+      "title": "Thalassery Special Item 10 (078534)",
+      "mrp": 350,
+      "price": 315
+    },
+    {
+      "index": 11,
+      "sprid": 521,
+      "title": "Thalassery Special Item 11 (078534)",
+      "mrp": 375,
+      "price": 338
+    },
+    {
+      "index": 12,
+      "sprid": 522,
+      "title": "Thalassery Special Item 12 (078534)",
+      "mrp": 400,
+      "price": 360
+    },
+    {
+      "index": 13,
+      "sprid": 523,
+      "title": "Thalassery Special Item 13 (078534)",
+      "mrp": 425,
+      "price": 383
+    },
+    {
+      "index": 14,
+      "sprid": 524,
+      "title": "Thalassery Special Item 14 (078534)",
+      "mrp": 450,
+      "price": 405
+    },
+    {
+      "index": 15,
+      "sprid": 525,
+      "title": "Thalassery Special Item 15 (078534)",
+      "mrp": 475,
+      "price": 428
+    },
+    {
+      "index": 16,
+      "sprid": 526,
+      "title": "Thalassery Special Item 16 (078534)",
+      "mrp": 500,
+      "price": 450
+    },
+    {
+      "index": 17,
+      "sprid": 527,
+      "title": "Thalassery Special Item 17 (078534)",
+      "mrp": 525,
+      "price": 473
+    },
+    {
+      "index": 18,
+      "sprid": 528,
+      "title": "Thalassery Special Item 18 (078534)",
+      "mrp": 550,
+      "price": 495
+    },
+    {
+      "index": 19,
+      "sprid": 529,
+      "title": "Thalassery Special Item 19 (078534)",
+      "mrp": 575,
+      "price": 518
+    },
+    {
+      "index": 20,
+      "sprid": 530,
+      "title": "Thalassery Special Item 20 (078534)",
+      "mrp": 600,
+      "price": 540
+    }
+  ],
+  "orders": {
+    "orderA": {
+      "id": 107,
+      "orderNumber": "CMZ-001053"
+    },
+    "orderB": {
+      "id": 108,
+      "orderNumber": "CMZ-001054"
+    }
+  },
+  "steps": [
+    {
+      "step": 1,
+      "phase": "0. Admin Auth",
+      "title": "Super Admin Login",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/login",
+      "method": "POST",
+      "endpoint": "/api/admin/login",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "email": "admin@commerzaa.com",
+        "password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:25.446Z"
+    },
+    {
+      "step": 2,
+      "phase": "1. Members",
+      "title": "Register Seller Member (670101)",
+      "pageLink": "https://partners.commerzaa.com/member/visitor_signup/SignUpNow",
+      "method": "POST",
+      "endpoint": "/api/SignUpNow",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "email": "kerala_seller_078534@example.com",
+        "password": "****",
+        "username": "KL0785341",
+        "MobileNo": "9885341001",
+        "Sponser": "CG100243",
+        "Cityname": "Thalassery",
+        "FullName": "Kerala Seller 078534",
+        "Lastname": "Kerala",
+        "StateName": "Kerala",
+        "Pincode": "670101",
+        "Address": "MG Road, Thalassery, Kannur, Kerala",
+        "Country": 96
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "success",
+        "caredential": {
+          "message": "success",
+          "REGNO": "100325",
+          "username": "CG100325",
+          "password": "1111",
+          "istokensave": true
+        }
+      },
+      "timestamp": "2027-01-02T03:21:30.471Z"
+    },
+    {
+      "step": 3,
+      "phase": "1. Members",
+      "title": "Member Sign In — Seller",
+      "pageLink": "https://partners.commerzaa.com/member/login",
+      "method": "POST",
+      "endpoint": "/api/MemberSignIn",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "LoginID": "CG100325",
+        "Password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:30.944Z"
+    },
+    {
+      "step": 4,
+      "phase": "1. Members",
+      "title": "Register Franchise Member (670101)",
+      "pageLink": "https://partners.commerzaa.com/member/visitor_signup/SignUpNow",
+      "method": "POST",
+      "endpoint": "/api/SignUpNow",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "email": "kerala_franchise_078534@example.com",
+        "password": "****",
+        "username": "KL0785342",
+        "MobileNo": "9885341002",
+        "Sponser": "CG100243",
+        "Cityname": "Thalassery",
+        "FullName": "Kerala Franchise 078534",
+        "Lastname": "Kerala",
+        "StateName": "Kerala",
+        "Pincode": "670101",
+        "Address": "MG Road, Thalassery, Kannur, Kerala",
+        "Country": 96
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "success",
+        "caredential": {
+          "message": "success",
+          "REGNO": "100326",
+          "username": "CG100326",
+          "password": "1111",
+          "istokensave": true
+        }
+      },
+      "timestamp": "2027-01-02T03:21:35.831Z"
+    },
+    {
+      "step": 5,
+      "phase": "1. Members",
+      "title": "Member Sign In — Franchise",
+      "pageLink": "https://partners.commerzaa.com/member/login",
+      "method": "POST",
+      "endpoint": "/api/MemberSignIn",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "LoginID": "CG100326",
+        "Password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:36.174Z"
+    },
+    {
+      "step": 6,
+      "phase": "1. Members",
+      "title": "Register Customer Member (670101)",
+      "pageLink": "https://partners.commerzaa.com/member/visitor_signup/SignUpNow",
+      "method": "POST",
+      "endpoint": "/api/SignUpNow",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "email": "kerala_customer_078534@example.com",
+        "password": "****",
+        "username": "KL0785343",
+        "MobileNo": "9885341003",
+        "Sponser": "CG100243",
+        "Cityname": "Thalassery",
+        "FullName": "Kerala Customer 078534",
+        "Lastname": "Kerala",
+        "StateName": "Kerala",
+        "Pincode": "670101",
+        "Address": "MG Road, Thalassery, Kannur, Kerala",
+        "Country": 96
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "success",
+        "caredential": {
+          "message": "success",
+          "REGNO": "100327",
+          "username": "CG100327",
+          "password": "1111",
+          "istokensave": true
+        }
+      },
+      "timestamp": "2027-01-02T03:21:40.997Z"
+    },
+    {
+      "step": 7,
+      "phase": "1. Members",
+      "title": "Member Sign In — Customer",
+      "pageLink": "https://partners.commerzaa.com/member/login",
+      "method": "POST",
+      "endpoint": "/api/MemberSignIn",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "LoginID": "CG100327",
+        "Password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:41.300Z"
+    },
+    {
+      "step": 8,
+      "phase": "2. Seller Setup",
+      "title": "Send Partner Activation OTP",
+      "pageLink": "https://partners.commerzaa.com/member/partner-login",
+      "method": "POST",
+      "endpoint": "/api/partner/send-activation-otp",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "affiliateId": "CG100325"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Email could not be sent. Use the test OTP shown here."
+      },
+      "timestamp": "2027-01-02T03:21:41.380Z"
+    },
+    {
+      "step": 9,
+      "phase": "2. Seller Setup",
+      "title": "Verify Partner Activation OTP",
+      "pageLink": "https://partners.commerzaa.com/member/partner-login",
+      "method": "POST",
+      "endpoint": "/api/partner/verify-activation-otp",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "affiliateId": "CG100325",
+        "otp": "1234"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Email OTP verified! You can now set your Password."
+      },
+      "timestamp": "2027-01-02T03:21:41.454Z"
+    },
+    {
+      "step": 10,
+      "phase": "2. Seller Setup",
+      "title": "Fetch Partner Business Types",
+      "pageLink": "https://partners.commerzaa.com/member/partner-login",
+      "method": "GET",
+      "endpoint": "/api/partner/business-types",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:41.932Z"
+    },
+    {
+      "step": 11,
+      "phase": "2. Seller Setup",
+      "title": "Activate Partner Merchant Account",
+      "pageLink": "https://partners.commerzaa.com/member/partner-login",
+      "method": "POST",
+      "endpoint": "/api/partner/activate-merchant",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "affiliateId": "CG100325",
+        "otp": "1234",
+        "password": "****",
+        "confirmPassword": "****",
+        "businessType": "Seller",
+        "mobile": "9885341001",
+        "email": "kerala_seller_078534@example.com"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Seller shop registered! Sign in with your Affiliate ID and this partner password."
+      },
+      "timestamp": "2027-01-02T03:21:44.375Z"
+    },
+    {
+      "step": 12,
+      "phase": "2. Seller Setup",
+      "title": "Partner Shop Login",
+      "pageLink": "https://partners.commerzaa.com/login",
+      "method": "POST",
+      "endpoint": "/api/partner/login",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "loginId": "CG100325",
+        "password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:46.704Z"
+    },
+    {
+      "step": 13,
+      "phase": "2. Seller Setup",
+      "title": "List Partner Packages",
+      "pageLink": "https://partners.commerzaa.com/packages",
+      "method": "GET",
+      "endpoint": "/api/partner/packages",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:21:48.405Z"
+    },
+    {
+      "step": 14,
+      "phase": "2. Seller Setup",
+      "title": "Purchase Partner Package (Small Biz)",
+      "pageLink": "https://partners.commerzaa.com/packages",
+      "method": "POST",
+      "endpoint": "/api/partner/packages/purchase",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "packageId": 14,
+        "paymentMethod": "upi",
+        "amountPaid": 3400,
+        "transactionRef": "UTR078534PKG",
+        "notes": "E2E 670101 API test"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Package purchase submitted. Waiting for admin amount verification & approval."
+      },
+      "timestamp": "2027-01-02T03:21:48.874Z"
+    },
+    {
+      "step": 15,
+      "phase": "2. Seller Setup",
+      "title": "Admin Approves Partner Subscription",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/subscriptions",
+      "method": "PATCH",
+      "endpoint": "/api/admin/subscriptions/171/review",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "action": "approve",
+        "remark": "Approved for 670101 E2E test"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Subscription approved and shop unlocked"
+      },
+      "timestamp": "2027-01-02T03:22:05.602Z"
+    },
+    {
+      "step": 16,
+      "phase": "2. Seller Setup",
+      "title": "Update Seller Shop Profile (670101, Kerala)",
+      "pageLink": "https://partners.commerzaa.com/profile",
+      "method": "PUT",
+      "endpoint": "/api/partner/profile",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "companyName": "Thalassery Mart 078534",
+        "ownerName": "Kerala Seller 078534",
+        "phone": "9885341001",
+        "email": "kerala_seller_078534@example.com",
+        "address": "Logans Road, Thalassery, Kannur",
+        "areaName": "Thalassery",
+        "city": "Thalassery",
+        "state": "Kerala",
+        "pincode": "670101",
+        "description": "Kerala Local Store 670101"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Shop profile & location saved"
+      },
+      "timestamp": "2027-01-02T03:22:05.945Z"
+    },
+    {
+      "step": 17,
+      "phase": "2. Seller Setup",
+      "title": "Submit Seller KYC & Bank Details",
+      "pageLink": "https://partners.commerzaa.com/profile",
+      "method": "PUT",
+      "endpoint": "/api/partner/kyc",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "panno": "ABCDE8534F",
+        "dob": "1992-05-15",
+        "accountholdername": "Kerala Seller 078534",
+        "accountno": "123456789012",
+        "ifsccode": "SBIN0001234",
+        "bankname": "State Bank of India",
+        "branchname": "Thalassery",
+        "address": "Logans Road, Thalassery, Kannur",
+        "cityname": "Thalassery",
+        "statename": "Kerala",
+        "pincode": "670101"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "KYC details saved and sent for Admin approval."
+      },
+      "timestamp": "2027-01-02T03:22:06.822Z"
+    },
+    {
+      "step": 18,
+      "phase": "2. Seller Setup",
+      "title": "Admin Verifies Seller Shop",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/shops",
+      "method": "PATCH",
+      "endpoint": "/api/admin/shops/213/verify",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "action": "approve",
+        "deliveryVerified": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Shop verified"
+      },
+      "timestamp": "2027-01-02T03:22:07.002Z"
+    },
+    {
+      "step": 19,
+      "phase": "2. Seller Setup",
+      "title": "Admin Approves Seller Partner KYC",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/shops",
+      "method": "PATCH",
+      "endpoint": "/api/admin/members/213/kyc",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "action": "approve",
+        "remark": "KYC Verified via E2E"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "KYC updated (PENDING)"
+      },
+      "timestamp": "2027-01-02T03:22:07.628Z"
+    },
+    {
+      "step": 20,
+      "phase": "2. Seller Setup",
+      "title": "Admin Approves Linked Member KYC",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/member-kyc",
+      "method": "PATCH",
+      "endpoint": "/api/admin/member-kyc/100325",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "action": "approve",
+        "remark": "Member KYC Verified via E2E"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Member KYC approved. Member can now create a Partner login."
+      },
+      "timestamp": "2027-01-02T03:22:08.155Z"
+    },
+    {
+      "step": 21,
+      "phase": "2. Seller Setup",
+      "title": "Create Seller Primary Warehouse (670101)",
+      "pageLink": "https://partners.commerzaa.com/warehouses",
+      "method": "POST",
+      "endpoint": "/api/partner/warehouses",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "name": "Thalassery Hub 078534",
+        "contactPerson": "Kerala Seller 078534",
+        "contactPhone": "9885341001",
+        "address": "Logans Road, Near Bus Stand, Thalassery",
+        "landmark": "Bus Stand",
+        "city": "Thalassery",
+        "state": "Kerala",
+        "pincode": "670101",
+        "latitude": 11.7491,
+        "longitude": 75.489,
+        "isPrimary": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "warehouseId": 70
+      },
+      "timestamp": "2027-01-02T03:22:10.279Z"
+    },
+    {
+      "step": 22,
+      "phase": "2. Seller Setup",
+      "title": "Verify Seller Warehouse Location",
+      "pageLink": "https://partners.commerzaa.com/warehouses",
+      "method": "POST",
+      "endpoint": "/api/partner/warehouses/70/verify-location",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "latitude": 11.7491,
+        "longitude": 75.489
+      },
+      "responseSummary": {
+        "status": "true",
+        "warehouseId": 70
+      },
+      "timestamp": "2027-01-02T03:22:10.978Z"
+    },
+    {
+      "step": 23,
+      "phase": "2. Seller Setup",
+      "title": "Configure Local Delivery Settings (670101)",
+      "pageLink": "https://partners.commerzaa.com/delivery",
+      "method": "PUT",
+      "endpoint": "/api/partner/delivery-settings",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "localDeliveryEnabled": true,
+        "shiprocketEnabled": false,
+        "serviceablePincodes": "670101",
+        "deliveryRadiusKm": 10,
+        "baseCharge": 20,
+        "includedDistanceKm": 2,
+        "perKmCharge": 10,
+        "estimatedTime": "30-45 mins",
+        "fulfillmentRider": "Self Delivery"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Delivery settings saved"
+      },
+      "timestamp": "2027-01-02T03:22:11.676Z"
+    },
+    {
+      "step": 24,
+      "phase": "2. Seller Setup",
+      "title": "Fetch Partner Categories",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "GET",
+      "endpoint": "/api/partner/categories",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:22:11.866Z"
+    },
+    {
+      "step": 25,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 1/20 (Thalassery Special #1)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 1 (078534)",
+        "productDesc": "Fresh Kerala item #1 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 125,
+        "sellingPrice": 113,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 511,
+        "mprid": 457
+      },
+      "timestamp": "2027-01-02T03:22:13.410Z"
+    },
+    {
+      "step": 26,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 2/20 (Thalassery Special #2)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 2 (078534)",
+        "productDesc": "Fresh Kerala item #2 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 150,
+        "sellingPrice": 135,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 512,
+        "mprid": 458
+      },
+      "timestamp": "2027-01-02T03:22:15.288Z"
+    },
+    {
+      "step": 27,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 3/20 (Thalassery Special #3)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 3 (078534)",
+        "productDesc": "Fresh Kerala item #3 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 175,
+        "sellingPrice": 158,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 513,
+        "mprid": 459
+      },
+      "timestamp": "2027-01-02T03:22:17.071Z"
+    },
+    {
+      "step": 28,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 4/20 (Thalassery Special #4)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 4 (078534)",
+        "productDesc": "Fresh Kerala item #4 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 200,
+        "sellingPrice": 180,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 514,
+        "mprid": 460
+      },
+      "timestamp": "2027-01-02T03:22:18.864Z"
+    },
+    {
+      "step": 29,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 5/20 (Thalassery Special #5)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 5 (078534)",
+        "productDesc": "Fresh Kerala item #5 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 225,
+        "sellingPrice": 203,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 515,
+        "mprid": 461
+      },
+      "timestamp": "2027-01-02T03:22:20.707Z"
+    },
+    {
+      "step": 30,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 6/20 (Thalassery Special #6)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 6 (078534)",
+        "productDesc": "Fresh Kerala item #6 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 250,
+        "sellingPrice": 225,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 516,
+        "mprid": 462
+      },
+      "timestamp": "2027-01-02T03:22:22.531Z"
+    },
+    {
+      "step": 31,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 7/20 (Thalassery Special #7)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 7 (078534)",
+        "productDesc": "Fresh Kerala item #7 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 275,
+        "sellingPrice": 248,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 517,
+        "mprid": 463
+      },
+      "timestamp": "2027-01-02T03:22:24.303Z"
+    },
+    {
+      "step": 32,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 8/20 (Thalassery Special #8)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 8 (078534)",
+        "productDesc": "Fresh Kerala item #8 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 300,
+        "sellingPrice": 270,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 518,
+        "mprid": 464
+      },
+      "timestamp": "2027-01-02T03:22:26.142Z"
+    },
+    {
+      "step": 33,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 9/20 (Thalassery Special #9)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 9 (078534)",
+        "productDesc": "Fresh Kerala item #9 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 325,
+        "sellingPrice": 293,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 519,
+        "mprid": 465
+      },
+      "timestamp": "2027-01-02T03:22:27.879Z"
+    },
+    {
+      "step": 34,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 10/20 (Thalassery Special #10)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 10 (078534)",
+        "productDesc": "Fresh Kerala item #10 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 350,
+        "sellingPrice": 315,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 520,
+        "mprid": 466
+      },
+      "timestamp": "2027-01-02T03:22:29.694Z"
+    },
+    {
+      "step": 35,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 11/20 (Thalassery Special #11)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 11 (078534)",
+        "productDesc": "Fresh Kerala item #11 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 375,
+        "sellingPrice": 338,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 521,
+        "mprid": 467
+      },
+      "timestamp": "2027-01-02T03:22:31.467Z"
+    },
+    {
+      "step": 36,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 12/20 (Thalassery Special #12)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 12 (078534)",
+        "productDesc": "Fresh Kerala item #12 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 400,
+        "sellingPrice": 360,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 522,
+        "mprid": 468
+      },
+      "timestamp": "2027-01-02T03:22:33.294Z"
+    },
+    {
+      "step": 37,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 13/20 (Thalassery Special #13)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 13 (078534)",
+        "productDesc": "Fresh Kerala item #13 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 425,
+        "sellingPrice": 383,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 523,
+        "mprid": 469
+      },
+      "timestamp": "2027-01-02T03:22:35.149Z"
+    },
+    {
+      "step": 38,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 14/20 (Thalassery Special #14)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 14 (078534)",
+        "productDesc": "Fresh Kerala item #14 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 450,
+        "sellingPrice": 405,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 524,
+        "mprid": 470
+      },
+      "timestamp": "2027-01-02T03:22:36.972Z"
+    },
+    {
+      "step": 39,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 15/20 (Thalassery Special #15)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 15 (078534)",
+        "productDesc": "Fresh Kerala item #15 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 475,
+        "sellingPrice": 428,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 525,
+        "mprid": 471
+      },
+      "timestamp": "2027-01-02T03:22:38.800Z"
+    },
+    {
+      "step": 40,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 16/20 (Thalassery Special #16)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 16 (078534)",
+        "productDesc": "Fresh Kerala item #16 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 500,
+        "sellingPrice": 450,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 526,
+        "mprid": 472
+      },
+      "timestamp": "2027-01-02T03:22:40.626Z"
+    },
+    {
+      "step": 41,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 17/20 (Thalassery Special #17)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 17 (078534)",
+        "productDesc": "Fresh Kerala item #17 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 525,
+        "sellingPrice": 473,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 527,
+        "mprid": 473
+      },
+      "timestamp": "2027-01-02T03:22:42.419Z"
+    },
+    {
+      "step": 42,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 18/20 (Thalassery Special #18)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 18 (078534)",
+        "productDesc": "Fresh Kerala item #18 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 550,
+        "sellingPrice": 495,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 528,
+        "mprid": 474
+      },
+      "timestamp": "2027-01-02T03:22:44.246Z"
+    },
+    {
+      "step": 43,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 19/20 (Thalassery Special #19)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 19 (078534)",
+        "productDesc": "Fresh Kerala item #19 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 575,
+        "sellingPrice": 518,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 529,
+        "mprid": 475
+      },
+      "timestamp": "2027-01-02T03:22:46.006Z"
+    },
+    {
+      "step": 44,
+      "phase": "2. Seller Setup",
+      "title": "Add Product 20/20 (Thalassery Special #20)",
+      "pageLink": "https://partners.commerzaa.com/products",
+      "method": "POST",
+      "endpoint": "/api/partner/products",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "productTitle": "Thalassery Special Item 20 (078534)",
+        "productDesc": "Fresh Kerala item #20 from pincode 670101",
+        "gmid": 24,
+        "catid": 125,
+        "sellMrp": 600,
+        "sellingPrice": 540,
+        "stock": 50,
+        "hsnCode": "21069099",
+        "weightKg": 0.5,
+        "replacementDay": 7,
+        "sellOnline": true,
+        "allowDuplicate": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Product with 1 variant(s) submitted for admin approval.",
+        "sprid": 530,
+        "mprid": 476
+      },
+      "timestamp": "2027-01-02T03:22:48.047Z"
+    },
+    {
+      "step": 45,
+      "phase": "2. Seller Setup",
+      "title": "Admin Bulk-Approves 20 Products",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/products",
+      "method": "PATCH",
+      "endpoint": "/api/admin/products/bulk-review",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "sprids": [
+          511,
+          512,
+          513,
+          514,
+          515,
+          516,
+          517,
+          518,
+          519,
+          520,
+          521,
+          522,
+          523,
+          524,
+          525,
+          526,
+          527,
+          528,
+          529,
+          530
+        ],
+        "action": "approve",
+        "remark": "Approved for 670101 E2E"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "20 product variant(s) approved"
+      },
+      "timestamp": "2027-01-02T03:22:48.953Z"
+    },
+    {
+      "step": 46,
+      "phase": "2. Seller Setup",
+      "title": "Add Seller Own Shop Rider (670101)",
+      "pageLink": "https://partners.commerzaa.com/team",
+      "method": "POST",
+      "endpoint": "/api/partner/users",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "userType": "delivery_boy",
+        "riderScope": "partner",
+        "fullName": "Kerala Rider 078534",
+        "email": "rider_078534@example.com",
+        "phone": "9785349901",
+        "password": "****",
+        "vehicleType": "Bike",
+        "vehicleNumber": "KL58AB1234",
+        "licenseNumber": "KL5820200012345",
+        "pincode": "670101"
+      },
+      "responseSummary": {
+        "status": "true",
+        "userId": 28
+      },
+      "timestamp": "2027-01-02T03:22:49.681Z"
+    },
+    {
+      "step": 47,
+      "phase": "3. Town Franchise",
+      "title": "Check Town Franchise Status & Packages",
+      "pageLink": "https://partners.commerzaa.com/member/town-franchise",
+      "method": "GET",
+      "endpoint": "/api/member/town-franchise/status",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:22:49.811Z"
+    },
+    {
+      "step": 48,
+      "phase": "3. Town Franchise",
+      "title": "Member 2 Submits Wallet Topup Request",
+      "pageLink": "https://partners.commerzaa.com/member/wallet/topup",
+      "method": "POST",
+      "endpoint": "/api/TopupRequest",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": "[FormData]",
+      "responseSummary": {
+        "keys": [
+          "0"
+        ]
+      },
+      "timestamp": "2027-01-02T03:22:50.195Z"
+    },
+    {
+      "step": 49,
+      "phase": "3. Town Franchise",
+      "title": "Admin Lists Pending Topup Requests",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/topups",
+      "method": "GET",
+      "endpoint": "/api/admin/topups?status=pending&search=CG100326",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:22:50.326Z"
+    },
+    {
+      "step": 50,
+      "phase": "3. Town Franchise",
+      "title": "Admin Approves Member 2 Wallet Topup",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/topups",
+      "method": "PATCH",
+      "endpoint": "/api/admin/topups/member-301/review",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "action": "approve",
+        "remark": "Approved for Town Franchise E2E"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Member deposit approved and credited to wallet"
+      },
+      "timestamp": "2027-01-02T03:22:50.899Z"
+    },
+    {
+      "step": 51,
+      "phase": "3. Town Franchise",
+      "title": "Purchase Town Franchise Package (Town Franchise Starter)",
+      "pageLink": "https://partners.commerzaa.com/member/town-franchise",
+      "method": "POST",
+      "endpoint": "/api/member/town-franchise/purchase",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "packageId": 3
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Town Franchise Starter purchased via E-Wallet! You can now send your Town Franchise registration request to Admin."
+      },
+      "timestamp": "2027-01-02T03:22:51.514Z"
+    },
+    {
+      "step": 52,
+      "phase": "3. Town Franchise",
+      "title": "Check Existing Franchises for 670101",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/franchises",
+      "method": "GET",
+      "endpoint": "/api/admin/franchises",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:22:51.645Z"
+    },
+    {
+      "step": 53,
+      "phase": "3. Town Franchise",
+      "title": "Deactivate Leftover Test Franchise #38",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/franchises",
+      "method": "PUT",
+      "endpoint": "/api/admin/franchises/38",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "status": "INACTIVE",
+        "pincode": "670102",
+        "pincodes": [
+          "670102"
+        ]
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Franchise updated"
+      },
+      "timestamp": "2027-01-02T03:22:51.986Z"
+    },
+    {
+      "step": 54,
+      "phase": "3. Town Franchise",
+      "title": "Apply for Town Franchise (Pincode 670101, Kerala)",
+      "pageLink": "https://partners.commerzaa.com/member/town-franchise",
+      "method": "POST",
+      "endpoint": "/api/member/town-franchise/apply",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "requestedPincode": "670101",
+        "branchName": "Thalassery Town Franchise 078534",
+        "ownerName": "Kerala Franchise 078534",
+        "phone": "9685348802",
+        "email": "tf670101_078534@example.com",
+        "place": "Thalassery, Kannur, Kerala",
+        "counterAddress": "Town Hall Road, Thalassery, Kerala 670101",
+        "password": "****"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Town Franchise registration request sent to Admin for pincode verification."
+      },
+      "timestamp": "2027-01-02T03:22:52.881Z"
+    },
+    {
+      "step": 55,
+      "phase": "3. Town Franchise",
+      "title": "Admin Approves Town Franchise (670101)",
+      "pageLink": "https://backoffice.commerzaa.com/AdminPanel/franchises",
+      "method": "POST",
+      "endpoint": "/api/admin/franchises/39/approve",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "remark": "Approved for 670101 Kerala"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Town Franchise FRN326427 approved & assigned pincode(s): 670101"
+      },
+      "timestamp": "2027-01-02T03:23:09.060Z"
+    },
+    {
+      "step": 56,
+      "phase": "3. Town Franchise",
+      "title": "Town Franchise Login",
+      "pageLink": "https://partners.commerzaa.com/franchise/login",
+      "method": "POST",
+      "endpoint": "/api/franchise/login",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "identifier": "9685348802",
+        "password": "****"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:09.564Z"
+    },
+    {
+      "step": 57,
+      "phase": "3. Town Franchise",
+      "title": "Update Franchise Counter / Warehouse Profile",
+      "pageLink": "https://partners.commerzaa.com/franchise/profile",
+      "method": "PUT",
+      "endpoint": "/api/franchise/profile",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "owner_name": "Kerala Franchise Manager",
+        "counter_address": "Town Hall Road, Near Railway Station, Thalassery, Kerala 670101",
+        "quick_delivery_enabled": true
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Profile updated"
+      },
+      "timestamp": "2027-01-02T03:23:09.764Z"
+    },
+    {
+      "step": 58,
+      "phase": "4. Customer & Orders",
+      "title": "Save Customer Shipping Address (670101, Kerala)",
+      "pageLink": "https://zzoon.in/account/addresses",
+      "method": "POST",
+      "endpoint": "/api/AddMemberAddress",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "Name": "Kerala Customer 078534",
+        "MobileNo": "9885341003",
+        "Address": "Near Tellicherry Fort, Thalassery, Kannur, Kerala",
+        "CountryId": 96,
+        "CityName": "Thalassery",
+        "StateName": "Kerala",
+        "Pincode": "670101",
+        "Landmark": "Tellicherry Fort",
+        "AddressType": "Home",
+        "IsDefault": 1
+      },
+      "responseSummary": {
+        "keys": [
+          "0"
+        ]
+      },
+      "timestamp": "2027-01-02T03:23:09.899Z"
+    },
+    {
+      "step": 59,
+      "phase": "4. Customer & Orders",
+      "title": "Browse Storefront Products in 670101",
+      "pageLink": "https://zzoon.in/shop",
+      "method": "GET",
+      "endpoint": "/api/storefront/products?pmid=213&limit=25",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:10.497Z"
+    },
+    {
+      "step": 60,
+      "phase": "4. Customer & Orders",
+      "title": "Validate Cart Items",
+      "pageLink": "https://zzoon.in/checkout",
+      "method": "POST",
+      "endpoint": "/api/storefront/products/validate-cart",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "items": [
+          {
+            "sprid": 511,
+            "quantity": 2
+          }
+        ]
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:10.510Z"
+    },
+    {
+      "step": 61,
+      "phase": "4. Customer & Orders",
+      "title": "Get Delivery Quote for 670101",
+      "pageLink": "https://zzoon.in/checkout",
+      "method": "POST",
+      "endpoint": "/api/storefront/delivery-quote",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "pincode": "670101",
+        "latitude": 11.752,
+        "longitude": 75.492,
+        "items": [
+          {
+            "sprid": 511,
+            "quantity": 2,
+            "pmid": 213
+          }
+        ]
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:10.699Z"
+    },
+    {
+      "step": 62,
+      "phase": "4. Customer & Orders",
+      "title": "Customer Places Order A (COD, 670101)",
+      "pageLink": "https://zzoon.in/checkout",
+      "method": "POST",
+      "endpoint": "/api/storefront/orders",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "paymentMethod": "cod",
+        "customerName": "Kerala Customer 078534",
+        "phone": "9885341003",
+        "email": "kerala_customer_078534@example.com",
+        "address": "Near Tellicherry Fort, Thalassery",
+        "city": "Thalassery",
+        "state": "Kerala",
+        "pincode": "670101",
+        "latitude": 11.752,
+        "longitude": 75.492,
+        "items": [
+          {
+            "sprid": 511,
+            "quantity": 2
+          }
+        ]
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Order placed and sent directly to partner shop"
+      },
+      "timestamp": "2027-01-02T03:23:12.383Z"
+    },
+    {
+      "step": 63,
+      "phase": "4. Customer & Orders",
+      "title": "Seller Rider Login (Zzoon Rider App)",
+      "pageLink": "Zzoon Rider App -> Login",
+      "method": "POST",
+      "endpoint": "/api/delivery/auth/login",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "identifier": "9785349901",
+        "password": "****"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Login successful"
+      },
+      "timestamp": "2027-01-02T03:23:13.428Z"
+    },
+    {
+      "step": 64,
+      "phase": "4. Customer & Orders",
+      "title": "Seller Rider Goes Online",
+      "pageLink": "Zzoon Rider App -> Availability",
+      "method": "PATCH",
+      "endpoint": "/api/delivery/availability",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "isOnline": true,
+        "latitude": 11.7495,
+        "longitude": 75.4895
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:13.923Z"
+    },
+    {
+      "step": 65,
+      "phase": "4. Customer & Orders",
+      "title": "Seller Checks Eligible Own Riders for Order A",
+      "pageLink": "https://partners.commerzaa.com/orders",
+      "method": "GET",
+      "endpoint": "/api/partner/orders/107/eligible-riders",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:14.160Z"
+    },
+    {
+      "step": 66,
+      "phase": "4. Customer & Orders",
+      "title": "Seller Approves Order A & Assigns Own Shop Rider",
+      "pageLink": "https://partners.commerzaa.com/orders",
+      "method": "POST",
+      "endpoint": "/api/partner/orders/107/approve",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "deliveryMethod": "local",
+        "localDispatchMode": "with_rider",
+        "deliveryUserId": 28
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Order approved for Local Delivery (Kerala Rider 078534)",
+        "order": {
+          "id": 107,
+          "orderNumber": "CMZ-001053"
+        }
+      },
+      "timestamp": "2027-01-02T03:23:16.296Z"
+    },
+    {
+      "step": 67,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Views Active Orders",
+      "pageLink": "Zzoon Rider App -> Active Orders",
+      "method": "GET",
+      "endpoint": "/api/delivery/orders/active",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:17.048Z"
+    },
+    {
+      "step": 68,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Accepts Order A",
+      "pageLink": "Zzoon Rider App -> Accept Order",
+      "method": "POST",
+      "endpoint": "/api/delivery/orders/107/accept",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {},
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:17.683Z"
+    },
+    {
+      "step": 69,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Verifies Pickup (with Store Pickup OTP)",
+      "pageLink": "Zzoon Rider App -> Pickup",
+      "method": "POST",
+      "endpoint": "/api/delivery/orders/107/verify-pickup",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "pickupOtp": "0107"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:18.472Z"
+    },
+    {
+      "step": 70,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Marks Out For Delivery",
+      "pageLink": "Zzoon Rider App -> Out For Delivery",
+      "method": "PATCH",
+      "endpoint": "/api/delivery/orders/107/status",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "status": "out_for_delivery"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:19.540Z"
+    },
+    {
+      "step": 71,
+      "phase": "4. Customer & Orders",
+      "title": "Fetch Active Order Details for Delivery OTP",
+      "pageLink": "Zzoon Rider App -> Active Orders",
+      "method": "GET",
+      "endpoint": "/api/delivery/orders/active",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:19.877Z"
+    },
+    {
+      "step": 72,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Verifies Delivery (with Customer Delivery OTP)",
+      "pageLink": "Zzoon Rider App -> Deliver",
+      "method": "POST",
+      "endpoint": "/api/delivery/orders/107/verify-delivery",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "deliveryOtp": "9802"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:20.107Z"
+    },
+    {
+      "step": 73,
+      "phase": "4. Customer & Orders",
+      "title": "Rider Completes Order A (COD Collected)",
+      "pageLink": "Zzoon Rider App -> Complete",
+      "method": "POST",
+      "endpoint": "/api/delivery/orders/107/complete",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "codCollected": true,
+        "deliveryOtp": "9802"
+      },
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:21.481Z"
+    },
+    {
+      "step": 74,
+      "phase": "4. Customer & Orders",
+      "title": "Customer Places Order B (COD, 670101 — Franchise Flow)",
+      "pageLink": "https://zzoon.in/checkout",
+      "method": "POST",
+      "endpoint": "/api/storefront/orders",
+      "httpStatus": 201,
+      "ok": true,
+      "requestSummary": {
+        "paymentMethod": "cod",
+        "customerName": "Kerala Customer 078534",
+        "phone": "9885341003",
+        "email": "kerala_customer_078534@example.com",
+        "address": "Near Tellicherry Fort, Thalassery",
+        "city": "Thalassery",
+        "state": "Kerala",
+        "pincode": "670101",
+        "latitude": 11.752,
+        "longitude": 75.492,
+        "items": [
+          {
+            "sprid": 512,
+            "quantity": 1
+          }
+        ]
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Order placed and sent directly to partner shop"
+      },
+      "timestamp": "2027-01-02T03:23:22.629Z"
+    },
+    {
+      "step": 75,
+      "phase": "4. Customer & Orders",
+      "title": "Seller Approves Order B & Passes to Town Franchise",
+      "pageLink": "https://partners.commerzaa.com/orders",
+      "method": "POST",
+      "endpoint": "/api/partner/orders/108/approve",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {
+        "deliveryMethod": "local",
+        "localDispatchMode": "franchise"
+      },
+      "responseSummary": {
+        "status": "true",
+        "message": "Order approved for Local Delivery — notified active shop & franchise riders in pincode",
+        "order": {
+          "id": 108,
+          "orderNumber": "CMZ-001054"
+        }
+      },
+      "timestamp": "2027-01-02T03:23:25.061Z"
+    },
+    {
+      "step": 76,
+      "phase": "4. Customer & Orders",
+      "title": "Town Franchise Views Incoming Orders",
+      "pageLink": "https://partners.commerzaa.com/franchise/incoming-orders",
+      "method": "GET",
+      "endpoint": "/api/franchise/incoming-orders",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:25.323Z"
+    },
+    {
+      "step": 77,
+      "phase": "4. Customer & Orders",
+      "title": "Town Franchise Approves Order B",
+      "pageLink": "https://partners.commerzaa.com/franchise/incoming-orders",
+      "method": "POST",
+      "endpoint": "/api/franchise/incoming-orders/108/approve",
+      "httpStatus": 409,
+      "ok": false,
+      "requestSummary": {},
+      "responseSummary": {
+        "status": "false",
+        "message": "Order is already shop_accepted"
+      },
+      "timestamp": "2027-01-02T03:23:25.702Z"
+    },
+    {
+      "step": 78,
+      "phase": "5. History",
+      "title": "Seller Orders History",
+      "pageLink": "https://partners.commerzaa.com/orders",
+      "method": "GET",
+      "endpoint": "/api/partner/orders",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:26.111Z"
+    },
+    {
+      "step": 79,
+      "phase": "5. History",
+      "title": "Seller Stats",
+      "pageLink": "https://partners.commerzaa.com/dashboard",
+      "method": "GET",
+      "endpoint": "/api/partner/stats",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:27.335Z"
+    },
+    {
+      "step": 80,
+      "phase": "5. History",
+      "title": "Seller Wallet History",
+      "pageLink": "https://partners.commerzaa.com/wallet",
+      "method": "GET",
+      "endpoint": "/api/partner/wallet",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:27.763Z"
+    },
+    {
+      "step": 81,
+      "phase": "5. History",
+      "title": "Seller Rider Details History",
+      "pageLink": "https://partners.commerzaa.com/team",
+      "method": "GET",
+      "endpoint": "/api/partner/riders/28/details",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:28.175Z"
+    },
+    {
+      "step": 82,
+      "phase": "5. History",
+      "title": "Town Franchise Dashboard",
+      "pageLink": "https://partners.commerzaa.com/franchise/dashboard",
+      "method": "GET",
+      "endpoint": "/api/franchise/dashboard",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:28.967Z"
+    },
+    {
+      "step": 83,
+      "phase": "5. History",
+      "title": "Town Franchise Incoming Orders",
+      "pageLink": "https://partners.commerzaa.com/franchise/incoming-orders",
+      "method": "GET",
+      "endpoint": "/api/franchise/incoming-orders",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:29.186Z"
+    },
+    {
+      "step": 84,
+      "phase": "5. History",
+      "title": "Town Franchise Shipments",
+      "pageLink": "https://partners.commerzaa.com/franchise/shipments",
+      "method": "GET",
+      "endpoint": "/api/franchise/shipments",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:29.414Z"
+    },
+    {
+      "step": 85,
+      "phase": "5. History",
+      "title": "Town Franchise Custody",
+      "pageLink": "https://partners.commerzaa.com/franchise/custody",
+      "method": "GET",
+      "endpoint": "/api/franchise/custody",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:29.634Z"
+    },
+    {
+      "step": 86,
+      "phase": "5. History",
+      "title": "Customer Order List",
+      "pageLink": "https://zzoon.in/account/orders",
+      "method": "POST",
+      "endpoint": "/api/OrderList",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": {},
+      "responseSummary": {
+        "keys": [
+          "0"
+        ]
+      },
+      "timestamp": "2027-01-02T03:23:30.045Z"
+    },
+    {
+      "step": 87,
+      "phase": "5. History",
+      "title": "Customer Live Tracking (Order A)",
+      "pageLink": "https://zzoon.in/track-order",
+      "method": "GET",
+      "endpoint": "/api/orders/CMZ-001053/live-tracking",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:30.174Z"
+    },
+    {
+      "step": 88,
+      "phase": "5. History",
+      "title": "Seller Rider Completed History",
+      "pageLink": "Zzoon Rider App -> History",
+      "method": "GET",
+      "endpoint": "/api/delivery/orders/history",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:30.350Z"
+    },
+    {
+      "step": 89,
+      "phase": "5. History",
+      "title": "Seller Rider Earnings",
+      "pageLink": "Zzoon Rider App -> Earnings",
+      "method": "GET",
+      "endpoint": "/api/delivery/earnings",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:30.873Z"
+    },
+    {
+      "step": 90,
+      "phase": "5. History",
+      "title": "Seller Rider COD Ledger",
+      "pageLink": "Zzoon Rider App -> COD",
+      "method": "GET",
+      "endpoint": "/api/riders/me/cod",
+      "httpStatus": 200,
+      "ok": true,
+      "requestSummary": null,
+      "responseSummary": {
+        "status": "true"
+      },
+      "timestamp": "2027-01-02T03:23:31.054Z"
+    }
+  ],
+  "histories": {
+    "seller": {
+      "ordersCount": 2,
+      "orders": [
+        {
+          "id": 108,
+          "order_number": "CMZ-001054",
+          "pmid": 213,
+          "customer_name": "Kerala Customer 078534",
+          "customer_phone": "9885341003",
+          "customer_email": "kerala_customer_078534@example.com",
+          "delivery_address": "Near Tellicherry Fort, Thalassery, Thalassery, Kerala",
+          "delivery_pincode": "670101",
+          "delivery_method": "local",
+          "delivery_fee": 20,
+          "subtotal": 135,
+          "total_amount": 155,
+          "payment_status": "cod_pending",
+          "fulfillment_status": "accepted",
+          "items_json": [
+            {
+              "id": "512",
+              "hsn": "21069099",
+              "qty": 1,
+              "name": "Thalassery Special Item 2 (078534)",
+              "pmid": 213,
+              "unit": "pcs",
+              "price": 135,
+              "sprid": 512,
+              "title": "Thalassery Special Item 2 (078534)",
+              "gstRate": 5,
+              "heightCm": 10,
+              "lengthCm": 15,
+              "quantity": 1,
+              "weightKg": 0.5,
+              "breadthCm": 15,
+              "lineShippingFee": 0,
+              "shippingCharges": 0
+            }
+          ],
+          "created_at": "2027-01-02T03:23:22.680Z",
+          "updated_at": "2027-01-02T03:23:25.506Z",
+          "customer_latitude": 11.752,
+          "customer_longitude": 75.492,
+          "assigned_delivery_user_id": null,
+          "assigned_delivery_name": "",
+          "assigned_delivery_phone": "",
+          "assigned_at": null,
+          "priority": "normal",
+          "customer_clid": 100327,
+          "refund_reference": null,
+          "refunded_at": null,
+          "delivery_distance_km": 0.46,
+          "delivery_breakdown_json": {
+            "baseFee": 20,
+            "etaText": "Today (45-60 mins)",
+            "perKmFee": 30,
+            "courierId": null,
+            "storeName": "Thalassery Mart 078534",
+            "distanceKm": 0.46,
+            "courierName": null,
+            "deliveryFee": 20,
+            "distanceFee": 0,
+            "warehouseId": 70,
+            "warehouseName": "Thalassery Hub 078534",
+            "deliveryMethod": "local",
+            "distanceSource": "haversine_fallback",
+            "priceResolution": "no_change",
+            "localDeliveryFee": 20,
+            "chargeableExtraKm": 0,
+            "quotedDeliveryFee": 20,
+            "chargeableWeightKg": null,
+            "includedDistanceKm": 2,
+            "productShippingFee": 0,
+            "shiprocketQuoteEtd": null,
+            "customerDeliveryFee": 20,
+            "shiprocketCodCharge": 0,
+            "shiprocketCourierId": null,
+            "shiprocketCourierFee": 0,
+            "shiprocketCourierName": "",
+            "shiprocketQuoteExpiresAt": null
+          },
+          "last_emailed_status": "accepted",
+          "delivery_otp_emailed_at": null,
+          "delivered_emailed_at": null,
+          "order_source": "customer",
+          "cod_collected": false,
+          "cod_collected_amount": 0,
+          "payment_mode": "",
+          "referral_member_regno": null,
+          "cashback_amount": 0,
+          "payment_reference": null,
+          "customer_note": "",
+          "delivery_state": "Kerala",
+          "invoice_number": null,
+          "invoice_date": null,
+          "return_status": "none",
+          "return_requested_at": null,
+          "return_reason": "",
+          "delivery_otp": null,
+          "delivery_otp_sent_at": null,
+          "delivery_otp_verified_at": null,
+          "delivered_sms_at": null,
+          "warehouse_id": 70,
+          "warehouse_snapshot_json": {
+            "id": 70,
+            "city": "Thalassery",
+            "code": "WH-213-1798860129381",
+            "name": "Thalassery Hub 078534",
+            "state": "Kerala",
+            "address": "Logans Road, Near Bus Stand, Thalassery",
+            "pincode": "670101",
+            "landmark": "Bus Stand",
+            "latitude": 11.7491,
+            "longitude": 75.489,
+            "contactName": "",
+            "contactPhone": "",
+            "defaultHeightCm": 10,
+            "defaultLengthCm": 15,
+            "defaultWeightKg": 0.5,
+            "defaultBreadthCm": 15,
+            "locationVerified": true,
+            "shiprocketVerified": false,
+            "shiprocketPickupLocationId": "",
+            "shiprocketPickupLocationName": ""
+          },
+          "original_delivery_method": "local",
+          "distance_source": "haversine_fallback",
+          "local_radius_km": 10,
+          "included_distance_km": 2,
+          "local_base_fee": 20,
+          "local_per_km_fee": 30,
+          "chargeable_extra_km": 0,
+          "shiprocket_quote_id": null,
+          "shiprocket_courier_id": null,
+          "shiprocket_courier_name": "",
+          "shiprocket_quote_amount": null,
+          "shiprocket_quote_expires_at": null,
+          "delivery_method_changed_by": "",
+          "delivery_method_changed_at": null,
+          "delivery_method_change_reason": "",
+          "parent_order_number": "CMZ-001054",
+          "is_multi_store": false,
+          "dispatch_tier": 2,
+          "dispatch_started_at": "2027-01-02T03:23:25.506Z",
+          "dispatch_tier_updated_at": "2027-01-02T03:23:25.506Z",
+          "pickup_verified_at": null,
+          "pickup_otp": null,
+          "rider_stage": "",
+          "stock_items": [
+            {
+              "qty": 1,
+              "sprid": 512,
+              "taken": 1
+            }
+          ],
+          "stock_state": "taken",
+          "routing_mode": "direct_to_shop",
+          "routing_status": "shop_accepted",
+          "franchise_id": 39,
+          "routed_at": "2027-01-02T03:23:22.680Z",
+          "reviewed_at": null,
+          "review_note": "",
+          "franchise_code": "FRN326427",
+          "franchise_name": "Thalassery Town Franchise 078534",
+          "provider": null,
+          "awb_code": null,
+          "courier_name": null,
+          "shipment_status": null,
+          "tracking_url": null,
+          "shop_latitude": null,
+          "shop_longitude": null,
+          "shop_name": "Thalassery Mart 078534",
+          "shop_address": "Logans Road, Thalassery, Kannur",
+          "shop_pincode": "670101",
+          "delivery_vehicle_type": null,
+          "delivery_vehicle_number": null,
+          "rider_latitude": null,
+          "rider_longitude": null,
+          "rider_location_updated_at": null,
+          "sibling_count": 1,
+          "sibling_accepted_count": 1,
+          "sibling_pending_count": 0
+        },
+        {
+          "id": 107,
+          "order_number": "CMZ-001053",
+          "pmid": 213,
+          "customer_name": "Kerala Customer 078534",
+          "customer_phone": "9885341003",
+          "customer_email": "kerala_customer_078534@example.com",
+          "delivery_address": "Near Tellicherry Fort, Thalassery, Thalassery, Kerala",
+          "delivery_pincode": "670101",
+          "delivery_method": "local",
+          "delivery_fee": 20,
+          "subtotal": 226,
+          "total_amount": 246,
+          "payment_status": "cod_pending",
+          "fulfillment_status": "delivered",
+          "items_json": [
+            {
+              "id": "511",
+              "hsn": "21069099",
+              "qty": 2,
+              "name": "Thalassery Special Item 1 (078534)",
+              "pmid": 213,
+              "unit": "pcs",
+              "price": 113,
+              "sprid": 511,
+              "title": "Thalassery Special Item 1 (078534)",
+              "gstRate": 5,
+              "heightCm": 10,
+              "lengthCm": 15,
+              "quantity": 2,
+              "weightKg": 0.5,
+              "breadthCm": 15,
+              "lineShippingFee": 0,
+              "shippingCharges": 0
+            }
+          ],
+          "created_at": "2027-01-02T03:23:12.423Z",
+          "updated_at": "2027-01-02T03:23:20.842Z",
+          "customer_latitude": 11.752,
+          "customer_longitude": 75.492,
+          "assigned_delivery_user_id": 28,
+          "assigned_delivery_name": "Kerala Rider 078534",
+          "assigned_delivery_phone": "9785349901",
+          "assigned_at": "2027-01-02T03:23:16.511Z",
+          "priority": "normal",
+          "customer_clid": 100327,
+          "refund_reference": null,
+          "refunded_at": null,
+          "delivery_distance_km": 0.46,
+          "delivery_breakdown_json": {
+            "baseFee": 20,
+            "etaText": "Today (45-60 mins)",
+            "perKmFee": 30,
+            "courierId": null,
+            "storeName": "Thalassery Mart 078534",
+            "distanceKm": 0.46,
+            "courierName": null,
+            "deliveryFee": 20,
+            "distanceFee": 0,
+            "warehouseId": 70,
+            "warehouseName": "Thalassery Hub 078534",
+            "deliveryMethod": "local",
+            "distanceSource": "haversine_fallback",
+            "priceResolution": "no_change",
+            "localDeliveryFee": 20,
+            "chargeableExtraKm": 0,
+            "quotedDeliveryFee": 20,
+            "chargeableWeightKg": null,
+            "includedDistanceKm": 2,
+            "productShippingFee": 0,
+            "shiprocketQuoteEtd": null,
+            "customerDeliveryFee": 20,
+            "shiprocketCodCharge": 0,
+            "shiprocketCourierId": null,
+            "shiprocketCourierFee": 0,
+            "shiprocketCourierName": "",
+            "shiprocketQuoteExpiresAt": null
+          },
+          "last_emailed_status": "delivered",
+          "delivery_otp_emailed_at": "2027-01-02T03:23:19.209Z",
+          "delivered_emailed_at": "2027-01-02T03:23:21.405Z",
+          "order_source": "customer",
+          "cod_collected": false,
+          "cod_collected_amount": 0,
+          "payment_mode": "COD",
+          "referral_member_regno": null,
+          "cashback_amount": 0,
+          "payment_reference": null,
+          "customer_note": "",
+          "delivery_state": "Kerala",
+          "invoice_number": null,
+          "invoice_date": null,
+          "return_status": "none",
+          "return_requested_at": null,
+          "return_reason": "",
+          "delivery_otp": "9802",
+          "delivery_otp_sent_at": null,
+          "delivery_otp_verified_at": "2027-01-02T03:23:20.666Z",
+          "delivered_sms_at": null,
+          "warehouse_id": 70,
+          "warehouse_snapshot_json": {
+            "id": 70,
+            "city": "Thalassery",
+            "code": "WH-213-1798860129381",
+            "name": "Thalassery Hub 078534",
+            "state": "Kerala",
+            "address": "Logans Road, Near Bus Stand, Thalassery",
+            "pincode": "670101",
+            "landmark": "Bus Stand",
+            "latitude": 11.7491,
+            "longitude": 75.489,
+            "contactName": "",
+            "contactPhone": "",
+            "defaultHeightCm": 10,
+            "defaultLengthCm": 15,
+            "defaultWeightKg": 0.5,
+            "defaultBreadthCm": 15,
+            "locationVerified": true,
+            "shiprocketVerified": false,
+            "shiprocketPickupLocationId": "",
+            "shiprocketPickupLocationName": ""
+          },
+          "original_delivery_method": "local",
+          "distance_source": "haversine_fallback",
+          "local_radius_km": 10,
+          "included_distance_km": 2,
+          "local_base_fee": 20,
+          "local_per_km_fee": 30,
+          "chargeable_extra_km": 0,
+          "shiprocket_quote_id": null,
+          "shiprocket_courier_id": null,
+          "shiprocket_courier_name": "",
+          "shiprocket_quote_amount": null,
+          "shiprocket_quote_expires_at": null,
+          "delivery_method_changed_by": "",
+          "delivery_method_changed_at": null,
+          "delivery_method_change_reason": "",
+          "parent_order_number": "CMZ-001053",
+          "is_multi_store": false,
+          "dispatch_tier": 0,
+          "dispatch_started_at": null,
+          "dispatch_tier_updated_at": null,
+          "pickup_verified_at": "2027-01-02T03:23:18.406Z",
+          "pickup_otp": null,
+          "rider_stage": "delivered",
+          "stock_items": [
+            {
+              "qty": 2,
+              "sprid": 511,
+              "taken": 2
+            }
+          ],
+          "stock_state": "taken",
+          "routing_mode": "direct_to_shop",
+          "routing_status": "shop_accepted",
+          "franchise_id": 39,
+          "routed_at": "2027-01-02T03:23:12.423Z",
+          "reviewed_at": null,
+          "review_note": "",
+          "franchise_code": "FRN326427",
+          "franchise_name": "Thalassery Town Franchise 078534",
+          "provider": null,
+          "awb_code": null,
+          "courier_name": null,
+          "shipment_status": null,
+          "tracking_url": null,
+          "shop_latitude": null,
+          "shop_longitude": null,
+          "shop_name": "Thalassery Mart 078534",
+          "shop_address": "Logans Road, Thalassery, Kannur",
+          "shop_pincode": "670101",
+          "delivery_vehicle_type": "Bike",
+          "delivery_vehicle_number": "KL58AB1234",
+          "rider_latitude": null,
+          "rider_longitude": null,
+          "rider_location_updated_at": null,
+          "sibling_count": 1,
+          "sibling_accepted_count": 1,
+          "sibling_pending_count": 0
+        }
+      ],
+      "stats": {
+        "subscription": {
+          "storeType": 0,
+          "kycApproved": true,
+          "kycStatus": "APPROVED",
+          "kycRemark": "Member KYC Verified via E2E",
+          "shopCompleted": true,
+          "shopMissingFields": [],
+          "businessType": "Seller",
+          "typeAllowsProducts": true,
+          "planAllowsProducts": true,
+          "productPermissionReason": "",
+          "canAddProducts": true,
+          "canManageProducts": true,
+          "addProductsBlockedReason": "",
+          "activeSubscription": {
+            "id": 171,
+            "pmid": 213,
+            "package_id": 14,
+            "package_name": "Small Biz",
+            "amount_expected": 3400,
+            "amount_paid": 3400,
+            "payment_method": "upi",
+            "transaction_ref": "UTR078534PKG",
+            "payment_proof_url": "",
+            "notes": "E2E 670101 API test",
+            "status": "approved",
+            "admin_remark": "Approved for 670101 E2E test",
+            "verified_by": "admin@commerzaa.com",
+            "starts_at": "2027-01-02T03:21:49.717Z",
+            "expires_at": "2028-01-02T03:21:49.717Z",
+            "created_at": "2027-01-02T03:21:49.373Z",
+            "updated_at": "2027-01-02T03:21:49.717Z",
+            "duration_days": 365,
+            "bonus_days": 0,
+            "effective_days": 365,
+            "max_products": 25,
+            "local_delivery_allowed": true,
+            "shiprocket_allowed": true,
+            "features_json": [
+              "Payment Gateway",
+              "COD",
+              "Local Delivery"
+            ],
+            "list_price": 3400,
+            "offer_price": null,
+            "offer_started_at": null,
+            "offer_ends_at": null,
+            "commission_base_amount": null,
+            "package_code": "001",
+            "can_add_products": true
+          },
+          "latestSubscription": {
+            "id": 171,
+            "pmid": 213,
+            "package_id": 14,
+            "package_name": "Small Biz",
+            "amount_expected": 3400,
+            "amount_paid": 3400,
+            "payment_method": "upi",
+            "transaction_ref": "UTR078534PKG",
+            "payment_proof_url": "",
+            "notes": "E2E 670101 API test",
+            "status": "approved",
+            "admin_remark": "Approved for 670101 E2E test",
+            "verified_by": "admin@commerzaa.com",
+            "starts_at": "2027-01-02T03:21:49.717Z",
+            "expires_at": "2028-01-02T03:21:49.717Z",
+            "created_at": "2027-01-02T03:21:49.373Z",
+            "updated_at": "2027-01-02T03:21:49.717Z",
+            "duration_days": 365,
+            "bonus_days": 0,
+            "effective_days": 365,
+            "max_products": 25,
+            "local_delivery_allowed": true,
+            "shiprocket_allowed": true,
+            "features_json": [
+              "Payment Gateway",
+              "COD",
+              "Local Delivery"
+            ],
+            "list_price": 3400,
+            "offer_price": null,
+            "offer_started_at": null,
+            "offer_ends_at": null,
+            "commission_base_amount": null,
+            "package_code": "001",
+            "can_add_products": true
+          },
+          "usedProducts": 20,
+          "maxProducts": 25,
+          "remainingProducts": 5
+        },
+        "products": {
+          "total": 20,
+          "approved": 20,
+          "pending": 0,
+          "rejected": 0
+        },
+        "orders": {
+          "total": 2,
+          "active": 1,
+          "delivered": 1,
+          "revenue": 401
+        },
+        "activeCoupons": 0,
+        "teamUsers": 1,
+        "profileCompleted": true,
+        "hasMapLocation": false,
+        "localDeliveryEnabled": true,
+        "shiprocketEnabled": false,
+        "latestOrders": [
+          {
+            "id": 108,
+            "order_number": "CMZ-001054",
+            "customer_name": "Kerala Customer 078534",
+            "total_amount": 155,
+            "delivery_method": "local",
+            "fulfillment_status": "accepted",
+            "created_at": "2027-01-02T03:23:22.680Z"
+          },
+          {
+            "id": 107,
+            "order_number": "CMZ-001053",
+            "customer_name": "Kerala Customer 078534",
+            "total_amount": 246,
+            "delivery_method": "local",
+            "fulfillment_status": "delivered",
+            "created_at": "2027-01-02T03:23:12.423Z"
+          }
+        ],
+        "salesTrend": [
+          {
+            "label": "Dec 27",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Dec 28",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Dec 29",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Dec 30",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Dec 31",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Jan 01",
+            "orders": 0,
+            "revenue": 0
+          },
+          {
+            "label": "Jan 02",
+            "orders": 2,
+            "revenue": 401
+          }
+        ],
+        "orderStatusBreakdown": [
+          {
+            "label": "accepted",
+            "value": 1
+          },
+          {
+            "label": "delivered",
+            "value": 1
+          }
+        ],
+        "deliveryBreakdown": [
+          {
+            "label": "local",
+            "value": 2
+          }
+        ]
+      },
+      "wallet": {
+        "status": "true",
+        "uniqueId": "CMZ-P213",
+        "wallet": {
+          "topupBalance": 0,
+          "walletBalance": 0,
+          "totalEarned": 0,
+          "totalWithdrawn": 0,
+          "pendingWithdrawal": 0
+        },
+        "transactions": [],
+        "txPagination": {
+          "page": 1,
+          "limit": 20,
+          "total": 0,
+          "totalPages": 1
+        },
+        "withdrawals": [],
+        "withdrawalsPagination": {
+          "page": 1,
+          "limit": 15,
+          "total": 0,
+          "totalPages": 1
+        },
+        "topupRequests": [],
+        "topupPagination": {
+          "page": 1,
+          "limit": 15,
+          "total": 0,
+          "totalPages": 1
+        }
+      },
+      "riderDetails": {
+        "status": "true",
+        "data": {
+          "rider": {
+            "id": 28,
+            "pmid": 213,
+            "fullName": "Kerala Rider 078534",
+            "email": "rider_078534@example.com",
+            "phone": "9785349901",
+            "vehicleType": "Bike",
+            "vehicleNumber": "KL58AB1234",
+            "isActive": true,
+            "isAvailable": false,
+            "lastLoginAt": "2027-01-02T03:23:13.266Z",
+            "currentLatitude": null,
+            "currentLongitude": null,
+            "locationUpdatedAt": null,
+            "joinedAt": "2027-01-02T03:22:50.238Z"
+          },
+          "summary": {
+            "todayOnlineSeconds": 0,
+            "totalOrders": 1,
+            "deliveredCount": 1,
+            "todayEarnings": 20,
+            "totalEarnings": 20,
+            "codEarnings": 20,
+            "prepaidEarnings": 0,
+            "availableWalletBalance": 20,
+            "totalCodCollected": 0,
+            "totalCodDeposited": 0,
+            "codInHand": 0
+          },
+          "dailyOnlineReport": [],
+          "sessions": [],
+          "orders": [
+            {
+              "id": "107",
+              "orderNumber": "CMZ-001053",
+              "customerName": "Kerala Customer 078534",
+              "customerPhone": "9885341003",
+              "deliveryAddress": "Near Tellicherry Fort, Thalassery, Thalassery, Kerala",
+              "fulfillmentStatus": "delivered",
+              "paymentMode": "COD",
+              "totalAmount": 246,
+              "deliveryFee": 20,
+              "codCollected": false,
+              "collectedAmount": 0,
+              "assignedAt": "2027-01-02T03:23:16.511Z",
+              "updatedAt": "2027-01-02T03:23:20.842Z"
+            }
+          ],
+          "cashDeposits": [],
+          "payoutHistory": []
+        }
+      }
+    },
+    "franchise": {
+      "dashboard": {
+        "status": "true",
+        "franchise": {
+          "id": 39,
+          "code": "FRN326427",
+          "name": "Thalassery Town Franchise 078534",
+          "tier": "Town",
+          "status": "ACTIVE",
+          "owner_name": "Kerala Franchise Manager",
+          "phone": "9685348802",
+          "email": "tf670101_078534@example.com",
+          "counter_address": "Town Hall Road, Near Railway Station, Thalassery, Kerala 670101",
+          "place": "Thalassery, Kannur, Kerala",
+          "pincode": "670101",
+          "facility_name": "Thalassery Town Franchise 078534 Town Centre",
+          "quick_delivery_enabled": true,
+          "commission_rate": 8,
+          "created_at": "2027-01-02T03:22:53.382Z",
+          "updated_at": "2027-01-02T03:23:10.260Z",
+          "parent_franchise_id": null,
+          "state_name": "Kerala",
+          "zone_name": "",
+          "district_name": "",
+          "member_regno": 100326,
+          "requested_pincode": "670101",
+          "package_name": "Town Franchise Starter",
+          "package_amount": 9999,
+          "payment_status": "paid_wallet",
+          "approval_status": "approved",
+          "approved_at": "2027-01-02T03:22:53.671Z",
+          "last_login_at": "2027-01-02T03:23:09.831Z",
+          "bonus_days": 0,
+          "effective_days": 365,
+          "features_json": [],
+          "package_id": 3,
+          "starts_at": "2027-01-02T03:22:53.671Z",
+          "expires_at": "2028-01-02T03:22:53.671Z",
+          "reject_reason": ""
+        },
+        "unassignedQuickCount": 0,
+        "kpis": {
+          "pendingPickups": 0,
+          "inHand": 0,
+          "outForDelivery": 0,
+          "deliveredToday": 0,
+          "ndr": 0,
+          "openBags": 0,
+          "activeAgents": 0,
+          "bookedThisMonth": 0
+        },
+        "codPosition": {
+          "withAgents": 0,
+          "withYou": 0,
+          "remittedThisMonth": 0
+        },
+        "earningsThisMonth": 0,
+        "consignmentsInHand": []
+      },
+      "incomingOrders": [],
+      "shipments": [],
+      "custody": {
+        "status": "true",
+        "from": "2026-12-31",
+        "to": "2027-01-02",
+        "summary": {
+          "parcelsInHand": 0,
+          "bagsHere": 0,
+          "bagsOnRoad": 0,
+          "cashHeld": 0
+        },
+        "inBuilding": {
+          "booked": 0,
+          "pickedUp": 0,
+          "inHub": 0
+        },
+        "bags": [],
+        "report": {
+          "bookedHere": 0,
+          "delivered": 0,
+          "returnedToSender": 0,
+          "deliveredFirstTimePct": 100,
+          "bagsDispatched": 0,
+          "bagsReceived": 0,
+          "cashCollected": 0,
+          "cashRemitted": 0
+        }
+      }
+    },
+    "customer": {
+      "orders": [
+        {
+          "status": "true",
+          "message": "success",
+          "data": []
+        }
+      ],
+      "liveTrackingOrderA": {
+        "status": "true",
+        "data": {
+          "orderId": "107",
+          "orderNumber": "CMZ-001053",
+          "parentOrderNumber": "CMZ-001053",
+          "isMultiStore": false,
+          "totalShopCount": 1,
+          "acceptedShopCount": 1,
+          "allShopsAccepted": true,
+          "dispatchTier": 0,
+          "stops": [
+            {
+              "orderId": "107",
+              "orderNumber": "CMZ-001053",
+              "pmid": 213,
+              "shopName": "Thalassery Mart 078534",
+              "shopAddress": "Logans Road, Near Bus Stand, Thalassery",
+              "latitude": 11.7491,
+              "longitude": 75.489,
+              "fulfillmentStatus": "delivered",
+              "deliveryFee": 20,
+              "pickupVerifiedAt": "2027-01-02T03:23:18.406Z"
+            }
+          ],
+          "fulfillmentStatus": "delivered",
+          "riderStage": "delivered",
+          "deliveryMethod": "local",
+          "deliveryOtp": null,
+          "assignedAt": "2027-01-02T03:23:16.511Z",
+          "updatedAt": "2027-01-02T03:23:20.842Z",
+          "shop": {
+            "name": "Thalassery Mart 078534",
+            "address": "Logans Road, Near Bus Stand, Thalassery",
+            "latitude": 11.7491,
+            "longitude": 75.489
+          },
+          "customer": {
+            "name": "Kerala Customer 078534",
+            "address": "Near Tellicherry Fort, Thalassery, Thalassery, Kerala",
+            "latitude": 11.752,
+            "longitude": 75.492
+          },
+          "rider": {
+            "id": 28,
+            "name": "Kerala Rider 078534",
+            "phone": "9785349901",
+            "vehicleType": "Bike",
+            "vehicleNumber": "KL58AB1234",
+            "latitude": null,
+            "longitude": null,
+            "locationUpdatedAt": null,
+            "googleMapsUrl": null,
+            "googleMapsDirectionsUrl": null
+          }
+        }
+      }
+    },
+    "rider": {
+      "completedOrders": [
+        {
+          "id": "107",
+          "orderNumber": "CMZ-001053",
+          "parentOrderNumber": "CMZ-001053",
+          "isMultiStore": false,
+          "dispatchTier": 0,
+          "alreadyPicked": false,
+          "pickedByName": "",
+          "pickupVerifiedAt": "2027-01-02T03:23:18.406Z",
+          "createdAt": "2027-01-02T03:23:12.423Z",
+          "deliveredAt": "2027-01-02T03:23:20.842Z",
+          "status": "delivered",
+          "priority": "normal",
+          "orderSource": "customer",
+          "totalAmount": 246,
+          "estimatedEarnings": 20,
+          "deliveryBreakdown": {
+            "baseFee": 20,
+            "etaText": "Today (45-60 mins)",
+            "perKmFee": 30,
+            "courierId": null,
+            "storeName": "Thalassery Mart 078534",
+            "distanceKm": 0.46,
+            "courierName": null,
+            "deliveryFee": 20,
+            "distanceFee": 0,
+            "warehouseId": 70,
+            "warehouseName": "Thalassery Hub 078534",
+            "deliveryMethod": "local",
+            "distanceSource": "haversine_fallback",
+            "priceResolution": "no_change",
+            "localDeliveryFee": 20,
+            "chargeableExtraKm": 0,
+            "quotedDeliveryFee": 20,
+            "chargeableWeightKg": null,
+            "includedDistanceKm": 2,
+            "productShippingFee": 0,
+            "shiprocketQuoteEtd": null,
+            "customerDeliveryFee": 20,
+            "shiprocketCodCharge": 0,
+            "shiprocketCourierId": null,
+            "shiprocketCourierFee": 0,
+            "shiprocketCourierName": "",
+            "shiprocketQuoteExpiresAt": null
+          },
+          "pickupDistanceKm": 0.8,
+          "deliveryDistanceKm": 0.46,
+          "estimatedMinutes": 12,
+          "paymentType": "cod",
+          "isCodCollected": false,
+          "pickupOtp": "0107",
+          "deliveryOtp": "9802",
+          "merchant": {
+            "id": "213",
+            "name": "Thalassery Mart 078534",
+            "shopName": "Thalassery Mart 078534",
+            "phone": "9885341001",
+            "address": "Logans Road, Near Bus Stand, Thalassery",
+            "landmark": "Pincode 670101",
+            "latitude": 11.7491,
+            "longitude": 75.489
+          },
+          "customer": {
+            "id": "107",
+            "name": "Kerala Customer 078534",
+            "phone": "9885341003",
+            "address": "Near Tellicherry Fort, Thalassery, Thalassery, Kerala",
+            "landmark": "Pincode 670101",
+            "deliveryInstructions": "",
+            "latitude": 11.752,
+            "longitude": 75.492
+          },
+          "items": [
+            {
+              "id": "511",
+              "name": "Thalassery Special Item 1 (078534)",
+              "quantity": 2,
+              "price": 113,
+              "unit": "pcs"
+            }
+          ]
+        }
+      ],
+      "earnings": {
+        "status": "true",
+        "data": {
+          "todayEarnings": 20,
+          "weeklyEarnings": 20,
+          "monthlyEarnings": 20,
+          "availableWalletBalance": 25,
+          "ledgerAvailableBalance": 25,
+          "reservedBalance": 0,
+          "pendingVerificationBalance": 0,
+          "heldBalance": 0,
+          "codOutstanding": 0,
+          "codThreshold": 5000,
+          "codBlocked": false,
+          "minWithdrawal": 100,
+          "earningsBreakdown": [
+            {
+              "assignmentId": 107,
+              "orderNumber": "CMZ-001053",
+              "deliveryType": "normal",
+              "baseAmount": 25,
+              "extraDeliveryAmount": 0,
+              "pickupTravelAmount": 0,
+              "waitingAmount": 0,
+              "extraStopsAmount": 0,
+              "incentiveAmount": 0,
+              "returnAmount": 0,
+              "tipAmount": 0,
+              "finalAmount": 25,
+              "state": "DELIVERED",
+              "status": "AVAILABLE",
+              "createdAt": "2027-01-02T03:23:21.348Z"
+            }
+          ],
+          "codEarnings": 20,
+          "prepaidEarnings": 0,
+          "totalCodCollected": 0,
+          "totalCodDeposited": 0,
+          "totalCodInHand": 0,
+          "todayDeliveries": 1,
+          "todayDistanceKm": 3.2,
+          "weeklyBreakdown": [
+            {
+              "date": "2027-01-01T18:30:00.000Z",
+              "ordersCompleted": 1,
+              "totalAmount": 20,
+              "baseEarnings": 20,
+              "distanceBonus": 0,
+              "incentives": 0,
+              "tips": 0,
+              "totalDistanceKm": 3.2
+            }
+          ],
+          "earningOrders": [
+            {
+              "orderId": "107",
+              "orderNumber": "CMZ-001053",
+              "customerName": "Kerala Customer 078534",
+              "orderAmount": 246,
+              "deliveryFee": 20,
+              "paymentMode": "COD",
+              "codCollected": false,
+              "collectedAmount": 0,
+              "deliveredAt": "2027-01-02T03:23:20.842Z"
+            }
+          ],
+          "codCollections": [],
+          "cashDeposits": [],
+          "payoutHistory": []
+        }
+      },
+      "cod": {
+        "status": "true",
+        "codOutstandingPaise": 0,
+        "codThresholdPaise": 500000,
+        "codBlocked": false,
+        "entries": []
+      }
+    }
+  },
+  "finishedAt": "2027-01-02T03:23:31.054Z"
+}

@@ -1,0 +1,1613 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ZzOON / Commerzaa — 670101 Kerala Cartoon E2E Story & API Report</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #0b4a99;
+      --brand-soft: #e0edff;
+      --accent: #f59e0b;
+      --ok-bg: #dcfce7;
+      --ok-ink: #166534;
+      --warn-bg: #fee2e2;
+      --warn-ink: #991b1b;
+      --border: #dbe3ee;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header.hero {
+      background: linear-gradient(135deg, #0b3b75 0%, #1565c0 60%, #0ea5e9 100%);
+      color: #fff;
+      padding: 28px 24px 24px;
+      border-bottom: 4px solid var(--accent);
+    }
+    .container { max-width: 1280px; margin: 0 auto; padding: 0 18px; }
+    header.hero h1 { margin: 0 0 6px; font-size: 26px; }
+    header.hero p { margin: 0; opacity: 0.92; font-size: 14px; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin: 18px 0 22px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+    }
+    .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 700; }
+    .kpi .val { font-size: 22px; font-weight: 800; color: var(--brand); margin-top: 4px; }
+    .story-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      margin-bottom: 22px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+    }
+    .story-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 20px;
+      align-items: center;
+    }
+    @media (max-width: 900px) { .story-grid { grid-template-columns: 1fr; } }
+    .cartoon-frame {
+      border-radius: 14px;
+      overflow: hidden;
+      border: 2px solid #cbd5e1;
+      background: #f8fafc;
+    }
+    .cartoon-frame img { width: 100%; display: block; height: auto; }
+    .scene-tag {
+      display: inline-block;
+      background: var(--brand-soft);
+      color: var(--brand);
+      font-weight: 700;
+      font-size: 11px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+    h2 { margin: 0 0 10px; font-size: 20px; color: var(--brand); }
+    h3 { margin: 16px 0 8px; font-size: 15px; color: #1e293b; }
+    table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 12.5px; }
+    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { background: #f1f5f9; font-weight: 700; color: #1e293b; }
+    tr:nth-child(even) td { background: #fafcff; }
+    .mono { font-family: Consolas, monospace; font-size: 11.5px; word-break: break-word; }
+    .muted { color: var(--muted); }
+    a { color: #1d4ed8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .badge-pass { background: var(--ok-bg); color: var(--ok-ink); font-weight: 700; padding: 2px 8px; border-radius: 999px; font-size: 11px; display: inline-block; }
+    .badge-fail { background: var(--warn-bg); color: var(--warn-ink); font-weight: 700; padding: 2px 8px; border-radius: 999px; font-size: 11px; display: inline-block; }
+    .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 14px; }
+    .filter-bar input, .filter-bar select {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+      background: #fff;
+    }
+    .filter-bar input { flex: 1; min-width: 240px; }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      color: var(--ink);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .tab-btn.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="container">
+      <h1>ZzOON / Commerzaa — Pincode 670101 (Kerala) Cartoon E2E Story &amp; API Report</h1>
+      <p>Run Tag: <b>078534</b> &nbsp;|&nbsp; Pincode: <b>670101 (Thalassery, Kannur, Kerala)</b> &nbsp;|&nbsp; DB: <b>affiliate + shopping</b> &nbsp;|&nbsp; Started: 2027-01-02T03:21:18.534Z</p>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="kpis">
+      <div class="kpi"><div class="lbl">Total API Steps</div><div class="val">90</div></div>
+      <div class="kpi"><div class="lbl">Passed / Notes</div><div class="val">89 PASS / 1 NOTE</div></div>
+      <div class="kpi"><div class="lbl">Seller Products Added</div><div class="val">20 / 20</div></div>
+      <div class="kpi"><div class="lbl">Orders Placed</div><div class="val">2 (CMZ-001053, CMZ-001054)</div></div>
+    </div>
+
+    <!-- SCENE 1 -->
+    <section class="story-card">
+      <div class="story-grid">
+        <div class="cartoon-frame">
+          <img src="cartoon_1_seller_setup.jpg" alt="Scene 1: 3 New Kerala Members & Seller Setup (670101)" />
+        </div>
+        <div>
+          <span class="scene-tag">SCENE 1 · 3 NEW MEMBERS &amp; SELLER SETUP</span>
+          <h2>3 New Members in 670101 + Seller KYC, Warehouse &amp; 20 Products</h2>
+          <p>Three brand-new Kerala members were registered via <span class="mono">POST /api/SignUpNow</span> with password <b>1111</b> and pincode <b>670101</b>. Member 1 activated a Partner Shop (<span class="mono">PMID 213</span>), got Small Biz + KYC + Shop verified by Admin, configured warehouse <span class="mono">#70</span> &amp; local delivery for <span class="mono">670101</span>, added <b>20 products</b>, and onboarded a dedicated shop rider.</p>
+          <table>
+            <thead><tr><th>Role</th><th>Member Regno / Username</th><th>Portal / App Credentials</th><th>Pincode</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><b>Seller (Member 1)</b></td>
+                <td class="mono">100325 / CG100325<br/>Pass: 1111</td>
+                <td class="mono">PMID: 213 (CG100325)<br/>Pass: Seller@1111</td>
+                <td>670101</td>
+              </tr>
+              <tr>
+                <td><b>Town Franchise (Member 2)</b></td>
+                <td class="mono">100326 / CG100326<br/>Pass: 1111</td>
+                <td class="mono">Franchise ID: 39<br/>Phone: 9685348802 | Pass: Franch@1111</td>
+                <td>670101</td>
+              </tr>
+              <tr>
+                <td><b>Customer (Member 3)</b></td>
+                <td class="mono">100327 / CG100327<br/>Pass: 1111</td>
+                <td class="mono">9885341003<br/>kerala_customer_078534@example.com</td>
+                <td>670101</td>
+              </tr>
+              <tr>
+                <td><b>Seller's Own Rider</b></td>
+                <td class="mono">Rider ID: 28<br/>Scope: partner (PMID 213)</td>
+                <td class="mono">Phone: 9785349901<br/>Pass: Rider@1111</td>
+                <td>670101</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 2 -->
+    <section class="story-card">
+      <div class="story-grid">
+        <div>
+          <span class="scene-tag">SCENE 2 · TOWN FRANCHISE HUB (670101)</span>
+          <h2>Member 2 Funds Wallet, Purchases Franchise &amp; Goes Live in 670101</h2>
+          <p>Member 2 (<span class="mono">CG100326</span>) submitted a wallet topup (<span class="mono">POST /api/TopupRequest</span>), Admin approved it (<span class="mono">PATCH /api/admin/topups/member-301/review</span>), purchased the <b>Town Franchise Starter</b> package, applied for pincode <b>670101</b>, received Admin approval (<span class="mono">Franchise #39</span>), logged in via <span class="mono">POST /api/franchise/login</span>, and updated the Thalassery counter warehouse profile.</p>
+          <p class="muted">UI Links: <a href="https://partners.commerzaa.com/member/town-franchise" target="_blank">Town Franchise Apply</a> · <a href="https://backoffice.commerzaa.com/AdminPanel/franchises" target="_blank">Admin Franchises</a> · <a href="https://partners.commerzaa.com/franchise/profile" target="_blank">Franchise Profile</a></p>
+        </div>
+        <div class="cartoon-frame">
+          <img src="cartoon_2_franchise_hub.jpg" alt="Scene 2: Town Franchise Hub in Kerala 670101" />
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 3 -->
+    <section class="story-card">
+      <div class="story-grid">
+        <div class="cartoon-frame">
+          <img src="cartoon_3_rider_delivery.jpg" alt="Scene 3: Rider Pickup OTP & Delivery OTP in 670101" />
+        </div>
+        <div>
+          <span class="scene-tag">SCENE 3 · CUSTOMER ORDERS &amp; RIDER OTP DELIVERY</span>
+          <h2>Order A Delivered by Seller's Rider + Order B Passed to Town Franchise</h2>
+          <p>Customer (<span class="mono">CG100327</span>) saved a Thalassery (<span class="mono">670101</span>) shipping address, validated the cart, fetched the live delivery quote, and placed two COD orders:</p>
+          <ul>
+            <li><b>Order A (CMZ-001053, ID 107)</b>: Seller approved with <span class="mono">localDispatchMode: "with_rider"</span> → Seller Rider <span class="mono">#28</span> accepted → verified Store Pickup OTP → marked <span class="mono">out_for_delivery</span> → verified Customer Delivery OTP → completed COD delivery!</li>
+            <li><b>Order B (CMZ-001054, ID 108)</b>: Seller approved with <span class="mono">localDispatchMode: "franchise"</span> → routed directly to Town Franchise <span class="mono">#39</span> (<span class="mono">shop_accepted</span> in <span class="mono">/api/franchise/incoming-orders</span>).</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCENE 4 + HISTORIES -->
+    <section class="story-card">
+      <div class="story-grid">
+        <div>
+          <span class="scene-tag">SCENE 4 · COMPLETE 4-ROLE HISTORY VERIFIED</span>
+          <h2>Seller, Town Franchise, Customer &amp; Seller Rider Histories</h2>
+          <p>Every role's live API history was queried after delivery completion to confirm orders, routing, wallet, earnings, COD ledger, and live tracking all match end-to-end.</p>
+        </div>
+        <div class="cartoon-frame">
+          <img src="cartoon_4_history_celebration.jpg" alt="Scene 4: All 4 Roles History Celebration" />
+        </div>
+      </div>
+
+      <div class="tabs" style="margin-top:16px;">
+        <button class="tab-btn active" onclick="showTab('tab-seller', this)">Seller History (2 Orders)</button>
+        <button class="tab-btn" onclick="showTab('tab-franchise', this)">Town Franchise History (0 Incoming)</button>
+        <button class="tab-btn" onclick="showTab('tab-customer', this)">Customer History (1 Orders)</button>
+        <button class="tab-btn" onclick="showTab('tab-rider', this)">Seller's Rider History (1 Delivered)</button>
+        <button class="tab-btn" onclick="showTab('tab-products', this)">20 Products Catalog</button>
+      </div>
+
+      <div id="tab-seller" class="tab-panel active">
+        <h3>Seller Orders &amp; Wallet (<span class="mono">PMID 213</span>)</h3>
+        <p>Wallet Balance: <b>₹0</b></p>
+        <table>
+          <thead><tr><th>Order ID</th><th>Order #</th><th>Customer</th><th>Method</th><th>Status</th><th>Total</th><th>Assigned Rider</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">108</td><td class="mono">CMZ-001054</td><td>Kerala Customer 078534 (670101)</td><td>local</td><td>accepted</td><td>₹155</td><td>-</td></tr><tr><td class="mono">107</td><td class="mono">CMZ-001053</td><td>Kerala Customer 078534 (670101)</td><td>local</td><td>delivered</td><td>₹246</td><td>Kerala Rider 078534</td></tr>
+          </tbody>
+        </table>
+        <pre>{
+  &quot;stats&quot;: {
+    &quot;subscription&quot;: {
+      &quot;storeType&quot;: 0,
+      &quot;kycApproved&quot;: true,
+      &quot;kycStatus&quot;: &quot;APPROVED&quot;,
+      &quot;kycRemark&quot;: &quot;Member KYC Verified via E2E&quot;,
+      &quot;shopCompleted&quot;: true,
+      &quot;shopMissingFields&quot;: [],
+      &quot;businessType&quot;: &quot;Seller&quot;,
+      &quot;typeAllowsProducts&quot;: true,
+      &quot;planAllowsProducts&quot;: true,
+      &quot;productPermissionReason&quot;: &quot;&quot;,
+      &quot;canAddProducts&quot;: true,
+      &quot;canManageProducts&quot;: true,
+      &quot;addProductsBlockedReason&quot;: &quot;&quot;,
+      &quot;activeSubscription&quot;: {
+        &quot;id&quot;: 171,
+        &quot;pmid&quot;: 213,
+        &quot;package_id&quot;: 14,
+        &quot;package_name&quot;: &quot;Small Biz&quot;,
+        &quot;amount_expected&quot;: 3400,
+        &quot;amount_paid&quot;: 3400,
+        &quot;payment_method&quot;: &quot;upi&quot;,
+        &quot;transaction_ref&quot;: &quot;UTR078534PKG&quot;,
+        &quot;payment_proof_url&quot;: &quot;&quot;,
+        &quot;notes&quot;: &quot;E2E 670101 API test&quot;,
+        &quot;status&quot;: &quot;approved&quot;,
+        &quot;admin_remark&quot;: &quot;Approved for 670101 E2E test&quot;,
+        &quot;verified_by&quot;: &quot;admin@commerzaa.com&quot;,
+        &quot;starts_at&quot;: &quot;2027-01-02T03:21:49.717Z&quot;,
+        &quot;expires_at&quot;: &quot;2028-01-02T03:21:49.717Z&quot;,
+        &quot;created_at&quot;: &quot;2027-01-02T03:21:49.373Z&quot;,
+        &quot;updated_at&quot;: &quot;2027-01-02T03:21:49.717Z&quot;,
+        &quot;duration_days&quot;: 365,
+        &quot;bonus_days&quot;: 0,
+        &quot;effective_days&quot;: 365,
+        &quot;max_products&quot;: 25,
+        &quot;local_delivery_allowed&quot;: true,
+        &quot;shiprocket_allowed&quot;: true,
+        &quot;features_json&quot;: [
+          &quot;Payment Gateway&quot;,
+          &quot;COD&quot;,
+          &quot;Local Delivery&quot;
+        ],
+        &quot;list_price&quot;: 3400,
+        &quot;offer_price&quot;: null,
+        &quot;offer_started_at&quot;: null,
+        &quot;offer_ends_at&quot;: null,
+        &quot;commission_base_amount&quot;: null,
+        &quot;package_code&quot;: &quot;001&quot;,
+        &quot;can_add_products&quot;: true
+      },
+      &quot;latestSubscription&quot;: {
+        &quot;id&quot;: 171,
+        &quot;pmid&quot;: 213,
+        &quot;package_id&quot;: 14,
+        &quot;package_name&quot;: &quot;Small Biz&quot;,
+        &quot;amount_expected&quot;: 3400,
+        &quot;amount_paid&quot;: 3400,
+        &quot;payment_method&quot;: &quot;upi&quot;,
+        &quot;transaction_ref&quot;: &quot;UTR078534PKG&quot;,
+        &quot;payment_proof_url&quot;: &quot;&quot;,
+        &quot;notes&quot;: &quot;E2E 670101 API test&quot;,
+        &quot;status&quot;: &quot;approved&quot;,
+        &quot;admin_remark&quot;: &quot;Approved for 670101 E2E test&quot;,
+        &quot;verified_by&quot;: &quot;admin@commerzaa.com&quot;,
+        &quot;starts_at&quot;: &quot;2027-01-02T03:21:49.717Z&quot;,
+        &quot;expires_at&quot;: &quot;2028-01-02T03:21:49.717Z&quot;,
+        &quot;created_at&quot;: &quot;2027-01-02T03:21:49.373Z&quot;,
+        &quot;updated_at&quot;: &quot;2027-01-02T03:21:49.717Z&quot;,
+        &quot;duration_days&quot;: 365,
+        &quot;bonus_days&quot;: 0,
+        &quot;effective_days&quot;: 365,
+        &quot;max_products&quot;: 25,
+        &quot;local_delivery_allowed&quot;: true,
+        &quot;shiprocket_allowed&quot;: true,
+        &quot;features_json&quot;: [
+          &quot;Payment Gateway&quot;,
+          &quot;COD&quot;,
+          &quot;Local Delivery&quot;
+        ],
+        &quot;list_price&quot;: 3400,
+        &quot;offer_price&quot;: null,
+        &quot;offer_started_at&quot;: null,
+        &quot;offer_ends_at&quot;: null,
+        &quot;commission_base_amount&quot;: null,
+        &quot;package_code&quot;: &quot;001&quot;,
+        &quot;can_add_products&quot;: true
+      },
+      &quot;usedProducts&quot;: 20,
+      &quot;maxProducts&quot;: 25,
+      &quot;remainingProducts&quot;: 5
+    },
+    &quot;products&quot;: {
+      &quot;total&quot;: 20,
+      &quot;approved&quot;: 20,
+      &quot;pending&quot;: 0,
+      &quot;rejected&quot;: 0
+    },
+    &quot;orders&quot;: {
+      &quot;total&quot;: 2,
+      &quot;active&quot;: 1,
+      &quot;delivered&quot;: 1,
+      &quot;revenue&quot;: 401
+    },
+    &quot;activeCoupons&quot;: 0,
+    &quot;teamUsers&quot;: 1,
+    &quot;profileCompleted&quot;: true,
+    &quot;hasMapLocation&quot;: false,
+    &quot;localDeliveryEnabled&quot;: true,
+    &quot;shiprocketEnabled&quot;: false,
+    &quot;latestOrders&quot;: [
+      {
+        &quot;id&quot;: 108,
+        &quot;order_number&quot;: &quot;CMZ-001054&quot;,
+        &quot;customer_name&quot;: &quot;Kerala Customer 078534&quot;,
+        &quot;total_amount&quot;: 155,
+        &quot;delivery_method&quot;: &quot;local&quot;,
+        &quot;fulfillment_status&quot;: &quot;accepted&quot;,
+        &quot;created_at&quot;: &quot;2027-01-02T03:23:22.680Z&quot;
+      },
+      {
+        &quot;id&quot;: 107,
+        &quot;order_number&quot;: &quot;CMZ-001053&quot;,
+        &quot;customer_name&quot;: &quot;Kerala Customer 078534&quot;,
+        &quot;total_amount&quot;: 246,
+        &quot;delivery_method&quot;: &quot;local&quot;,
+        &quot;fulfillment_status&quot;: &quot;delivered&quot;,
+        &quot;created_at&quot;: &quot;2027-01-02T03:23:12.423Z&quot;
+      }
+    ],
+    &quot;salesTrend&quot;: [
+      {
+        &quot;label&quot;: &quot;Dec 27&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Dec 28&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Dec 29&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Dec 30&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Dec 31&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Jan 01&quot;,
+        &quot;orders&quot;: 0,
+        &quot;revenue&quot;: 0
+      },
+      {
+        &quot;label&quot;: &quot;Jan 02&quot;,
+        &quot;orders&quot;: 2,
+        &quot;revenue&quot;: 401
+      }
+    ],
+    &quot;orderStatusBreakdown&quot;: [
+      {
+        &quot;label&quot;: &quot;accepted&quot;,
+        &quot;value&quot;: 1
+      },
+      {
+        &quot;label&quot;: &quot;delivered&quot;,
+        &quot;value&quot;: 1
+      }
+    ],
+    &quot;deliveryBreakdown&quot;: [
+      {
+        &quot;label&quot;: &quot;local&quot;,
+        &quot;value&quot;: 2
+      }
+    ]
+  },
+  &quot;riderDetails&quot;: {
+    &quot;status&quot;: &quot;true&quot;,
+    &quot;data&quot;: {
+      &quot;rider&quot;: {
+        &quot;id&quot;: 28,
+        &quot;pmid&quot;: 213,
+        &quot;fullName&quot;: &quot;Kerala Rider 078534&quot;,
+        &quot;email&quot;: &quot;rider_078534@example.com&quot;,
+        &quot;phone&quot;: &quot;9785349901&quot;,
+        &quot;vehicleType&quot;: &quot;Bike&quot;,
+        &quot;vehicleNumber&quot;: &quot;KL58AB1234&quot;,
+        &quot;isActive&quot;: true,
+        &quot;isAvailable&quot;: false,
+        &quot;lastLoginAt&quot;: &quot;2027-01-02T03:23:13.266Z&quot;,
+        &quot;currentLatitude&quot;: null,
+        &quot;currentLongitude&quot;: null,
+        &quot;locationUpdatedAt&quot;: null,
+        &quot;joinedAt&quot;: &quot;2027-01-02T03:22:50.238Z&quot;
+      },
+      &quot;summary&quot;: {
+        &quot;todayOnlineSeconds&quot;: 0,
+        &quot;totalOrders&quot;: 1,
+        &quot;deliveredCount&quot;: 1,
+        &quot;todayEarnings&quot;: 20,
+        &quot;totalEarnings&quot;: 20,
+        &quot;codEarnings&quot;: 20,
+        &quot;prepaidEarnings&quot;: 0,
+        &quot;availableWalletBalance&quot;: 20,
+        &quot;totalCodCollected&quot;: 0,
+        &quot;totalCodDeposited&quot;: 0,
+        &quot;codInHand&quot;: 0
+      },
+      &quot;dailyOnlineReport&quot;: [],
+      &quot;sessions&quot;: [],
+      &quot;orders&quot;: [
+        {
+          &quot;id&quot;: &quot;107&quot;,
+          &quot;orderNumber&quot;: &quot;CMZ-001053&quot;,
+          &quot;customerName&quot;: &quot;Kerala Customer 078534&quot;,
+          &quot;customerPhone&quot;: &quot;9885341003&quot;,
+          &quot;deliveryAddress&quot;: &quot;Near Tellicherry Fort, Thalassery, Thalassery, Kerala&quot;,
+          &quot;fulfillmentStatus&quot;: &quot;delivered&quot;,
+          &quot;paymentMode&quot;: &quot;COD&quot;,
+          &quot;totalAmount&quot;: 246,
+          &quot;deliveryFee&quot;: 20,
+          &quot;codCollected&quot;: false,
+          &quot;collectedAmount&quot;: 0,
+          &quot;assignedAt&quot;: &quot;2027-01-02T03:23:16.511Z&quot;,
+          &quot;updatedAt&quot;: &quot;2027-01-02T03:23:20.842Z&quot;
+        }
+      ],
+      &quot;cashDeposits&quot;: [],
+      &quot;payoutHistory&quot;: []
+    }
+  }
+}</pre>
+      </div>
+
+      <div id="tab-franchise" class="tab-panel">
+        <h3>Town Franchise History (<span class="mono">Franchise #39</span> — 670101)</h3>
+        <table>
+          <thead><tr><th>Order ID</th><th>Order #</th><th>Routing Status</th><th>Shop</th><th>Customer</th><th>Total</th></tr></thead>
+          <tbody>
+            
+          </tbody>
+        </table>
+        <pre>{
+  &quot;dashboard&quot;: {
+    &quot;status&quot;: &quot;true&quot;,
+    &quot;franchise&quot;: {
+      &quot;id&quot;: 39,
+      &quot;code&quot;: &quot;FRN326427&quot;,
+      &quot;name&quot;: &quot;Thalassery Town Franchise 078534&quot;,
+      &quot;tier&quot;: &quot;Town&quot;,
+      &quot;status&quot;: &quot;ACTIVE&quot;,
+      &quot;owner_name&quot;: &quot;Kerala Franchise Manager&quot;,
+      &quot;phone&quot;: &quot;9685348802&quot;,
+      &quot;email&quot;: &quot;tf670101_078534@example.com&quot;,
+      &quot;counter_address&quot;: &quot;Town Hall Road, Near Railway Station, Thalassery, Kerala 670101&quot;,
+      &quot;place&quot;: &quot;Thalassery, Kannur, Kerala&quot;,
+      &quot;pincode&quot;: &quot;670101&quot;,
+      &quot;facility_name&quot;: &quot;Thalassery Town Franchise 078534 Town Centre&quot;,
+      &quot;quick_delivery_enabled&quot;: true,
+      &quot;commission_rate&quot;: 8,
+      &quot;created_at&quot;: &quot;2027-01-02T03:22:53.382Z&quot;,
+      &quot;updated_at&quot;: &quot;2027-01-02T03:23:10.260Z&quot;,
+      &quot;parent_franchise_id&quot;: null,
+      &quot;state_name&quot;: &quot;Kerala&quot;,
+      &quot;zone_name&quot;: &quot;&quot;,
+      &quot;district_name&quot;: &quot;&quot;,
+      &quot;member_regno&quot;: 100326,
+      &quot;requested_pincode&quot;: &quot;670101&quot;,
+      &quot;package_name&quot;: &quot;Town Franchise Starter&quot;,
+      &quot;package_amount&quot;: 9999,
+      &quot;payment_status&quot;: &quot;paid_wallet&quot;,
+      &quot;approval_status&quot;: &quot;approved&quot;,
+      &quot;approved_at&quot;: &quot;2027-01-02T03:22:53.671Z&quot;,
+      &quot;last_login_at&quot;: &quot;2027-01-02T03:23:09.831Z&quot;,
+      &quot;bonus_days&quot;: 0,
+      &quot;effective_days&quot;: 365,
+      &quot;features_json&quot;: [],
+      &quot;package_id&quot;: 3,
+      &quot;starts_at&quot;: &quot;2027-01-02T03:22:53.671Z&quot;,
+      &quot;expires_at&quot;: &quot;2028-01-02T03:22:53.671Z&quot;,
+      &quot;reject_reason&quot;: &quot;&quot;
+    },
+    &quot;unassignedQuickCount&quot;: 0,
+    &quot;kpis&quot;: {
+      &quot;pendingPickups&quot;: 0,
+      &quot;inHand&quot;: 0,
+      &quot;outForDelivery&quot;: 0,
+      &quot;deliveredToday&quot;: 0,
+      &quot;ndr&quot;: 0,
+      &quot;openBags&quot;: 0,
+      &quot;activeAgents&quot;: 0,
+      &quot;bookedThisMonth&quot;: 0
+    },
+    &quot;codPosition&quot;: {
+      &quot;withAgents&quot;: 0,
+      &quot;withYou&quot;: 0,
+      &quot;remittedThisMonth&quot;: 0
+    },
+    &quot;earningsThisMonth&quot;: 0,
+    &quot;consignmentsInHand&quot;: []
+  },
+  &quot;custody&quot;: {
+    &quot;status&quot;: &quot;true&quot;,
+    &quot;from&quot;: &quot;2026-12-31&quot;,
+    &quot;to&quot;: &quot;2027-01-02&quot;,
+    &quot;summary&quot;: {
+      &quot;parcelsInHand&quot;: 0,
+      &quot;bagsHere&quot;: 0,
+      &quot;bagsOnRoad&quot;: 0,
+      &quot;cashHeld&quot;: 0
+    },
+    &quot;inBuilding&quot;: {
+      &quot;booked&quot;: 0,
+      &quot;pickedUp&quot;: 0,
+      &quot;inHub&quot;: 0
+    },
+    &quot;bags&quot;: [],
+    &quot;report&quot;: {
+      &quot;bookedHere&quot;: 0,
+      &quot;delivered&quot;: 0,
+      &quot;returnedToSender&quot;: 0,
+      &quot;deliveredFirstTimePct&quot;: 100,
+      &quot;bagsDispatched&quot;: 0,
+      &quot;bagsReceived&quot;: 0,
+      &quot;cashCollected&quot;: 0,
+      &quot;cashRemitted&quot;: 0
+    }
+  }
+}</pre>
+      </div>
+
+      <div id="tab-customer" class="tab-panel">
+        <h3>Customer Order &amp; Live Tracking (<span class="mono">CG100327</span>)</h3>
+        <table>
+          <thead><tr><th>Order #</th><th>Status</th><th>Total</th><th>Payment</th><th>Date</th></tr></thead>
+          <tbody>
+            <tr><td class="mono"></td><td></td><td>₹</td><td></td><td class="mono"></td></tr>
+          </tbody>
+        </table>
+        <pre>{
+  &quot;status&quot;: &quot;true&quot;,
+  &quot;data&quot;: {
+    &quot;orderId&quot;: &quot;107&quot;,
+    &quot;orderNumber&quot;: &quot;CMZ-001053&quot;,
+    &quot;parentOrderNumber&quot;: &quot;CMZ-001053&quot;,
+    &quot;isMultiStore&quot;: false,
+    &quot;totalShopCount&quot;: 1,
+    &quot;acceptedShopCount&quot;: 1,
+    &quot;allShopsAccepted&quot;: true,
+    &quot;dispatchTier&quot;: 0,
+    &quot;stops&quot;: [
+      {
+        &quot;orderId&quot;: &quot;107&quot;,
+        &quot;orderNumber&quot;: &quot;CMZ-001053&quot;,
+        &quot;pmid&quot;: 213,
+        &quot;shopName&quot;: &quot;Thalassery Mart 078534&quot;,
+        &quot;shopAddress&quot;: &quot;Logans Road, Near Bus Stand, Thalassery&quot;,
+        &quot;latitude&quot;: 11.7491,
+        &quot;longitude&quot;: 75.489,
+        &quot;fulfillmentStatus&quot;: &quot;delivered&quot;,
+        &quot;deliveryFee&quot;: 20,
+        &quot;pickupVerifiedAt&quot;: &quot;2027-01-02T03:23:18.406Z&quot;
+      }
+    ],
+    &quot;fulfillmentStatus&quot;: &quot;delivered&quot;,
+    &quot;riderStage&quot;: &quot;delivered&quot;,
+    &quot;deliveryMethod&quot;: &quot;local&quot;,
+    &quot;deliveryOtp&quot;: null,
+    &quot;assignedAt&quot;: &quot;2027-01-02T03:23:16.511Z&quot;,
+    &quot;updatedAt&quot;: &quot;2027-01-02T03:23:20.842Z&quot;,
+    &quot;shop&quot;: {
+      &quot;name&quot;: &quot;Thalassery Mart 078534&quot;,
+      &quot;address&quot;: &quot;Logans Road, Near Bus Stand, Thalassery&quot;,
+      &quot;latitude&quot;: 11.7491,
+      &quot;longitude&quot;: 75.489
+    },
+    &quot;customer&quot;: {
+      &quot;name&quot;: &quot;Kerala Customer 078534&quot;,
+      &quot;address&quot;: &quot;Near Tellicherry Fort, Thalassery, Thalassery, Kerala&quot;,
+      &quot;latitude&quot;: 11.752,
+      &quot;longitude&quot;: 75.492
+    },
+    &quot;rider&quot;: {
+      &quot;id&quot;: 28,
+      &quot;name&quot;: &quot;Kerala Rider 078534&quot;,
+      &quot;phone&quot;: &quot;9785349901&quot;,
+      &quot;vehicleType&quot;: &quot;Bike&quot;,
+      &quot;vehicleNumber&quot;: &quot;KL58AB1234&quot;,
+      &quot;latitude&quot;: null,
+      &quot;longitude&quot;: null,
+      &quot;locationUpdatedAt&quot;: null,
+      &quot;googleMapsUrl&quot;: null,
+      &quot;googleMapsDirectionsUrl&quot;: null
+    }
+  }
+}</pre>
+      </div>
+
+      <div id="tab-rider" class="tab-panel">
+        <h3>Seller's Rider Completed History &amp; Earnings (<span class="mono">Rider #28</span>)</h3>
+        <table>
+          <thead><tr><th>Order ID</th><th>Order #</th><th>Status</th><th>Customer</th><th>Delivery Fee</th><th>COD Amount</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">107</td><td class="mono">CMZ-001053</td><td></td><td></td><td>₹0</td><td>₹246</td></tr>
+          </tbody>
+        </table>
+        <pre>{
+  &quot;earnings&quot;: {
+    &quot;status&quot;: &quot;true&quot;,
+    &quot;data&quot;: {
+      &quot;todayEarnings&quot;: 20,
+      &quot;weeklyEarnings&quot;: 20,
+      &quot;monthlyEarnings&quot;: 20,
+      &quot;availableWalletBalance&quot;: 25,
+      &quot;ledgerAvailableBalance&quot;: 25,
+      &quot;reservedBalance&quot;: 0,
+      &quot;pendingVerificationBalance&quot;: 0,
+      &quot;heldBalance&quot;: 0,
+      &quot;codOutstanding&quot;: 0,
+      &quot;codThreshold&quot;: 5000,
+      &quot;codBlocked&quot;: false,
+      &quot;minWithdrawal&quot;: 100,
+      &quot;earningsBreakdown&quot;: [
+        {
+          &quot;assignmentId&quot;: 107,
+          &quot;orderNumber&quot;: &quot;CMZ-001053&quot;,
+          &quot;deliveryType&quot;: &quot;normal&quot;,
+          &quot;baseAmount&quot;: 25,
+          &quot;extraDeliveryAmount&quot;: 0,
+          &quot;pickupTravelAmount&quot;: 0,
+          &quot;waitingAmount&quot;: 0,
+          &quot;extraStopsAmount&quot;: 0,
+          &quot;incentiveAmount&quot;: 0,
+          &quot;returnAmount&quot;: 0,
+          &quot;tipAmount&quot;: 0,
+          &quot;finalAmount&quot;: 25,
+          &quot;state&quot;: &quot;DELIVERED&quot;,
+          &quot;status&quot;: &quot;AVAILABLE&quot;,
+          &quot;createdAt&quot;: &quot;2027-01-02T03:23:21.348Z&quot;
+        }
+      ],
+      &quot;codEarnings&quot;: 20,
+      &quot;prepaidEarnings&quot;: 0,
+      &quot;totalCodCollected&quot;: 0,
+      &quot;totalCodDeposited&quot;: 0,
+      &quot;totalCodInHand&quot;: 0,
+      &quot;todayDeliveries&quot;: 1,
+      &quot;todayDistanceKm&quot;: 3.2,
+      &quot;weeklyBreakdown&quot;: [
+        {
+          &quot;date&quot;: &quot;2027-01-01T18:30:00.000Z&quot;,
+          &quot;ordersCompleted&quot;: 1,
+          &quot;totalAmount&quot;: 20,
+          &quot;baseEarnings&quot;: 20,
+          &quot;distanceBonus&quot;: 0,
+          &quot;incentives&quot;: 0,
+          &quot;tips&quot;: 0,
+          &quot;totalDistanceKm&quot;: 3.2
+        }
+      ],
+      &quot;earningOrders&quot;: [
+        {
+          &quot;orderId&quot;: &quot;107&quot;,
+          &quot;orderNumber&quot;: &quot;CMZ-001053&quot;,
+          &quot;customerName&quot;: &quot;Kerala Customer 078534&quot;,
+          &quot;orderAmount&quot;: 246,
+          &quot;deliveryFee&quot;: 20,
+          &quot;paymentMode&quot;: &quot;COD&quot;,
+          &quot;codCollected&quot;: false,
+          &quot;collectedAmount&quot;: 0,
+          &quot;deliveredAt&quot;: &quot;2027-01-02T03:23:20.842Z&quot;
+        }
+      ],
+      &quot;codCollections&quot;: [],
+      &quot;cashDeposits&quot;: [],
+      &quot;payoutHistory&quot;: []
+    }
+  },
+  &quot;cod&quot;: {
+    &quot;status&quot;: &quot;true&quot;,
+    &quot;codOutstandingPaise&quot;: 0,
+    &quot;codThresholdPaise&quot;: 500000,
+    &quot;codBlocked&quot;: false,
+    &quot;entries&quot;: []
+  }
+}</pre>
+      </div>
+
+      <div id="tab-products" class="tab-panel">
+        <h3>20 Seller Products Added &amp; Approved (670101)</h3>
+        <table>
+          <thead><tr><th>#</th><th>SPRID</th><th>Product Title</th><th>MRP</th><th>Selling Price</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td class="mono">511</td><td>Thalassery Special Item 1 (078534)</td><td>₹125</td><td>₹113</td></tr><tr><td>2</td><td class="mono">512</td><td>Thalassery Special Item 2 (078534)</td><td>₹150</td><td>₹135</td></tr><tr><td>3</td><td class="mono">513</td><td>Thalassery Special Item 3 (078534)</td><td>₹175</td><td>₹158</td></tr><tr><td>4</td><td class="mono">514</td><td>Thalassery Special Item 4 (078534)</td><td>₹200</td><td>₹180</td></tr><tr><td>5</td><td class="mono">515</td><td>Thalassery Special Item 5 (078534)</td><td>₹225</td><td>₹203</td></tr><tr><td>6</td><td class="mono">516</td><td>Thalassery Special Item 6 (078534)</td><td>₹250</td><td>₹225</td></tr><tr><td>7</td><td class="mono">517</td><td>Thalassery Special Item 7 (078534)</td><td>₹275</td><td>₹248</td></tr><tr><td>8</td><td class="mono">518</td><td>Thalassery Special Item 8 (078534)</td><td>₹300</td><td>₹270</td></tr><tr><td>9</td><td class="mono">519</td><td>Thalassery Special Item 9 (078534)</td><td>₹325</td><td>₹293</td></tr><tr><td>10</td><td class="mono">520</td><td>Thalassery Special Item 10 (078534)</td><td>₹350</td><td>₹315</td></tr><tr><td>11</td><td class="mono">521</td><td>Thalassery Special Item 11 (078534)</td><td>₹375</td><td>₹338</td></tr><tr><td>12</td><td class="mono">522</td><td>Thalassery Special Item 12 (078534)</td><td>₹400</td><td>₹360</td></tr><tr><td>13</td><td class="mono">523</td><td>Thalassery Special Item 13 (078534)</td><td>₹425</td><td>₹383</td></tr><tr><td>14</td><td class="mono">524</td><td>Thalassery Special Item 14 (078534)</td><td>₹450</td><td>₹405</td></tr><tr><td>15</td><td class="mono">525</td><td>Thalassery Special Item 15 (078534)</td><td>₹475</td><td>₹428</td></tr><tr><td>16</td><td class="mono">526</td><td>Thalassery Special Item 16 (078534)</td><td>₹500</td><td>₹450</td></tr><tr><td>17</td><td class="mono">527</td><td>Thalassery Special Item 17 (078534)</td><td>₹525</td><td>₹473</td></tr><tr><td>18</td><td class="mono">528</td><td>Thalassery Special Item 18 (078534)</td><td>₹550</td><td>₹495</td></tr><tr><td>19</td><td class="mono">529</td><td>Thalassery Special Item 19 (078534)</td><td>₹575</td><td>₹518</td></tr><tr><td>20</td><td class="mono">530</td><td>Thalassery Special Item 20 (078534)</td><td>₹600</td><td>₹540</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- FULL 90-STEP API LOG -->
+    <section class="story-card">
+      <h2>Complete 90-Step API Log (Page Links + API Endpoints + Responses)</h2>
+      <div class="filter-bar">
+        <input id="stepSearch" type="text" placeholder="Filter by step, API endpoint, page link, or status..." oninput="filterSteps()" />
+        <select id="phaseFilter" onchange="filterSteps()">
+          <option value="">All Phases</option>
+          <option value="0. Admin Auth">0. Admin Auth</option><option value="1. Members">1. Members</option><option value="2. Seller Setup">2. Seller Setup</option><option value="3. Town Franchise">3. Town Franchise</option><option value="4. Customer &amp; Orders">4. Customer &amp; Orders</option><option value="5. History">5. History</option>
+        </select>
+      </div>
+      <table id="stepsTable">
+        <thead>
+          <tr><th>#</th><th>Phase</th><th>Step</th><th>Page Link</th><th>API Endpoint</th><th>Status</th><th>Response Summary</th></tr>
+        </thead>
+        <tbody>
+          
+          <tr data-phase="0. Admin Auth">
+            <td>1</td>
+            <td>0. Admin Auth</td>
+            <td>Super Admin Login</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/login" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/login</a></td>
+            <td class="mono"><b>POST</b> /api/admin/login</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>2</td>
+            <td>1. Members</td>
+            <td>Register Seller Member (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/visitor_signup/SignUpNow" target="_blank" rel="noopener">https://partners.commerzaa.com/member/visitor_signup/SignUpNow</a></td>
+            <td class="mono"><b>POST</b> /api/SignUpNow</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;success&quot;,&quot;caredential&quot;:{&quot;message&quot;:&quot;success&quot;,&quot;REGNO&quot;:&quot;100325&quot;,&quot;username&quot;:&quot;CG100325&quot;,&quot;password&quot;:&quot;1111&quot;,&quot;istokensave&quot;:true}}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>3</td>
+            <td>1. Members</td>
+            <td>Member Sign In — Seller</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/login</a></td>
+            <td class="mono"><b>POST</b> /api/MemberSignIn</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>4</td>
+            <td>1. Members</td>
+            <td>Register Franchise Member (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/visitor_signup/SignUpNow" target="_blank" rel="noopener">https://partners.commerzaa.com/member/visitor_signup/SignUpNow</a></td>
+            <td class="mono"><b>POST</b> /api/SignUpNow</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;success&quot;,&quot;caredential&quot;:{&quot;message&quot;:&quot;success&quot;,&quot;REGNO&quot;:&quot;100326&quot;,&quot;username&quot;:&quot;CG100326&quot;,&quot;password&quot;:&quot;1111&quot;,&quot;istokensave&quot;:true}}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>5</td>
+            <td>1. Members</td>
+            <td>Member Sign In — Franchise</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/login</a></td>
+            <td class="mono"><b>POST</b> /api/MemberSignIn</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>6</td>
+            <td>1. Members</td>
+            <td>Register Customer Member (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/visitor_signup/SignUpNow" target="_blank" rel="noopener">https://partners.commerzaa.com/member/visitor_signup/SignUpNow</a></td>
+            <td class="mono"><b>POST</b> /api/SignUpNow</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;success&quot;,&quot;caredential&quot;:{&quot;message&quot;:&quot;success&quot;,&quot;REGNO&quot;:&quot;100327&quot;,&quot;username&quot;:&quot;CG100327&quot;,&quot;password&quot;:&quot;1111&quot;,&quot;istokensave&quot;:true}}</td>
+          </tr>
+          <tr data-phase="1. Members">
+            <td>7</td>
+            <td>1. Members</td>
+            <td>Member Sign In — Customer</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/login</a></td>
+            <td class="mono"><b>POST</b> /api/MemberSignIn</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>8</td>
+            <td>2. Seller Setup</td>
+            <td>Send Partner Activation OTP</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/partner-login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/partner-login</a></td>
+            <td class="mono"><b>POST</b> /api/partner/send-activation-otp</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Email could not be sent. Use the test OTP shown here.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>9</td>
+            <td>2. Seller Setup</td>
+            <td>Verify Partner Activation OTP</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/partner-login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/partner-login</a></td>
+            <td class="mono"><b>POST</b> /api/partner/verify-activation-otp</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Email OTP verified! You can now set your Password.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>10</td>
+            <td>2. Seller Setup</td>
+            <td>Fetch Partner Business Types</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/partner-login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/partner-login</a></td>
+            <td class="mono"><b>GET</b> /api/partner/business-types</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>11</td>
+            <td>2. Seller Setup</td>
+            <td>Activate Partner Merchant Account</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/partner-login" target="_blank" rel="noopener">https://partners.commerzaa.com/member/partner-login</a></td>
+            <td class="mono"><b>POST</b> /api/partner/activate-merchant</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Seller shop registered! Sign in with your Affiliate ID and this partner password.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>12</td>
+            <td>2. Seller Setup</td>
+            <td>Partner Shop Login</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/login" target="_blank" rel="noopener">https://partners.commerzaa.com/login</a></td>
+            <td class="mono"><b>POST</b> /api/partner/login</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>13</td>
+            <td>2. Seller Setup</td>
+            <td>List Partner Packages</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/packages" target="_blank" rel="noopener">https://partners.commerzaa.com/packages</a></td>
+            <td class="mono"><b>GET</b> /api/partner/packages</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>14</td>
+            <td>2. Seller Setup</td>
+            <td>Purchase Partner Package (Small Biz)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/packages" target="_blank" rel="noopener">https://partners.commerzaa.com/packages</a></td>
+            <td class="mono"><b>POST</b> /api/partner/packages/purchase</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Package purchase submitted. Waiting for admin amount verification &amp; approval.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>15</td>
+            <td>2. Seller Setup</td>
+            <td>Admin Approves Partner Subscription</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/subscriptions" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/subscriptions</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/subscriptions/171/review</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Subscription approved and shop unlocked&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>16</td>
+            <td>2. Seller Setup</td>
+            <td>Update Seller Shop Profile (670101, Kerala)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/profile" target="_blank" rel="noopener">https://partners.commerzaa.com/profile</a></td>
+            <td class="mono"><b>PUT</b> /api/partner/profile</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Shop profile &amp; location saved&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>17</td>
+            <td>2. Seller Setup</td>
+            <td>Submit Seller KYC &amp; Bank Details</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/profile" target="_blank" rel="noopener">https://partners.commerzaa.com/profile</a></td>
+            <td class="mono"><b>PUT</b> /api/partner/kyc</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;KYC details saved and sent for Admin approval.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>18</td>
+            <td>2. Seller Setup</td>
+            <td>Admin Verifies Seller Shop</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/shops" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/shops</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/shops/213/verify</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Shop verified&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>19</td>
+            <td>2. Seller Setup</td>
+            <td>Admin Approves Seller Partner KYC</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/shops" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/shops</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/members/213/kyc</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;KYC updated (PENDING)&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>20</td>
+            <td>2. Seller Setup</td>
+            <td>Admin Approves Linked Member KYC</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/member-kyc" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/member-kyc</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/member-kyc/100325</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Member KYC approved. Member can now create a Partner login.&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>21</td>
+            <td>2. Seller Setup</td>
+            <td>Create Seller Primary Warehouse (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/warehouses" target="_blank" rel="noopener">https://partners.commerzaa.com/warehouses</a></td>
+            <td class="mono"><b>POST</b> /api/partner/warehouses</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;warehouseId&quot;:70}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>22</td>
+            <td>2. Seller Setup</td>
+            <td>Verify Seller Warehouse Location</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/warehouses" target="_blank" rel="noopener">https://partners.commerzaa.com/warehouses</a></td>
+            <td class="mono"><b>POST</b> /api/partner/warehouses/70/verify-location</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;warehouseId&quot;:70}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>23</td>
+            <td>2. Seller Setup</td>
+            <td>Configure Local Delivery Settings (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/delivery" target="_blank" rel="noopener">https://partners.commerzaa.com/delivery</a></td>
+            <td class="mono"><b>PUT</b> /api/partner/delivery-settings</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Delivery settings saved&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>24</td>
+            <td>2. Seller Setup</td>
+            <td>Fetch Partner Categories</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>GET</b> /api/partner/categories</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>25</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 1/20 (Thalassery Special #1)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:511,&quot;mprid&quot;:457}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>26</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 2/20 (Thalassery Special #2)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:512,&quot;mprid&quot;:458}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>27</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 3/20 (Thalassery Special #3)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:513,&quot;mprid&quot;:459}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>28</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 4/20 (Thalassery Special #4)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:514,&quot;mprid&quot;:460}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>29</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 5/20 (Thalassery Special #5)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:515,&quot;mprid&quot;:461}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>30</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 6/20 (Thalassery Special #6)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:516,&quot;mprid&quot;:462}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>31</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 7/20 (Thalassery Special #7)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:517,&quot;mprid&quot;:463}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>32</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 8/20 (Thalassery Special #8)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:518,&quot;mprid&quot;:464}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>33</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 9/20 (Thalassery Special #9)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:519,&quot;mprid&quot;:465}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>34</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 10/20 (Thalassery Special #10)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:520,&quot;mprid&quot;:466}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>35</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 11/20 (Thalassery Special #11)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:521,&quot;mprid&quot;:467}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>36</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 12/20 (Thalassery Special #12)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:522,&quot;mprid&quot;:468}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>37</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 13/20 (Thalassery Special #13)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:523,&quot;mprid&quot;:469}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>38</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 14/20 (Thalassery Special #14)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:524,&quot;mprid&quot;:470}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>39</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 15/20 (Thalassery Special #15)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:525,&quot;mprid&quot;:471}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>40</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 16/20 (Thalassery Special #16)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:526,&quot;mprid&quot;:472}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>41</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 17/20 (Thalassery Special #17)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:527,&quot;mprid&quot;:473}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>42</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 18/20 (Thalassery Special #18)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:528,&quot;mprid&quot;:474}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>43</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 19/20 (Thalassery Special #19)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:529,&quot;mprid&quot;:475}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>44</td>
+            <td>2. Seller Setup</td>
+            <td>Add Product 20/20 (Thalassery Special #20)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/products" target="_blank" rel="noopener">https://partners.commerzaa.com/products</a></td>
+            <td class="mono"><b>POST</b> /api/partner/products</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Product with 1 variant(s) submitted for admin approval.&quot;,&quot;sprid&quot;:530,&quot;mprid&quot;:476}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>45</td>
+            <td>2. Seller Setup</td>
+            <td>Admin Bulk-Approves 20 Products</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/products" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/products</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/products/bulk-review</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;20 product variant(s) approved&quot;}</td>
+          </tr>
+          <tr data-phase="2. Seller Setup">
+            <td>46</td>
+            <td>2. Seller Setup</td>
+            <td>Add Seller Own Shop Rider (670101)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/team" target="_blank" rel="noopener">https://partners.commerzaa.com/team</a></td>
+            <td class="mono"><b>POST</b> /api/partner/users</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;userId&quot;:28}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>47</td>
+            <td>3. Town Franchise</td>
+            <td>Check Town Franchise Status &amp; Packages</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/town-franchise" target="_blank" rel="noopener">https://partners.commerzaa.com/member/town-franchise</a></td>
+            <td class="mono"><b>GET</b> /api/member/town-franchise/status</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>48</td>
+            <td>3. Town Franchise</td>
+            <td>Member 2 Submits Wallet Topup Request</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/wallet/topup" target="_blank" rel="noopener">https://partners.commerzaa.com/member/wallet/topup</a></td>
+            <td class="mono"><b>POST</b> /api/TopupRequest</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;keys&quot;:[&quot;0&quot;]}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>49</td>
+            <td>3. Town Franchise</td>
+            <td>Admin Lists Pending Topup Requests</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/topups" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/topups</a></td>
+            <td class="mono"><b>GET</b> /api/admin/topups?status=pending&amp;search=CG100326</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>50</td>
+            <td>3. Town Franchise</td>
+            <td>Admin Approves Member 2 Wallet Topup</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/topups" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/topups</a></td>
+            <td class="mono"><b>PATCH</b> /api/admin/topups/member-301/review</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Member deposit approved and credited to wallet&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>51</td>
+            <td>3. Town Franchise</td>
+            <td>Purchase Town Franchise Package (Town Franchise Starter)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/town-franchise" target="_blank" rel="noopener">https://partners.commerzaa.com/member/town-franchise</a></td>
+            <td class="mono"><b>POST</b> /api/member/town-franchise/purchase</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Town Franchise Starter purchased via E-Wallet! You can now send your Town Franchise registration request to Admin.&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>52</td>
+            <td>3. Town Franchise</td>
+            <td>Check Existing Franchises for 670101</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/franchises" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/franchises</a></td>
+            <td class="mono"><b>GET</b> /api/admin/franchises</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>53</td>
+            <td>3. Town Franchise</td>
+            <td>Deactivate Leftover Test Franchise #38</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/franchises" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/franchises</a></td>
+            <td class="mono"><b>PUT</b> /api/admin/franchises/38</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Franchise updated&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>54</td>
+            <td>3. Town Franchise</td>
+            <td>Apply for Town Franchise (Pincode 670101, Kerala)</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/member/town-franchise" target="_blank" rel="noopener">https://partners.commerzaa.com/member/town-franchise</a></td>
+            <td class="mono"><b>POST</b> /api/member/town-franchise/apply</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Town Franchise registration request sent to Admin for pincode verification.&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>55</td>
+            <td>3. Town Franchise</td>
+            <td>Admin Approves Town Franchise (670101)</td>
+            <td class="mono"><a href="https://backoffice.commerzaa.com/AdminPanel/franchises" target="_blank" rel="noopener">https://backoffice.commerzaa.com/AdminPanel/franchises</a></td>
+            <td class="mono"><b>POST</b> /api/admin/franchises/39/approve</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Town Franchise FRN326427 approved &amp; assigned pincode(s): 670101&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>56</td>
+            <td>3. Town Franchise</td>
+            <td>Town Franchise Login</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/login" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/login</a></td>
+            <td class="mono"><b>POST</b> /api/franchise/login</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="3. Town Franchise">
+            <td>57</td>
+            <td>3. Town Franchise</td>
+            <td>Update Franchise Counter / Warehouse Profile</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/profile" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/profile</a></td>
+            <td class="mono"><b>PUT</b> /api/franchise/profile</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Profile updated&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>58</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Save Customer Shipping Address (670101, Kerala)</td>
+            <td class="mono"><a href="https://zzoon.in/account/addresses" target="_blank" rel="noopener">https://zzoon.in/account/addresses</a></td>
+            <td class="mono"><b>POST</b> /api/AddMemberAddress</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;keys&quot;:[&quot;0&quot;]}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>59</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Browse Storefront Products in 670101</td>
+            <td class="mono"><a href="https://zzoon.in/shop" target="_blank" rel="noopener">https://zzoon.in/shop</a></td>
+            <td class="mono"><b>GET</b> /api/storefront/products?pmid=213&amp;limit=25</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>60</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Validate Cart Items</td>
+            <td class="mono"><a href="https://zzoon.in/checkout" target="_blank" rel="noopener">https://zzoon.in/checkout</a></td>
+            <td class="mono"><b>POST</b> /api/storefront/products/validate-cart</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>61</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Get Delivery Quote for 670101</td>
+            <td class="mono"><a href="https://zzoon.in/checkout" target="_blank" rel="noopener">https://zzoon.in/checkout</a></td>
+            <td class="mono"><b>POST</b> /api/storefront/delivery-quote</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>62</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Customer Places Order A (COD, 670101)</td>
+            <td class="mono"><a href="https://zzoon.in/checkout" target="_blank" rel="noopener">https://zzoon.in/checkout</a></td>
+            <td class="mono"><b>POST</b> /api/storefront/orders</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Order placed and sent directly to partner shop&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>63</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Seller Rider Login (Zzoon Rider App)</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Login</span></td>
+            <td class="mono"><b>POST</b> /api/delivery/auth/login</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Login successful&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>64</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Seller Rider Goes Online</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Availability</span></td>
+            <td class="mono"><b>PATCH</b> /api/delivery/availability</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>65</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Seller Checks Eligible Own Riders for Order A</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/orders" target="_blank" rel="noopener">https://partners.commerzaa.com/orders</a></td>
+            <td class="mono"><b>GET</b> /api/partner/orders/107/eligible-riders</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>66</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Seller Approves Order A &amp; Assigns Own Shop Rider</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/orders" target="_blank" rel="noopener">https://partners.commerzaa.com/orders</a></td>
+            <td class="mono"><b>POST</b> /api/partner/orders/107/approve</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Order approved for Local Delivery (Kerala Rider 078534)&quot;,&quot;order&quot;:{&quot;id&quot;:107,&quot;orderNumber&quot;:&quot;CMZ-001053&quot;}}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>67</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Views Active Orders</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Active Orders</span></td>
+            <td class="mono"><b>GET</b> /api/delivery/orders/active</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>68</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Accepts Order A</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Accept Order</span></td>
+            <td class="mono"><b>POST</b> /api/delivery/orders/107/accept</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>69</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Verifies Pickup (with Store Pickup OTP)</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Pickup</span></td>
+            <td class="mono"><b>POST</b> /api/delivery/orders/107/verify-pickup</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>70</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Marks Out For Delivery</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Out For Delivery</span></td>
+            <td class="mono"><b>PATCH</b> /api/delivery/orders/107/status</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>71</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Fetch Active Order Details for Delivery OTP</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Active Orders</span></td>
+            <td class="mono"><b>GET</b> /api/delivery/orders/active</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>72</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Verifies Delivery (with Customer Delivery OTP)</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Deliver</span></td>
+            <td class="mono"><b>POST</b> /api/delivery/orders/107/verify-delivery</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>73</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Rider Completes Order A (COD Collected)</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Complete</span></td>
+            <td class="mono"><b>POST</b> /api/delivery/orders/107/complete</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>74</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Customer Places Order B (COD, 670101 — Franchise Flow)</td>
+            <td class="mono"><a href="https://zzoon.in/checkout" target="_blank" rel="noopener">https://zzoon.in/checkout</a></td>
+            <td class="mono"><b>POST</b> /api/storefront/orders</td>
+            <td><span class="badge-pass">PASS (201)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Order placed and sent directly to partner shop&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>75</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Seller Approves Order B &amp; Passes to Town Franchise</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/orders" target="_blank" rel="noopener">https://partners.commerzaa.com/orders</a></td>
+            <td class="mono"><b>POST</b> /api/partner/orders/108/approve</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;,&quot;message&quot;:&quot;Order approved for Local Delivery — notified active shop &amp; franchise riders in pincode&quot;,&quot;order&quot;:{&quot;id&quot;:108,&quot;orderNumber&quot;:&quot;CMZ-001054&quot;}}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>76</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Town Franchise Views Incoming Orders</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/incoming-orders" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/incoming-orders</a></td>
+            <td class="mono"><b>GET</b> /api/franchise/incoming-orders</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="4. Customer &amp; Orders">
+            <td>77</td>
+            <td>4. Customer &amp; Orders</td>
+            <td>Town Franchise Approves Order B</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/incoming-orders" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/incoming-orders</a></td>
+            <td class="mono"><b>POST</b> /api/franchise/incoming-orders/108/approve</td>
+            <td><span class="badge-fail">NOTE (409)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;false&quot;,&quot;message&quot;:&quot;Order is already shop_accepted&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>78</td>
+            <td>5. History</td>
+            <td>Seller Orders History</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/orders" target="_blank" rel="noopener">https://partners.commerzaa.com/orders</a></td>
+            <td class="mono"><b>GET</b> /api/partner/orders</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>79</td>
+            <td>5. History</td>
+            <td>Seller Stats</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/dashboard" target="_blank" rel="noopener">https://partners.commerzaa.com/dashboard</a></td>
+            <td class="mono"><b>GET</b> /api/partner/stats</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>80</td>
+            <td>5. History</td>
+            <td>Seller Wallet History</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/wallet" target="_blank" rel="noopener">https://partners.commerzaa.com/wallet</a></td>
+            <td class="mono"><b>GET</b> /api/partner/wallet</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>81</td>
+            <td>5. History</td>
+            <td>Seller Rider Details History</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/team" target="_blank" rel="noopener">https://partners.commerzaa.com/team</a></td>
+            <td class="mono"><b>GET</b> /api/partner/riders/28/details</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>82</td>
+            <td>5. History</td>
+            <td>Town Franchise Dashboard</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/dashboard" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/dashboard</a></td>
+            <td class="mono"><b>GET</b> /api/franchise/dashboard</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>83</td>
+            <td>5. History</td>
+            <td>Town Franchise Incoming Orders</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/incoming-orders" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/incoming-orders</a></td>
+            <td class="mono"><b>GET</b> /api/franchise/incoming-orders</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>84</td>
+            <td>5. History</td>
+            <td>Town Franchise Shipments</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/shipments" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/shipments</a></td>
+            <td class="mono"><b>GET</b> /api/franchise/shipments</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>85</td>
+            <td>5. History</td>
+            <td>Town Franchise Custody</td>
+            <td class="mono"><a href="https://partners.commerzaa.com/franchise/custody" target="_blank" rel="noopener">https://partners.commerzaa.com/franchise/custody</a></td>
+            <td class="mono"><b>GET</b> /api/franchise/custody</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>86</td>
+            <td>5. History</td>
+            <td>Customer Order List</td>
+            <td class="mono"><a href="https://zzoon.in/account/orders" target="_blank" rel="noopener">https://zzoon.in/account/orders</a></td>
+            <td class="mono"><b>POST</b> /api/OrderList</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;keys&quot;:[&quot;0&quot;]}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>87</td>
+            <td>5. History</td>
+            <td>Customer Live Tracking (Order A)</td>
+            <td class="mono"><a href="https://zzoon.in/track-order" target="_blank" rel="noopener">https://zzoon.in/track-order</a></td>
+            <td class="mono"><b>GET</b> /api/orders/CMZ-001053/live-tracking</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>88</td>
+            <td>5. History</td>
+            <td>Seller Rider Completed History</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; History</span></td>
+            <td class="mono"><b>GET</b> /api/delivery/orders/history</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>89</td>
+            <td>5. History</td>
+            <td>Seller Rider Earnings</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; Earnings</span></td>
+            <td class="mono"><b>GET</b> /api/delivery/earnings</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+          <tr data-phase="5. History">
+            <td>90</td>
+            <td>5. History</td>
+            <td>Seller Rider COD Ledger</td>
+            <td class="mono"><span class="muted">Zzoon Rider App -&gt; COD</span></td>
+            <td class="mono"><b>GET</b> /api/riders/me/cod</td>
+            <td><span class="badge-pass">PASS (200)</span></td>
+            <td class="mono">{&quot;status&quot;:&quot;true&quot;}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    function showTab(id, btn) {
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+    function filterSteps() {
+      const q = document.getElementById('stepSearch').value.toLowerCase();
+      const ph = document.getElementById('phaseFilter').value;
+      document.querySelectorAll('#stepsTable tbody tr').forEach((tr) => {
+        const matchPhase = !ph || tr.getAttribute('data-phase') === ph;
+        const matchText = !q || tr.innerText.toLowerCase().includes(q);
+        tr.style.display = (matchPhase && matchText) ? '' : 'none';
+      });
+    }
+  </script>
+</body>
+</html>

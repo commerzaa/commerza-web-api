@@ -11,6 +11,7 @@ const db = require('../db');
 const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { hashStaffPassword, verifyStaffPassword, checkStrongPassword } = require('../lib/staffPassword');
+const UtilityClass = require('../lib/UtilityClass');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
 const { packageOfferProjection } = require('../lib/packageOffers');
 const { ensurePrimeMeetingSchema } = require('../lib/primeMeetings');
@@ -449,6 +450,27 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
     );
   }
   if (!fr) {
+    const memberRow = await db.queryOne(
+      'affiliate',
+      `SELECT regno FROM dbo.member_master
+       WHERE LOWER(loginid) = LOWER(@raw) OR LOWER(username) = LOWER(@raw)
+          OR (@raw <> '' AND LOWER(emailid) = LOWER(@raw))
+          OR (@mobile <> '' AND mobile IN (@raw, @mobile))
+       LIMIT 1`,
+      { raw: rawCode, mobile: cleanMobile(rawCode) }
+    );
+    if (memberRow?.regno) {
+      fr = await db.queryOne(
+        DB,
+        `SELECT *, (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
+         FROM dbo.commerza_franchises
+         WHERE member_regno = @regno
+         ORDER BY id DESC LIMIT 1`,
+        { regno: Number(memberRow.regno) }
+      );
+    }
+  }
+  if (!fr) {
     return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
   }
   if (String(fr.approval_status || '').toLowerCase() === 'pending') {
@@ -479,12 +501,24 @@ router.post('/api/franchise/login', authLimiter, asyncHandler(async (req, res) =
       ORDER BY CASE WHEN LOWER(pl.loginid) = LOWER(@code) THEN 0 ELSE 1 END, pl.plid ASC
       LIMIT 1`, { regno: Number(fr.member_regno || 0), code: fr.code, email: fr.email || '' });
     const shopCheck = shopLogin ? verifyStaffPassword(shopLogin.password, password) : { valid: false };
-    if (!shopCheck.valid) {
+    let memberPassValid = false;
+    if (!shopCheck.valid && Number(fr.member_regno || 0) > 0) {
+      const encPw = UtilityClass.Encryptword(password);
+      const memMatch = await db.queryOne(
+        'affiliate',
+        `SELECT 1 AS ok FROM dbo.member_login WHERE regno = @regno AND password = @encPw LIMIT 1`,
+        { regno: Number(fr.member_regno), encPw }
+      );
+      memberPassValid = Boolean(memMatch?.ok);
+    }
+    if (!shopCheck.valid && !memberPassValid) {
       return res.status(401).json({ status: 'false', message: 'Invalid franchise credentials' });
     }
-    await db.exec(DB, 'UPDATE dbo.commerza_franchises SET password_hash = @hash, updated_at = NOW() WHERE id = @id', {
-      hash: hashStaffPassword(password), id: fr.id,
-    });
+    if (shopCheck.valid) {
+      await db.exec(DB, 'UPDATE dbo.commerza_franchises SET password_hash = @hash, updated_at = NOW() WHERE id = @id', {
+        id: fr.id, hash: hashStaffPassword(password),
+      });
+    }
   }
 
   // used by Email Ads to find recently active franchises
