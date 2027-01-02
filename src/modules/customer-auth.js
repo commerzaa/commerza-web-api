@@ -43,6 +43,8 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const express = require('express');
+const { geocodeLocation, validCoordPair } = require('../lib/deliveryPricing');
+const { haversineKm } = require('../lib/deliveryDispatch');
 const rateLimit = require('express-rate-limit');
 const db = require('../db');
 const config = require('../config');
@@ -1112,8 +1114,34 @@ router.post('/api/CustomerSaveAddress', customerAuth, asyncHandler(async (req, r
   const firstError = Object.values(errors)[0];
   if (firstError) return res.json({ status: 'false', message: firstError, errors });
 
-  const lat = Number.isFinite(Number(p.Latitude)) && p.Latitude !== '' && p.Latitude !== null ? Number(p.Latitude) : null;
-  const lng = Number.isFinite(Number(p.Longitude)) && p.Longitude !== '' && p.Longitude !== null ? Number(p.Longitude) : null;
+  const hasRawCoords = (p.Latitude !== '' && p.Latitude !== null && p.Latitude !== undefined)
+    || (p.Longitude !== '' && p.Longitude !== null && p.Longitude !== undefined);
+  let lat = null;
+  let lng = null;
+  if (hasRawCoords) {
+    const valid = validCoordPair(p.Latitude, p.Longitude);
+    if (!valid) {
+      return res.json({
+        status: 'false',
+        message: 'Selected map coordinates are invalid.',
+        errors: { pincode: 'Selected map coordinates are invalid. Please pick the location on the map again.' },
+      });
+    }
+    lat = valid.latitude;
+    lng = valid.longitude;
+    const pinGeo = await geocodeLocation({ pincode: a.pincode, city: a.city, state: a.state });
+    if (pinGeo) {
+      const distKm = haversineKm(lat, lng, pinGeo.latitude, pinGeo.longitude);
+      if (distKm > 35) {
+        const msg = `Selected map location is ${distKm} km away from pincode ${a.pincode}. Please move the map pin to pincode ${a.pincode} or update the pincode.`;
+        return res.json({
+          status: 'false',
+          message: msg,
+          errors: { pincode: msg },
+        });
+      }
+    }
+  }
   await ensureAddressCoordColumns();
   const result = await db.tx('shopping', async (t) => {
     const params = {
