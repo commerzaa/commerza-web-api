@@ -238,6 +238,10 @@ function ensurePrimeMeetingSchema() {
 
       -- Meeting pincode: a partner can use (attend) meetings only in pincodes they have access to.
       ALTER TABLE dbo.commerza_franchise_meetings ADD COLUMN IF NOT EXISTS pincode VARCHAR(6);
+      -- A meeting can be open to several pincodes: stored comma-separated ("676307,676101").
+      ALTER TABLE dbo.commerza_franchise_meetings ALTER COLUMN pincode TYPE TEXT;
+      ALTER TABLE dbo.commerza_franchise_meetings ADD COLUMN IF NOT EXISTS meeting_code VARCHAR(12);
+      UPDATE dbo.commerza_franchise_meetings SET meeting_code = attendance_code WHERE meeting_code IS NULL AND attendance_code IS NOT NULL;
       CREATE INDEX IF NOT EXISTS ix_cfm_pincode ON dbo.commerza_franchise_meetings (pincode);
 
       -- Extra pincodes a Prime partner asked for (own registration pincode is always allowed). Admin approves.

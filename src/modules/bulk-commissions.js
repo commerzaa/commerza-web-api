@@ -359,6 +359,9 @@ router.get('/api/admin/bulk-commissions', auth, requireType('admin'), adminAcces
 
 const adminGuard = [auth, requireType('admin'), adminAccess];
 
+/** How admin told the shop about its payment (seller_paid_mode). Payments recorded before this have a PAY_MODES value. */
+const SHOP_CONTACT_MODES = ['call', 'whatsapp', 'meet', 'not_contacted'];
+
 const SETTLEMENTS = `(
   SELECT o.*, ${TOTAL_COMMISSION_SQL} AS commission_total, ${STEP_SQL} AS step,
          COALESCE(NULLIF(spm.companyname, ''), o.supplier_name) AS shop_name, COALESCE(spm.mobileno, o.supplier_mobile) AS shop_mobile,
@@ -525,7 +528,7 @@ router.post('/api/admin/bulk-settlements/:id', ...adminGuard, withSchema, asyncH
     if (action === 'pay_shop') {
       if (o.step === 'delivery') return { error: 'The order is not delivered yet' };
       if (o.step !== 'pay_shop') return { error: o.seller_paid_at ? 'The shop is already paid for this order' : 'Confirm the cash from the Bulk Marketer first' };
-      if (needsMode()) return { error: needsMode() };
+      if (!SHOP_CONTACT_MODES.includes(mode)) return { error: 'Choose how you contacted the shop' };
       const amount = round2(Number(o.total_amount) - Number(o.commission_total));
       await t.exec(
         `UPDATE dbo.commerza_bulk_orders SET seller_paid_at = NOW(), seller_paid_amount = @amount, seller_paid_mode = @mode,

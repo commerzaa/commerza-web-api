@@ -96,7 +96,7 @@ const MEETING_SELECT = `
          to_char(m.start_time, 'HH24:MI') AS start_time,
          to_char(m.end_time, 'HH24:MI') AS end_time,
          m.status, m.franchise_did, m.franchise_name, m.meeting_type_id, t.code AS type_code, t.name AS type_name,
-         m.attendance_code, m.code_generated_at, m.code_expires_at, m.ended_at, m.cancel_reason, m.created_at, m.pincode,
+         m.attendance_code, m.code_generated_at, m.code_expires_at, m.ended_at, m.cancel_reason, m.created_at, m.pincode, m.meeting_code,
          CASE
            WHEN m.status = 'cancelled' THEN 'cancelled'
            WHEN m.status = 'completed' THEN 'completed'
@@ -107,7 +107,20 @@ const MEETING_SELECT = `
   FROM commerza_franchise_meetings m
   JOIN commerza_meeting_types t ON t.id = m.meeting_type_id`;
 
+const MAX_MEETING_PINCODES = 20;
+
+/** Pincodes a meeting is open to (the pincode column holds them comma-separated). */
+function meetingPins(m) {
+  return String((m && m.pincode) || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/** Can a partner with this pincode access (req.access) attend the meeting? Any one matching pincode is enough. */
+function canAttend(m, access) {
+  return meetingPins(m).some((p) => access.pincodes.has(p));
+}
+
 function meetingOut(m, extra = {}) {
+  const pins = meetingPins(m);
   return {
     id: Number(m.id),
     title: m.title,
@@ -121,7 +134,8 @@ function meetingOut(m, extra = {}) {
     stateName: m.state_name,
     cityId: Number(m.ctid_col),
     cityName: m.city_name,
-    pincode: m.pincode || '',
+    pincode: pins.join(', '),
+    pincodes: pins,
     meetingDate: m.meeting_date,
     startTime: m.start_time,
     endTime: m.end_time,
@@ -254,9 +268,20 @@ async function readMeetingBody(body) {
   if (loc.error) return { error: loc.error };
 
   // Pincode of the venue: decides which partners may attend (own pincode + pincodes admin approved for them).
-  const pin = await P.resolvePincode(b.pincode);
-  if (pin.error) return { error: `Venue pincode: ${pin.error}` };
-  if (pin.stateId !== loc.stateId) return { error: `Pincode ${pin.pincode} is in ${pin.stateName}, not ${loc.stateName}` };
+  // Several pincodes may be given, separated by commas; every one must exist and be in the meeting's state.
+  const rawPins = (Array.isArray(b.pincodes) ? b.pincodes.join(',') : String(b.pincode || ''))
+    .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  const pinList = [...new Set(rawPins)];
+  if (!pinList.length) return { error: 'Venue pincode is required' };
+  if (pinList.length > MAX_MEETING_PINCODES) return { error: `At most ${MAX_MEETING_PINCODES} pincodes can be added to a meeting` };
+  const badPin = pinList.find((p) => !/^[1-9]\d{5}$/.test(p));
+  if (badPin) return { error: `Venue pincode: "${badPin}" is not a valid 6-digit pincode` };
+  const pins = await Promise.all(pinList.map((p) => P.resolvePincode(p)));
+  for (let i = 0; i < pins.length; i++) {
+    const pin = pins[i];
+    if (pin.error) return { error: `Venue pincode ${pinList[i]}: ${pin.error}` };
+    if (pin.stateId !== loc.stateId) return { error: `Pincode ${pin.pincode} is in ${pin.stateName}, not ${loc.stateName}` };
+  }
 
   return {
     values: {
@@ -273,9 +298,52 @@ async function readMeetingBody(body) {
       mdate: meetingDate,
       stime: startTime,
       etime: endTime,
-      pincode: pin.pincode,
+      pincode: pins.map((p) => p.pincode).join(','),
     },
   };
+}
+
+/**
+ * A meeting's code is created when it is scheduled and shown to the franchise from then on; it becomes the attendance
+ * code (QR / typed) once the franchise ends the meeting. Unique among meetings that are still to be held or whose code is live.
+ */
+async function newMeetingCode() {
+  for (let i = 0; i < 10; i++) {
+    const c = P.newAttendanceCode();
+    const clash = await db.scalar(DB,
+      `SELECT 1 FROM commerza_franchise_meetings
+       WHERE (status = 'scheduled' AND meeting_code = @c) OR (attendance_code = @c AND code_expires_at > NOW()) LIMIT 1`, { c });
+    if (!clash) return c;
+  }
+  return null;
+}
+
+/**
+ * Opens the code of every meeting whose end time has been reached: the meeting becomes completed and its meeting code
+ * becomes the attendance code, valid for CODE_VALID_MINUTES from the end time. Nobody has to press anything; this runs
+ * before the meeting lists and the code checks.
+ */
+async function openDueCodes() {
+  await P.ensurePrimeMeetingSchema();
+  await db.query(DB,
+    `UPDATE commerza_franchise_meetings
+     SET attendance_code = meeting_code, code_generated_at = meeting_date + end_time,
+         code_expires_at = meeting_date + end_time + make_interval(mins => @mins),
+         ended_at = COALESCE(ended_at, meeting_date + end_time), status = 'completed', updated_at = NOW()
+     WHERE status = 'scheduled' AND meeting_code IS NOT NULL AND meeting_date + end_time <= LOCALTIMESTAMP`,
+    { mins: P.CODE_VALID_MINUTES });
+}
+
+/** Gives a code to meetings scheduled before codes were created at scheduling time. */
+async function fillMeetingCodes(rows) {
+  for (const m of rows) {
+    if (m.meeting_code || m.status === 'cancelled') continue;
+    const c = await newMeetingCode();
+    if (!c) continue;
+    const saved = await db.queryOne(DB,
+      'UPDATE commerza_franchise_meetings SET meeting_code = COALESCE(meeting_code, @c) WHERE id = @id RETURNING meeting_code', { c, id: m.id });
+    m.meeting_code = saved ? saved.meeting_code : c;
+  }
 }
 
 async function franchiseContact(req) {
@@ -310,7 +378,7 @@ router.get('/api/franchise/meeting-types', ...franchiseGuard, asyncHandler(async
 }));
 
 router.get('/api/franchise/meetings', ...franchiseGuard, asyncHandler(async (req, res) => {
-  await P.ensurePrimeMeetingSchema();
+  await openDueCodes();
   const { page, limit, offset } = parsePagination(req.query, 25, 100);
   const status = P.MEETING_STATUSES.includes(String(req.query.status)) ? String(req.query.status) : null;
   const where = `m.franchise_did = @did AND ${whenClause(req.query.when || 'all')} AND (@status::text IS NULL OR m.status = @status)`;
@@ -320,13 +388,16 @@ router.get('/api/franchise/meetings', ...franchiseGuard, asyncHandler(async (req
                   FROM (${MEETING_SELECT} WHERE ${where}) x ORDER BY x.meeting_date DESC, x.start_time DESC LIMIT @limit OFFSET @offset`, params),
     db.scalar(DB, `SELECT COUNT(*)::int FROM commerza_franchise_meetings m WHERE ${where}`, params),
   ]);
+  await fillMeetingCodes(rows);
   res.json({
     status: 'true',
     meetings: rows.map((m) => meetingOut(m, {
       attendees: Number(m.attendees || 0),
       attendanceCode: m.attendance_code && m.code_expires_at && new Date(m.code_expires_at) > new Date() ? m.attendance_code : null,
       codeExpiresAt: m.code_expires_at,
+      meetingCode: m.meeting_code || '',
     })),
+    codeValidMinutes: P.CODE_VALID_MINUTES,
     pagination: buildPagination(page, limit, total),
   });
 }));
@@ -336,16 +407,17 @@ router.post('/api/franchise/meetings', ...franchiseGuard, asyncHandler(async (re
   const { error, values } = await readMeetingBody(req.body);
   if (error) return bad(res, error);
   const contact = await franchiseContact(req);
+  const meetingCode = await newMeetingCode();
   const row = await db.queryOne(DB,
     `INSERT INTO commerza_franchise_meetings
        (franchise_did, franchise_name, franchise_email, meeting_type_id, title, agenda, mode, venue_name, venue_address, landmark,
-        sid, state_name, ctid_col, city_name, meeting_date, start_time, end_time, status, pincode)
+        sid, state_name, ctid_col, city_name, meeting_date, start_time, end_time, status, pincode, meeting_code)
      VALUES (@did, @fname, @femail, @typeId, @title, @agenda, 'offline', @venueName, @venueAddress, @landmark,
-        @sid, @sname, @ctid, @cname, @mdate::date, @stime::time, @etime::time, 'scheduled', @pincode)
+        @sid, @sname, @ctid, @cname, @mdate::date, @stime::time, @etime::time, 'scheduled', @pincode, @meetingCode)
      RETURNING id`,
-    { did: franchiseId(req), fname: contact.name, femail: contact.email, ...values });
+    { did: franchiseId(req), fname: contact.name, femail: contact.email, meetingCode, ...values });
   const m = await db.queryOne(DB, `${MEETING_SELECT} WHERE m.id = @id`, { id: row.id });
-  res.status(201).json({ status: 'true', message: 'Meeting scheduled', meeting: meetingOut(m) });
+  res.status(201).json({ status: 'true', message: 'Meeting scheduled', meeting: meetingOut(m, { meetingCode: m.meeting_code || '' }) });
 }));
 
 router.put('/api/franchise/meetings/:id', ...franchiseGuard, asyncHandler(async (req, res) => {
@@ -380,7 +452,8 @@ router.post('/api/franchise/meetings/:id/cancel', ...franchiseGuard, asyncHandle
 
 /**
  * Ends the meeting and issues the attendance code. Allowed on the meeting day once the start time is reached
- * (the franchise ends it when the meeting is over). Calling again issues a fresh code and restarts its validity.
+ * (the franchise ends it when the meeting is over). The code is the one created when the meeting was
+ * scheduled. Calling again restarts its validity.
  */
 router.post('/api/franchise/meetings/:id/attendance-code', ...franchiseGuard, asyncHandler(async (req, res) => {
   await P.ensurePrimeMeetingSchema();
@@ -391,18 +464,20 @@ router.post('/api/franchise/meetings/:id/attendance-code', ...franchiseGuard, as
   if (m.meeting_date !== now.d) return bad(res, `The attendance code can only be generated on the meeting day (${m.meeting_date})`);
   if (now.t < m.start_time) return bad(res, `The meeting starts at ${m.start_time}; generate the code when the meeting ends`);
 
-  let code = '';
+  // The code created when the meeting was scheduled (the one the franchise already sees in its list) is used, unless
+  // another meeting's live code happens to equal it; then, or for an old meeting without one, a fresh code is issued.
+  const codeFree = async (c) => !(await db.scalar(DB,
+    'SELECT 1 FROM commerza_franchise_meetings WHERE attendance_code = @c AND code_expires_at > NOW() AND id <> @id LIMIT 1', { c, id: m.id }));
+  let code = m.meeting_code && (await codeFree(m.meeting_code)) ? m.meeting_code : '';
   for (let i = 0; i < 10 && !code; i++) {
     const c = P.newAttendanceCode();
-    const clash = await db.scalar(DB,
-      'SELECT 1 FROM commerza_franchise_meetings WHERE attendance_code = @c AND code_expires_at > NOW() AND id <> @id LIMIT 1', { c, id: m.id });
-    if (!clash) code = c;
+    if (await codeFree(c)) code = c;
   }
   if (!code) return res.status(503).json({ status: 'false', message: 'Could not generate a code. Please try again.' });
 
   const row = await db.queryOne(DB,
     `UPDATE commerza_franchise_meetings
-     SET attendance_code = @code, code_generated_at = NOW(),
+     SET attendance_code = @code, meeting_code = @code, code_generated_at = NOW(),
          code_expires_at = NOW() + make_interval(mins => @mins),
          ended_at = COALESCE(ended_at, NOW()), status = 'completed', updated_at = NOW()
      WHERE id = @id
@@ -486,6 +561,7 @@ router.get('/api/partner/prime/meeting-types', ...partnerGuard, requirePrime, as
 }));
 
 router.get('/api/partner/prime/meetings', ...partnerGuard, requirePrime, asyncHandler(async (req, res) => {
+  await openDueCodes();
   const prime = req.prime;
   const { page, limit, offset } = parsePagination(req.query, 20, 100);
   const typeId = optId(req.query.typeId);
@@ -513,7 +589,7 @@ router.get('/api/partner/prime/meetings', ...partnerGuard, requirePrime, asyncHa
     meetings: rows.map((m) => meetingOut(m, {
       attended: Boolean(m.my_scanned_at),
       attendedAt: m.my_scanned_at || null,
-      canAccess: Boolean(m.pincode) && req.access.pincodes.has(m.pincode),
+      canAccess: canAttend(m, req.access),
     })),
     pagination: buildPagination(page, limit, total),
   });
@@ -524,6 +600,7 @@ router.get('/api/partner/prime/meetings', ...partnerGuard, requirePrime, asyncHa
  * code, so the partner page can show the franchise's QR directly. Already-attended meetings are flagged.
  */
 router.get('/api/partner/prime/meetings/active-codes', ...partnerGuard, requirePrime, asyncHandler(async (req, res) => {
+  await openDueCodes();
   const prime = req.prime;
   const rows = await db.query(DB,
     `SELECT x.*, a.scanned_at AS my_scanned_at
@@ -535,7 +612,7 @@ router.get('/api/partner/prime/meetings/active-codes', ...partnerGuard, requireP
     { primeSid: prime.stateId, pmid: Number(req.user.pmid) });
   res.json({
     status: 'true',
-    meetings: rows.filter((m) => m.pincode && req.access.pincodes.has(m.pincode)).map((m) => meetingOut(m, {
+    meetings: rows.filter((m) => canAttend(m, req.access)).map((m) => meetingOut(m, {
       attended: Boolean(m.my_scanned_at),
       attendedAt: m.my_scanned_at || null,
       canAccess: true,
@@ -550,19 +627,20 @@ router.get('/api/partner/prime/meetings/active-codes', ...partnerGuard, requireP
 async function meetingForCode(req, input) {
   const parsed = P.parseAttendanceInput(input);
   if (!/^[A-Z0-9]{4,12}$/.test(parsed.code)) return { error: 'Enter the attendance code shown by the franchise', status: 400 };
+  await openDueCodes();
   const m = await db.queryOne(DB,
     `${MEETING_SELECT}
      WHERE m.attendance_code = @code AND m.code_expires_at > NOW() AND m.status = 'completed'
        AND (@mid::int IS NULL OR m.id = @mid)
      LIMIT 1`,
     { code: parsed.code, mid: parsed.meetingId });
-  if (!m) return { error: 'Invalid or expired attendance code. Ask the franchise for the current code.', status: 400 };
+  if (!m) return { error: `Invalid or expired code. The meeting code works from the meeting's end time, for ${P.CODE_VALID_MINUTES} minutes.`, status: 400 };
   if (req.prime.primeLevel !== 'PRIME_PLUS' && Number(m.sid) !== req.prime.stateId) {
     return { error: `This meeting is in ${m.state_name}. As a Prime Seller you can attend trade tables in ${req.prime.stateName} only.`, status: 403 };
   }
-  if (!m.pincode || !req.access.pincodes.has(m.pincode)) {
+  if (!canAttend(m, req.access)) {
     return {
-      error: `You do not have access to meetings in pincode ${m.pincode || '(not set)'}. Request access to this pincode on the Meetings page; admin approves it.`,
+      error: `You do not have access to meetings in pincode ${meetingPins(m).join(', ') || '(not set)'}. Request access to one of these pincodes on the Meetings page; admin approves it.`,
       status: 403,
       code: 'PINCODE_ACCESS_REQUIRED',
     };
@@ -718,7 +796,7 @@ function adminDateFilters(q) {
 }
 
 router.get('/api/admin/franchise-meetings', ...adminGuard, asyncHandler(async (req, res) => {
-  await P.ensurePrimeMeetingSchema();
+  await openDueCodes();
   const { page, limit, offset } = parsePagination(req.query, 25, 200);
   const { from, to } = adminDateFilters(req.query);
   const status = P.MEETING_STATUSES.includes(String(req.query.status)) ? String(req.query.status) : null;
@@ -737,7 +815,13 @@ router.get('/api/admin/franchise-meetings', ...adminGuard, asyncHandler(async (r
   ]);
   res.json({
     status: 'true',
-    meetings: rows.map((m) => meetingOut(m, { attendees: Number(m.attendees || 0), cancelReason: m.cancel_reason || '' })),
+    meetings: rows.map((m) => meetingOut(m, {
+      attendees: Number(m.attendees || 0),
+      cancelReason: m.cancel_reason || '',
+      // Meeting code, created at scheduling (partners scan / type it once the franchise ends the meeting); live while valid.
+      attendanceCode: m.attendance_code || m.meeting_code || '',
+      codeLive: Boolean(m.attendance_code && m.code_expires_at && new Date(m.code_expires_at) > new Date()),
+    })),
     pagination: buildPagination(page, limit, total),
   });
 }));
