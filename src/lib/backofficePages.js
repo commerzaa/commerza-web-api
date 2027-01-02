@@ -4,6 +4,7 @@
  * cols:   [key, label, sql, type?]   type: date | datetime | money | status
  * fields: [column, label, options]   options: type, required, max, options, lookup, upper, pattern, hint, notNull
  * actions: object = SQL actions run by adminBackoffice.js; array = calls to existing /api/admin routes
+ * enrich: async (rows) => void, fills in values that cannot come from this database's SQL (list rows only)
  */
 const { productOnWebsiteSql } = require('./storeType');
 
@@ -43,11 +44,26 @@ page('create-ticket', {
 });
 
 // ---- Merchant manager
+// Names of the packages running now (admin approved, not expired): the shop's own subscriptions plus every package its
+// member holds (Prime Seller, Bulk, Town Franchise, ...). NULL when there is none.
+const activePackagesSql = `(SELECT string_agg(x.n, ', ' ORDER BY x.n) FROM (
+  SELECT s.package_name AS n FROM commerza_partner_subscriptions s
+   WHERE s.pmid = m.pmid AND s.status = 'approved' AND (s.expires_at IS NULL OR s.expires_at > NOW())
+  UNION
+  SELECT r.package_name FROM commerza_member_package_requests r
+   WHERE r.status = 'approved' AND (r.expires_at IS NULL OR r.expires_at > NOW())
+     AND (r.pmid = m.pmid OR r.member_regno = (SELECT bt.member_regno FROM commerza_partner_business_type bt WHERE bt.pmid = m.pmid))
+) x WHERE x.n <> '')`;
+// The KYC column shows the shop's real KYC (its member's, kept in the affiliate database), not the shop row's default 'PENDING'.
+const realShopKyc = async (rows) => {
+  const statuses = await require('./merchantKyc').shopKycStatuses(rows.map((r) => r._id));
+  rows.forEach((r) => { r.kyc = statuses.get(Number(r._id)) || r.kyc; });
+};
 const shop = (slug, title, where, actions) => page(slug, {
-  title, group: 'Merchant Manager', where, actions, id: 'm.pmid', date: 'm.doc',
+  title, group: 'Merchant Manager', where, actions, id: 'm.pmid', date: 'm.doc', enrich: realShopKyc,
   from: 'portal_master m LEFT JOIN commerza_shop_details d ON d.pmid = m.pmid',
   cols: [['id', 'ID', 'm.pmid'], ['name', 'Company', 'm.companyname'], ['mob', 'Mobile', 'm.mobileno'], ['email', 'Email', 'm.comemailid'], ['city', 'City', 'd.city'],
-  ['gst', 'GST No', "COALESCE(NULLIF(d.gst_number,''), m.gstno)"], ['kyc', 'KYC', "COALESCE(d.kyc_all_status,'PENDING')", 'status'],
+  ['gst', 'GST No', "COALESCE(NULLIF(d.gst_number,''), m.gstno)"], ['pkg', 'Active Packages', activePackagesSql], ['kyc', 'KYC', "COALESCE(d.kyc_all_status,'PENDING')", 'status'],
   ['doc', 'Registered', 'm.doc', 'date'], ['st', 'Status', activeCase('COALESCE(m.active,true)'), 'status']]
 });
 shop('approvedmerchnt', 'Active Merchant List', 'm.isverified = 1 AND COALESCE(m.active,true)',

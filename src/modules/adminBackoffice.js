@@ -236,6 +236,7 @@ router.get('/api/admin/bo/:page', ...pageGuard, handle(async (req, res) => {
   const total = await db.scalar(DB, `SELECT COUNT(*)::int FROM ${def.from} WHERE ${where}`, params);
   const rows = await db.query(DB, `SELECT ${def.id} AS "_id", ${colSql}
     FROM ${def.from} WHERE ${where} ORDER BY ${orderBy} LIMIT @limit OFFSET @offset`, paging);
+  if (def.enrich && rows.length) await def.enrich(rows);
   return res.json({ status: 'true', meta, rows, total: Number(total) });
 }));
 
