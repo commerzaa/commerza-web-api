@@ -30,6 +30,9 @@ if (config.backgroundJobs) {
 
   // Product offers: ended offers go back to the normal selling price (every 5 minutes).
   require('./lib/productOffers').startOfferResetJob();
+
+  // Trade-table meetings: "today is your meeting" to the Prime Sellers at 09:00 on the meeting day (checked every minute).
+  require('./lib/meetingNotifications').startReminderJob();
 }
 
 // Live updates: WebSocket on the same port at /ws (lib/live.js).

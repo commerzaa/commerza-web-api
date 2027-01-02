@@ -243,6 +243,8 @@ function ensurePrimeMeetingSchema() {
       ALTER TABLE dbo.commerza_franchise_meetings ADD COLUMN IF NOT EXISTS meeting_code VARCHAR(12);
       UPDATE dbo.commerza_franchise_meetings SET meeting_code = attendance_code WHERE meeting_code IS NULL AND attendance_code IS NOT NULL;
       CREATE INDEX IF NOT EXISTS ix_cfm_pincode ON dbo.commerza_franchise_meetings (pincode);
+      -- When the "today" reminder went to the Prime Sellers (lib/meetingNotifications.js); NULL = still to send.
+      ALTER TABLE dbo.commerza_franchise_meetings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMP;
 
       -- Extra pincodes a Prime partner asked for (own registration pincode is always allowed). Admin approves.
       CREATE TABLE IF NOT EXISTS dbo.commerza_prime_pincode_access (

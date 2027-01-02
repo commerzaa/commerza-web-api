@@ -57,6 +57,7 @@ const { adminAccess } = require('../lib/adminAccess');
 const { parsePagination, buildPagination } = require('../lib/pagination');
 const { checkText, firstError } = require('../lib/validators');
 const P = require('../lib/primeMeetings');
+const meetingNotes = require('../lib/meetingNotifications');
 const { partnerMenuAccess } = require('../lib/partnerMenuAccess');
 const { packageOfferProjection, resolveOfferChange } = require('../lib/packageOffers');
 const { readPackageCommissions, referralCommissionUpdate, payReferralCommission } = require('../lib/referralCommission');
@@ -417,7 +418,8 @@ router.post('/api/franchise/meetings', ...franchiseGuard, asyncHandler(async (re
      RETURNING id`,
     { did: franchiseId(req), fname: contact.name, femail: contact.email, meetingCode, ...values });
   const m = await db.queryOne(DB, `${MEETING_SELECT} WHERE m.id = @id`, { id: row.id });
-  res.status(201).json({ status: 'true', message: 'Meeting scheduled', meeting: meetingOut(m, { meetingCode: m.meeting_code || '' }) });
+  meetingNotes.meetingScheduled(m);
+  res.status(201).json({ status: 'true', message: 'Meeting scheduled. Prime Sellers of these pincodes are being notified.', meeting: meetingOut(m, { meetingCode: m.meeting_code || '' }) });
 }));
 
 router.put('/api/franchise/meetings/:id', ...franchiseGuard, asyncHandler(async (req, res) => {
@@ -430,11 +432,14 @@ router.put('/api/franchise/meetings/:id', ...franchiseGuard, asyncHandler(async 
   await db.query(DB,
     `UPDATE commerza_franchise_meetings SET meeting_type_id = @typeId, title = @title, agenda = @agenda, venue_name = @venueName,
        venue_address = @venueAddress, landmark = @landmark, sid = @sid, state_name = @sname, ctid_col = @ctid, city_name = @cname,
-       meeting_date = @mdate::date, start_time = @stime::time, end_time = @etime::time, pincode = @pincode, updated_at = NOW()
+       meeting_date = @mdate::date, start_time = @stime::time, end_time = @etime::time, pincode = @pincode, updated_at = NOW(),
+       reminder_sent_at = CASE WHEN meeting_date <> @mdate::date THEN NULL ELSE reminder_sent_at END
      WHERE id = @id`,
     { id: m.id, ...values });
   const updated = await db.queryOne(DB, `${MEETING_SELECT} WHERE m.id = @id`, { id: m.id });
-  res.json({ status: 'true', message: 'Meeting updated', meeting: meetingOut(updated) });
+  const changed = meetingNotes.changesOf(m, updated).length > 0;
+  meetingNotes.meetingUpdated(m, updated);
+  res.json({ status: 'true', message: changed ? 'Meeting updated. Prime Sellers are being notified of the change.' : 'Meeting updated', meeting: meetingOut(updated) });
 }));
 
 router.post('/api/franchise/meetings/:id/cancel', ...franchiseGuard, asyncHandler(async (req, res) => {
@@ -447,7 +452,8 @@ router.post('/api/franchise/meetings/:id/cancel', ...franchiseGuard, asyncHandle
     `UPDATE commerza_franchise_meetings SET status = 'cancelled', cancel_reason = @reason, attendance_code = NULL,
        code_expires_at = NULL, updated_at = NOW() WHERE id = @id`,
     { id: m.id, reason });
-  res.json({ status: 'true', message: 'Meeting cancelled' });
+  meetingNotes.meetingCancelled(m, reason);
+  res.json({ status: 'true', message: 'Meeting cancelled. Prime Sellers are being notified.' });
 }));
 
 /**
