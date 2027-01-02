@@ -537,7 +537,7 @@ async function notifyAssignedShopRider(order, rider) {
      VALUES
        (@uid, @orderId, @orderNumber, @parentNo, @pmid, @orderSource, 1, @title, @body, 0, FALSE)
      ON CONFLICT (uid, order_id) DO UPDATE
-       SET title = EXCLUDED.title, body = EXCLUDED.body, is_read = FALSE`,
+       SET title = EXCLUDED.title, body = EXCLUDED.body, is_read = FALSE, declined_at = NULL, created_at = NOW()`,
     {
       uid: Number(rider.id),
       orderId: Number(order.id),

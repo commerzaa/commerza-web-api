@@ -2678,6 +2678,29 @@ router.post('/api/partner/warehouses/:id/sync-shiprocket', ...guard, requireAppr
   })).filter((location) => location.id && location.name && location.pincode === warehousePin);
   const pickupLocationId = String(req.body?.pickupLocationId || '').trim();
   if (!pickupLocationId) {
+    if (locations.length === 0) {
+      const shop = await db.queryOne(DB, 'SELECT companyname, comemailid, mobileno FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid });
+      const ensured = await shiprocket.ensurePickupLocationForWarehouse({ warehouse, shop });
+      if (ensured?.id && ensured?.name) {
+        const updated = await db.queryOne(
+          DB,
+          `UPDATE dbo.commerza_warehouses
+           SET shiprocket_pickup_location_id = @pickupLocationId,
+               shiprocket_pickup_location_name = @pickupLocationName,
+               shiprocket_verified = TRUE, updated_at = NOW()
+           WHERE id = @id AND pmid = @pmid AND is_active = TRUE
+           RETURNING *`,
+          { id, pmid, pickupLocationId: String(ensured.id), pickupLocationName: String(ensured.name) }
+        );
+        return res.json({
+          status: 'true',
+          locations: [{ id: String(ensured.id), name: String(ensured.name), pincode: warehousePin }],
+          warehouse: updated,
+          warehousePincode: warehousePin,
+          message: 'Shiprocket pickup location registered and linked to this warehouse.',
+        });
+      }
+    }
     return res.json({ status: 'true', locations, warehousePincode: warehousePin });
   }
   const selected = locations.find((location) => location.id === pickupLocationId);
@@ -2754,11 +2777,11 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
     `INSERT INTO commerza_shop_delivery_settings (
        pmid, local_delivery_enabled, local_pincodes, local_radius_km, local_fee, per_km_fee, included_distance_km, local_eta_text,
        local_rider_type, shiprocket_enabled, shiprocket_pickup_location,
-       default_weight_kg, default_length_cm, default_breadth_cm, default_height_cm, updated_at
+       default_weight_kg, default_length_cm, default_breadth_cm, default_height_cm, delivery_verified, updated_at
      ) VALUES (
        @pmid, @localEnabled, @localPincodes, @localRadius, @localFee, @perKmFee, @includedDistance, @localEta,
        @riderType, @srEnabled, @srPickup,
-       @w, @l, @br, @h, NOW()
+       @w, @l, @br, @h, true, NOW()
      )
      ON CONFLICT (pmid) DO UPDATE SET
        local_delivery_enabled = EXCLUDED.local_delivery_enabled,
@@ -2775,6 +2798,7 @@ router.put('/api/partner/delivery-settings', ...guard, requireApprovedSubscripti
        default_length_cm = EXCLUDED.default_length_cm,
        default_breadth_cm = EXCLUDED.default_breadth_cm,
        default_height_cm = EXCLUDED.default_height_cm,
+       delivery_verified = true,
        updated_at = NOW()`,
     {
       pmid,
@@ -5393,13 +5417,13 @@ router.post('/api/storefront/orders', optionalAuth, asyncHandler(async (req, res
   }
   const reqDeliveryMode = String(b.deliveryMethod || 'auto').trim().toLowerCase();
   if (reqDeliveryMode === 'local') {
-    const outOfLocal5Km = quote.stores.filter((s) => s.distanceKm == null || s.distanceKm > 5);
-    if (outOfLocal5Km.length > 0) {
+    const outOfLocalRange = quote.stores.filter((s) => s.distanceKm == null || s.distanceKm > Number(s.localRadiusKm || 5));
+    if (outOfLocalRange.length > 0) {
       return res.status(400).json({
         status: 'false',
         code: 'LOCAL_RANGE_EXCEEDED',
-        message: 'For local delivery, all selected stores must be within 5 km by road.',
-        stores: outOfLocal5Km.map((s) => ({ pmid: s.pmid, storeName: s.storeName, distanceKm: s.distanceKm })),
+        message: 'For local delivery, all selected stores must be within their configured local delivery road radius.',
+        stores: outOfLocalRange.map((s) => ({ pmid: s.pmid, storeName: s.storeName, distanceKm: s.distanceKm, localRadiusKm: s.localRadiusKm })),
       });
     }
   }
@@ -6261,6 +6285,15 @@ router.post('/api/partner/orders/:id/dispatch-riders', ...guard, asyncHandler(as
   if (String(order.fulfillment_status || '') === 'cancelled' || String(order.fulfillment_status || '') === 'delivered') {
     return res.status(400).json({ status: 'false', message: 'Cannot dispatch a completed or cancelled order' });
   }
+  if (order.assigned_delivery_user_id) {
+    await notifyAssignedShopRider(order, { id: Number(order.assigned_delivery_user_id) });
+    const riderLabel = String(order.assigned_delivery_name || '').trim() || `Rider #${order.assigned_delivery_user_id}`;
+    return res.json({
+      status: 'true',
+      message: `Notification sent to assigned rider (${riderLabel}) on Zzoon Rider App.`,
+      notifiedCount: 1,
+    });
+  }
   const targetTier = Number(req.body?.tier || 3);
   const dispatchInfo = await startOrEscalateLocalDispatch(order, { targetTier });
   const notifiedCount = Array.isArray(dispatchInfo?.notified) ? dispatchInfo.notified.length : 0;
@@ -6468,6 +6501,8 @@ router.patch('/api/partner/orders/:id/assign-delivery', ...guard, requireApprove
   );
   const updatedRow = updatedRows.find((r) => Number(r.id) === id) || updatedRows[0];
   if (!updatedRow) return res.status(404).json({ status: 'false', message: 'Order not found' });
+
+  await notifyAssignedShopRider({ ...beforeAssign, id, pmid }, rider);
 
   if (updatedRow.fulfillment_status === 'out_for_delivery') {
     await orderSms.sendDeliveryOtp(id);

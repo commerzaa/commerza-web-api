@@ -682,12 +682,35 @@ router.put('/api/franchise/password', ...guard, asyncHandler(async (req, res) =>
 }));
 
 // ---- Agents ----
+let agentRiderColsReady = false;
+async function ensureAgentRiderTypeColumns() {
+  if (agentRiderColsReady) return;
+  await db.exec(
+    DB,
+    `ALTER TABLE dbo.commerza_franchise_agents
+       ADD COLUMN IF NOT EXISTS rider_type varchar(20) NOT NULL DEFAULT 'full_time';
+     ALTER TABLE dbo.commerza_partner_staff
+       ADD COLUMN IF NOT EXISTS employment_type varchar(20) NOT NULL DEFAULT 'full_time';`
+  );
+  agentRiderColsReady = true;
+}
+
 router.get('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await ensureAgentRiderTypeColumns();
   const fid = Number(req.user.franchiseId);
   const agents = await db.query(
     DB,
-    'SELECT * FROM dbo.commerza_franchise_agents WHERE franchise_id = @fid ORDER BY is_active DESC, name ASC',
+    `SELECT a.*,
+            COALESCE(NULLIF(a.rider_type, ''), ps.employment_type, 'full_time') AS rider_type,
+            COALESCE(ps.email, '') AS email,
+            COALESCE(NULLIF(ps.vehicle_type, ''), 'Bike') AS vehicle_type,
+            COALESCE(ps.license_number, '') AS license_number
+     FROM dbo.commerza_franchise_agents a
+     LEFT JOIN dbo.commerza_partner_staff ps
+       ON ps.franchise_id = a.franchise_id AND ps.phone = a.phone AND ps.user_type = 'delivery_boy'
+     WHERE a.franchise_id = @fid
+     ORDER BY a.is_active DESC, a.id DESC`,
     { fid }
   );
   res.json({ status: 'true', agents });
@@ -746,48 +769,115 @@ router.get('/api/franchise/agents/:id/details', ...guard, asyncHandler(async (re
 
 router.post('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await ensureAgentRiderTypeColumns();
   const fid = Number(req.user.franchiseId);
-  const v = await readAgentBody(req.body, fid, 0);
+  const v = await readAgentBody(req.body, fid, 0, false);
   if (v.error) return bad(res, v.error);
-  const agent = await db.queryOne(
-    DB,
-    `INSERT INTO dbo.commerza_franchise_agents (franchise_id, name, phone, vehicle_no)
-     VALUES (@fid, @name, @phone, @vehicle_no) RETURNING *`,
-    { fid, ...v.values }
-  );
-  res.status(201).json({ status: 'true', message: 'Delivery agent added', agent });
+
+  const frPin = String(await db.scalar(DB, "SELECT COALESCE(pincode, '') FROM dbo.commerza_franchises WHERE id = @fid LIMIT 1", { fid }) || '').trim() || '670101';
+  const staffEmail = v.values.email || `agent_${v.values.phone}@zzoon.in`;
+  const staffPwHash = hashStaffPassword(v.values.password);
+
+  const agent = await db.tx(DB, async (t) => {
+    const row = await t.queryOne(
+      `INSERT INTO dbo.commerza_franchise_agents (franchise_id, name, phone, vehicle_no, rider_type)
+       VALUES (@fid, @name, @phone, @vehicle_no, @rider_type) RETURNING *`,
+      { fid, name: v.values.name, phone: v.values.phone, vehicle_no: v.values.vehicle_no, rider_type: v.values.rider_type }
+    );
+    const existingStaff = await t.queryOne(
+      `SELECT id FROM dbo.commerza_partner_staff WHERE phone = @phone OR LOWER(email) = LOWER(@email) LIMIT 1`,
+      { phone: v.values.phone, email: staffEmail }
+    );
+    if (existingStaff) {
+      await t.exec(
+        `UPDATE dbo.commerza_partner_staff
+         SET full_name = @name, email = @email, phone = @phone, password = @pw,
+             vehicle_type = @vType, vehicle_number = @vNo, license_number = @lic,
+             rider_scope = 'franchise', employment_type = @empType, franchise_id = @fid, pincode = @pin, is_active = true, updated_at = NOW()
+         WHERE id = @id`,
+        { id: existingStaff.id, name: v.values.name, email: staffEmail, phone: v.values.phone, pw: staffPwHash, vType: v.values.vehicle_type, vNo: v.values.vehicle_no, lic: v.values.license_number, empType: v.values.rider_type, fid, pin: frPin }
+      );
+    } else {
+      await t.exec(
+        `INSERT INTO dbo.commerza_partner_staff
+           (pmid, user_type, role, full_name, email, phone, password, vehicle_type, vehicle_number, license_number, rider_scope, employment_type, franchise_id, pincode, is_active)
+         VALUES
+           (0, 'delivery_boy', 'delivery_boy', @name, @email, @phone, @pw, @vType, @vNo, @lic, 'franchise', @empType, @fid, @pin, true)`,
+        { name: v.values.name, email: staffEmail, phone: v.values.phone, pw: staffPwHash, vType: v.values.vehicle_type, vNo: v.values.vehicle_no, lic: v.values.license_number, empType: v.values.rider_type, fid, pin: frPin }
+      );
+    }
+    return row;
+  });
+  res.status(201).json({ status: 'true', message: 'Delivery agent added (Rider App login ready)', agent });
 }));
 
-async function readAgentBody(body, fid, exceptId) {
+async function readAgentBody(body, fid, exceptId, isEdit = false) {
   const b = body || {};
   const name = str(b.name);
   const phone = cleanMobile(b.phone);
+  const email = str(b.email).toLowerCase();
+  const password = String(b.password || '');
+  const rider_type = str(b.rider_type).toLowerCase() === 'part_time' ? 'part_time' : 'full_time';
+  const vehicle_type = ['Bike', 'Scooter', 'Van', 'Cycle'].includes(str(b.vehicle_type)) ? str(b.vehicle_type) : 'Bike';
   const vehicle_no = str(b.vehicle_no).toUpperCase();
+  const license_number = str(b.license_number).toUpperCase();
   const err = firstError([
     checkText(name, 'Agent name', { required: true, min: 2, max: 150 }),
     name && !/^[A-Za-z][A-Za-z .'-]*$/.test(name) ? 'Agent name can contain only letters, spaces, dots and hyphens' : null,
     checkMobile(phone, 'Agent phone'),
+    email ? checkEmail(email, { required: false, max: 150 }) : null,
+    !isEdit ? (password.length < 4 ? 'Rider App password must be at least 4 characters' : null) : (password && password.length < 4 ? 'Rider App password must be at least 4 characters' : null),
     checkVehicle(vehicle_no),
   ]);
   if (err) return { error: err };
   const dup = await db.queryOne(DB, 'SELECT id FROM dbo.commerza_franchise_agents WHERE franchise_id = @fid AND phone = @phone AND id <> @id LIMIT 1', { fid, phone, id: exceptId });
   if (dup) return { error: 'You already have an agent with this phone number' };
-  return { values: { name, phone, vehicle_no } };
+  return { values: { name, phone, email, password, rider_type, vehicle_type, vehicle_no, license_number } };
 }
 
 router.put('/api/franchise/agents/:id', ...guard, asyncHandler(async (req, res) => {
   await ensureCommerzaSchema();
+  await ensureAgentRiderTypeColumns();
   const fid = Number(req.user.franchiseId);
   const id = posId(req.params.id);
   const existing = id && await db.queryOne(DB, 'SELECT * FROM dbo.commerza_franchise_agents WHERE id = @id AND franchise_id = @fid', { id, fid });
   if (!existing) return res.status(404).json({ status: 'false', message: 'Agent not found' });
-  const v = await readAgentBody(req.body, fid, id);
+  const v = await readAgentBody(req.body, fid, id, true);
   if (v.error) return bad(res, v.error);
-  const agent = await db.queryOne(
-    DB,
-    'UPDATE dbo.commerza_franchise_agents SET name = @name, phone = @phone, vehicle_no = @vehicle_no WHERE id = @id RETURNING *',
-    { id, ...v.values }
-  );
+
+  const agent = await db.tx(DB, async (t) => {
+    const row = await t.queryOne(
+      'UPDATE dbo.commerza_franchise_agents SET name = @name, phone = @phone, vehicle_no = @vehicle_no, rider_type = @rider_type WHERE id = @id RETURNING *',
+      { id, name: v.values.name, phone: v.values.phone, vehicle_no: v.values.vehicle_no, rider_type: v.values.rider_type }
+    );
+    await t.exec(
+      `UPDATE dbo.commerza_partner_staff
+       SET full_name = @name,
+           phone = @phone,
+           email = CASE WHEN @email <> '' THEN @email ELSE email END,
+           vehicle_type = @vType,
+           vehicle_number = @vNo,
+           license_number = CASE WHEN @lic <> '' THEN @lic ELSE license_number END,
+           employment_type = @empType,
+           password = CASE WHEN @pw <> '' THEN @pwHash ELSE password END,
+           updated_at = NOW()
+       WHERE franchise_id = @fid AND phone = @oldPhone`,
+      {
+        name: v.values.name,
+        phone: v.values.phone,
+        email: v.values.email,
+        vType: v.values.vehicle_type,
+        vNo: v.values.vehicle_no,
+        lic: v.values.license_number,
+        empType: v.values.rider_type,
+        pw: v.values.password,
+        pwHash: v.values.password ? hashStaffPassword(v.values.password) : '',
+        fid,
+        oldPhone: existing.phone,
+      }
+    );
+    return row;
+  });
   res.json({ status: 'true', message: 'Agent updated', agent });
 }));
 

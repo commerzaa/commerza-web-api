@@ -5,6 +5,7 @@ const db = require('../db');
 const { auth, requireType } = require('../middleware/auth');
 const asyncHandler = require('../middleware/asyncHandler');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
+const { roadDistanceKm } = require('../lib/deliveryPricing');
 const { str, checkText, checkNumber, firstError } = require('../lib/validators');
 const { cleanMobile, checkMobile, checkPin } = require('../lib/franchiseValidation');
 
@@ -211,7 +212,10 @@ async function computeParcelQuote({
     return { error: 'Verified From and To Latitude & Longitude coordinates are required.' };
   }
 
-  const distanceKm = hasCoords ? haversineKm(Number(senderLat), Number(senderLng), Number(receiverLat), Number(receiverLng)) : 0;
+  const road = hasCoords
+    ? await roadDistanceKm(Number(senderLat), Number(senderLng), Number(receiverLat), Number(receiverLng))
+    : { distanceKm: 0, distanceSource: '' };
+  const distanceKm = road.distanceKm;
   const len = boxType ? Number(boxType.length_cm) : Number(lengthCm || 0);
   const br = boxType ? Number(boxType.breadth_cm) : Number(breadthCm || 0);
   const ht = boxType ? Number(boxType.height_cm) : Number(heightCm || 0);
@@ -247,6 +251,7 @@ async function computeParcelQuote({
     boxType,
     quote: {
       distanceKm,
+      distanceSource: road.distanceSource,
       actualWeightKg: actualKg,
       volumetricWeightKg,
       chargeableWeightKg,
@@ -624,7 +629,8 @@ router.post('/api/member/parcel-orders/verify-location', ...memberGuard, asyncHa
   if (!validCoords(b.senderLat, b.senderLng) || !validCoords(b.receiverLat, b.receiverLng)) {
     return res.status(400).json({ status: 'false', message: 'Valid From and To Latitude & Longitude are required.' });
   }
-  const distanceKm = haversineKm(Number(b.senderLat), Number(b.senderLng), Number(b.receiverLat), Number(b.receiverLng));
+  const road = await roadDistanceKm(Number(b.senderLat), Number(b.senderLng), Number(b.receiverLat), Number(b.receiverLng));
+  const distanceKm = road.distanceKm;
   const [originFranchise, destinationFranchise, settings] = await Promise.all([
     findActiveFranchiseByPincode(b.senderPincode),
     findActiveFranchiseByPincode(b.receiverPincode),
@@ -637,6 +643,7 @@ router.post('/api/member/parcel-orders/verify-location', ...memberGuard, asyncHa
     status: 'true',
     verified: true,
     distanceKm,
+    distanceSource: road.distanceSource,
     originFranchise,
     destinationFranchise,
     routingType: originFranchise && destinationFranchise && Number(originFranchise.id) === Number(destinationFranchise.id)

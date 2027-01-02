@@ -787,8 +787,8 @@ router.get('/api/storefront/stores', readLimiter, asyncHandler(async (_req, res)
       localDelivery: Boolean(r.local_delivery_enabled),
       deliveryEta: String(r.local_eta_text || 'Same day / Next day').trim(),
       localRadiusKm: Number.isFinite(Number(r.local_radius_km)) && Number(r.local_radius_km) > 0
-        ? Math.min(Number(r.local_radius_km), 5)
-        : 5,
+        ? Math.min(Number(r.local_radius_km), 200)
+        : 10,
       latitude: r.store_lat != null && Number.isFinite(Number(r.store_lat)) ? Number(r.store_lat) : null,
       longitude: r.store_lng != null && Number.isFinite(Number(r.store_lng)) ? Number(r.store_lng) : null,
       shiprocketEnabled: Boolean(r.shiprocket_enabled),
