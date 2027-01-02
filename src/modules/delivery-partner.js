@@ -6,7 +6,14 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { authLimiter } = require('../lib/rateLimiters');
 const { hashStaffPassword, verifyStaffPassword } = require('../lib/staffPassword');
 const { ensureCommerzaSchema } = require('../lib/commerzaSchema');
-const { DEFAULT_RADIUS_KM, HAVERSINE_SQL, haversineKm, ensureDispatchSchema } = require('../lib/deliveryDispatch');
+const {
+  DEFAULT_RADIUS_KM,
+  HAVERSINE_SQL,
+  haversineKm,
+  ensureDispatchSchema,
+  getRiderEffectivePincodes,
+  recordRiderDeclineAndMaybeEscalate,
+} = require('../lib/deliveryDispatch');
 const { createSession, rotateSession, revokeSession, ensureRefreshTokenTable } = require('../lib/refreshTokens');
 const sms = require('../lib/sms');
 const { checkEmailVerifiedToken, sendEmailOtpFor, verifyEmailOtpFor } = require('./email-otp');
@@ -152,6 +159,8 @@ function formatOrderForApp(row) {
     parentOrderNumber: String(row.parent_order_number || row.order_number || `CMZ-${row.id}`),
     isMultiStore: Boolean(row.is_multi_store),
     dispatchTier: Number(row.dispatch_tier || 0),
+    alreadyPicked: Boolean(row.already_picked),
+    pickedByName: String(row.picked_by_name || ''),
     pickupVerifiedAt: row.pickup_verified_at || null,
     createdAt: row.created_at,
     deliveredAt: row.fulfillment_status === 'delivered' ? row.updated_at : null,
@@ -386,17 +395,37 @@ router.post('/api/delivery/auth/register', authLimiter, asyncHandler(async (req,
     ? rawScope
     : (req.body?.franchiseId ? 'franchise' : (req.body?.pmid ? 'partner' : 'part_time'));
   const franchiseId = req.body?.franchiseId ? parseInt(req.body.franchiseId, 10) || null : null;
+  let requestedPincode = String(req.body?.pincode || '').trim();
+  if (!requestedPincode) {
+    if (riderScope === 'partner') {
+      requestedPincode = String(await db.scalar(DB, 'SELECT COALESCE(pincode, \'\') FROM portal_master WHERE pmid = @pmid LIMIT 1', { pmid }) || '').trim();
+    } else if (riderScope === 'franchise' && franchiseId) {
+      requestedPincode = String(await db.scalar(
+        DB,
+        `SELECT COALESCE(NULLIF(TRIM(f.pincode), ''), (SELECT fp.pincode FROM dbo.commerza_franchise_pincodes fp WHERE fp.franchise_id = f.id AND fp.is_active = TRUE LIMIT 1), '')
+         FROM dbo.commerza_franchises f WHERE f.id = @fid LIMIT 1`,
+        { fid: franchiseId }
+      ) || '').trim();
+    } else if (riderScope === 'part_time') {
+      requestedPincode = '676552';
+    }
+  }
+  if (!/^\d{6}$/.test(requestedPincode)) {
+    return res.status(400).json({ status: 'false', message: 'Delivery pincode (6 digits) is required' });
+  }
   const pwHash = hashStaffPassword(password);
   const created = await db.queryOne(
     DB,
     `INSERT INTO dbo.commerza_partner_staff (
        pmid, full_name, email, phone, password, role, user_type,
-       vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, is_available, is_active
+       vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, pincode, is_available, is_active
      ) VALUES (
        @pmid, @fullName, @email, @phone, @pwHash, 'delivery_boy', 'delivery_boy',
-       @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId, FALSE, TRUE
-     ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, is_available, created_at`,
-    { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber, riderScope, franchiseId }
+       @vehicleType, @vehicleNumber, @licenseNumber, @riderScope, @franchiseId,
+       @requestedPincode,
+       FALSE, TRUE
+     ) RETURNING id, pmid, full_name, email, phone, vehicle_type, vehicle_number, license_number, rider_scope, franchise_id, pincode, is_available, created_at`,
+    { pmid, fullName, email, phone, pwHash, vehicleType, vehicleNumber, licenseNumber, riderScope, franchiseId, requestedPincode }
   );
 
   const hub = await db.queryOne(
@@ -1275,33 +1304,59 @@ router.get('/api/delivery/orders/active', ...guard, asyncHandler(async (req, res
   res.json({ status: 'true', data: await formatOrderWithStops(row) });
 }));
 
+async function fetchRiderDispatchContext(uid) {
+  return db.queryOne(
+    DB,
+    `SELECT u.current_latitude, u.current_longitude,
+            COALESCE(u.rider_scope, 'partner') AS rider_scope,
+            u.franchise_id,
+            COALESCE(TRIM(u.pincode), '') AS raw_pincode,
+            COALESCE(TRIM(pm.pincode), '') AS partner_shop_pincode,
+            COALESCE(TRIM(f.pincode), '') AS franchise_primary_pincode,
+            ARRAY(
+              SELECT fp.pincode FROM dbo.commerza_franchise_pincodes fp
+              WHERE fp.franchise_id = u.franchise_id AND fp.is_active = TRUE
+            ) AS franchise_extra_pincodes
+     FROM dbo.commerza_partner_staff u
+     LEFT JOIN portal_master pm ON pm.pmid = u.pmid
+     LEFT JOIN dbo.commerza_franchises f ON f.id = u.franchise_id
+     WHERE u.id = @uid LIMIT 1`,
+    { uid }
+  );
+}
+
 function buildNearbyOrderFilter(rider) {
   const notifiedClause = `EXISTS (SELECT 1 FROM dbo.commerza_delivery_notifications dn WHERE dn.order_id = o.id AND dn.uid = @uid)`;
   const riderScope = String(rider?.rider_scope || 'partner').toLowerCase();
-  const riderPincode = String(rider?.pincode || '').trim();
+  const riderPincodes = getRiderEffectivePincodes(rider || {});
   const franchiseId = rider?.franchise_id != null ? Number(rider.franchise_id) : null;
   const hasRiderCoords = rider?.current_latitude != null && rider?.current_longitude != null;
 
-  const shopPincodeExpr = `COALESCE(NULLIF(w.pincode, ''), pm.pincode, '')`;
-  const pincodeMatchClause = riderPincode ? `(${shopPincodeExpr} = @riderPincode)` : 'FALSE';
+  const shopPincodeExpr = `COALESCE(NULLIF(TRIM(w.pincode), ''), NULLIF(TRIM(pm.pincode), ''), NULLIF(TRIM(o.delivery_pincode), ''), '')`;
+  const pincodeMatchClause = riderPincodes.length > 0
+    ? `(${shopPincodeExpr} = ANY(@riderPincodes::text[]))`
+    : 'FALSE';
 
-  let scopeTierClause = 'FALSE';
+  // Both active partner riders and franchise riders in the same pincode get immediate equal access
+  // (no partner priority delay). Part-time riders only see orders once escalated to tier >= 3
+  // (after 1 minute or when all notified shop/franchise riders decline).
+  const isPartTimeScope = riderScope === 'part_time' || riderScope === 'network';
+  let scopeFallbackClause = 'FALSE';
   if (riderScope === 'partner') {
-    scopeTierClause = `(o.pmid = @pmid AND COALESCE(o.dispatch_tier, 0) >= 0)`;
+    scopeFallbackClause = riderPincodes.length === 0 ? `(o.pmid = @pmid)` : 'FALSE';
   } else if (riderScope === 'franchise') {
-    scopeTierClause = `(COALESCE(o.dispatch_tier, 0) >= 2 AND (@franchiseId::bigint IS NULL OR r.franchise_id IS NULL OR r.franchise_id = @franchiseId::bigint))`;
-  } else {
-    scopeTierClause = `(COALESCE(o.dispatch_tier, 0) >= 3)`;
+    scopeFallbackClause = riderPincodes.length === 0
+      ? `(@franchiseId::bigint IS NOT NULL AND r.franchise_id = @franchiseId::bigint)`
+      : 'FALSE';
   }
 
+  const tierGate = isPartTimeScope ? 'COALESCE(o.dispatch_tier, 0) >= 3' : 'TRUE';
+
   if (!hasRiderCoords) {
-    const locationClause = riderScope === 'partner'
-      ? `(${pincodeMatchClause} OR @riderPincode = '')`
-      : pincodeMatchClause;
     return {
       distSelect: '0.8::numeric AS pickup_distance_km',
-      radiusWhere: `(${notifiedClause} OR (${scopeTierClause} AND ${locationClause}))`,
-      params: { riderPincode, franchiseId },
+      radiusWhere: `(${notifiedClause} OR (${tierGate} AND (${pincodeMatchClause} OR ${scopeFallbackClause})))`,
+      params: { riderPincodes, franchiseId },
     };
   }
 
@@ -1312,16 +1367,15 @@ function buildNearbyOrderFilter(rider) {
     'COALESCE(w.longitude, sd.longitude)'
   );
   const coordWithinRadius = `(COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL AND ${distExpr} <= @radiusKm)`;
-  const fallbackNoShopCoords = `(COALESCE(w.latitude, sd.latitude) IS NULL AND (${pincodeMatchClause} OR ${riderScope === 'partner' ? '@riderPincode = \'\'' : 'FALSE'}))`;
 
   return {
     distSelect: `CASE WHEN COALESCE(w.latitude, sd.latitude) IS NOT NULL AND COALESCE(w.longitude, sd.longitude) IS NOT NULL THEN ${distExpr} ELSE 0.8 END AS pickup_distance_km`,
-    radiusWhere: `(${notifiedClause} OR (${scopeTierClause} AND (${coordWithinRadius} OR ${fallbackNoShopCoords})))`,
+    radiusWhere: `(${notifiedClause} OR (${tierGate} AND (${pincodeMatchClause} OR ${scopeFallbackClause} OR (${shopPincodeExpr} = '' AND ${coordWithinRadius}))))`,
     params: {
       riderLat: Number(rider.current_latitude),
       riderLng: Number(rider.current_longitude),
       radiusKm: Math.max(DEFAULT_RADIUS_KM, 10),
-      riderPincode,
+      riderPincodes,
       franchiseId,
     },
   };
@@ -1331,14 +1385,7 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
   await ensureDeliveryColumns();
   const pmid = Number(req.user.pmid);
   // Only orders confirmed by the partner for local delivery (not shiprocket, not unconfirmed pending)
-  const rider = await db.queryOne(
-    DB,
-    `SELECT current_latitude, current_longitude,
-            COALESCE(rider_scope, 'partner') AS rider_scope,
-            franchise_id, COALESCE(pincode, '') AS pincode
-     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
-    { uid: req.user.uid }
-  );
+  const rider = await fetchRiderDispatchContext(req.user.uid);
   const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
 
   const row = await db.queryOne(
@@ -1377,6 +1424,12 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
          AND o.assigned_delivery_user_id IS NULL
          AND o.fulfillment_status IN ('accepted', 'preparing')
          AND NOT EXISTS (
+           SELECT 1 FROM dbo.commerza_delivery_notifications dn_dec
+           WHERE (dn_dec.order_id = o.id OR dn_dec.parent_order_number = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number))
+             AND dn_dec.uid = @uid
+             AND dn_dec.declined_at IS NOT NULL
+         )
+         AND NOT EXISTS (
            SELECT 1 FROM dbo.commerza_orders so
            WHERE COALESCE(NULLIF(so.parent_order_number, ''), so.order_number) = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number)
              AND lower(COALESCE(so.delivery_method, '')) = 'local'
@@ -1397,14 +1450,7 @@ router.get('/api/delivery/orders/incoming', ...guard, asyncHandler(async (req, r
 router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const pmid = Number(req.user.pmid);
-  const rider = await db.queryOne(
-    DB,
-    `SELECT current_latitude, current_longitude,
-            COALESCE(rider_scope, 'partner') AS rider_scope,
-            franchise_id, COALESCE(pincode, '') AS pincode
-     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
-    { uid: req.user.uid }
-  );
+  const rider = await fetchRiderDispatchContext(req.user.uid);
   const { distSelect, radiusWhere, params } = buildNearbyOrderFilter(rider);
 
   const rows = await db.query(
@@ -1417,7 +1463,9 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
             COALESCE(NULLIF(w.pincode, ''), pm.pincode) AS shop_pincode,
             pm.mobileno AS shop_phone,
             ca.shortaddress AS ca_shortaddress, ca.landmark AS ca_landmark, ca.cityname AS ca_cityname, ca.pincode AS ca_pincode,
-            ${distSelect}
+            ${distSelect},
+            (o.assigned_delivery_user_id IS NOT NULL AND o.assigned_delivery_user_id <> @uid) AS already_picked,
+            COALESCE(o.assigned_delivery_name, '') AS picked_by_name
      FROM dbo.commerza_orders o
      LEFT JOIN portal_master pm ON pm.pmid = o.pmid
      LEFT JOIN dbo.commerza_shop_details sd ON sd.pmid = o.pmid
@@ -1438,9 +1486,30 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
        LIMIT 1
      ) ca ON TRUE
      WHERE o.delivery_method = 'local'
-       AND ${radiusWhere}
-       AND o.assigned_delivery_user_id IS NULL
-       AND o.fulfillment_status IN ('accepted', 'preparing')
+       AND (
+         (
+           ${radiusWhere}
+           AND o.assigned_delivery_user_id IS NULL
+           AND o.fulfillment_status IN ('accepted', 'preparing')
+           AND NOT EXISTS (
+             SELECT 1 FROM dbo.commerza_delivery_notifications dn_dec
+             WHERE (dn_dec.order_id = o.id OR dn_dec.parent_order_number = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number))
+               AND dn_dec.uid = @uid
+               AND dn_dec.declined_at IS NOT NULL
+           )
+         )
+         OR (
+           o.assigned_delivery_user_id IS NOT NULL
+           AND o.assigned_delivery_user_id <> @uid
+           AND o.fulfillment_status IN ('accepted', 'preparing', 'out_for_delivery')
+           AND o.assigned_at >= NOW() - INTERVAL '60 minutes'
+           AND EXISTS (
+             SELECT 1 FROM dbo.commerza_delivery_notifications dn
+             WHERE (dn.order_id = o.id OR dn.parent_order_number = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number))
+               AND dn.uid = @uid
+           )
+         )
+       )
        AND NOT EXISTS (
          SELECT 1 FROM dbo.commerza_orders so
          WHERE COALESCE(NULLIF(so.parent_order_number, ''), so.order_number) = COALESCE(NULLIF(o.parent_order_number, ''), o.order_number)
@@ -1448,6 +1517,7 @@ router.get('/api/delivery/orders/available', ...guard, asyncHandler(async (req, 
            AND lower(COALESCE(so.fulfillment_status, '')) = 'pending'
        )
      ORDER BY
+       CASE WHEN o.assigned_delivery_user_id IS NULL THEN 0 ELSE 1 END,
        CASE lower(COALESCE(o.priority, 'normal')) WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
        pickup_distance_km ASC,
        o.id DESC
@@ -1487,7 +1557,9 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   const id = parseInt(req.params.id, 10);
   const rider = await db.queryOne(
     DB,
-    'SELECT full_name, phone, is_active, current_latitude, current_longitude FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1',
+    `SELECT full_name, phone, is_active, COALESCE(rider_scope, 'partner') AS rider_scope,
+            current_latitude, current_longitude
+     FROM dbo.commerza_partner_staff WHERE id = @uid LIMIT 1`,
     { uid: req.user.uid }
   );
   if (!rider || !rider.is_active) {
@@ -1522,7 +1594,7 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
       return { error: 'RIDER_HAS_ACTIVE_ORDER', activeOrderNumber: existingActive.parent_order_number };
     }
     const siblings = await t.query(
-      `SELECT id, pmid, order_number, delivery_method, fulfillment_status, assigned_delivery_user_id
+      `SELECT id, pmid, order_number, delivery_method, fulfillment_status, assigned_delivery_user_id, dispatch_tier
        FROM dbo.commerza_orders
        WHERE COALESCE(NULLIF(parent_order_number, ''), order_number) = @parentNo
          AND lower(COALESCE(delivery_method, '')) = 'local'
@@ -1536,6 +1608,21 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
     }
     if (siblings.some((s) => s.assigned_delivery_user_id != null && Number(s.assigned_delivery_user_id) !== Number(req.user.uid))) {
       return { error: 'ORDER_ALREADY_ASSIGNED' };
+    }
+    if (siblings.every((s) => String(s.fulfillment_status || '').toLowerCase() === 'delivered')) {
+      return { error: 'NOT_AVAILABLE' };
+    }
+    const rScope = String(rider.rider_scope || 'partner').toLowerCase();
+    if ((rScope === 'part_time' || rScope === 'network') && !siblings.some((s) => Number(s.dispatch_tier || 0) >= 3)) {
+      const hasNotif = await t.queryOne(
+        `SELECT id FROM dbo.commerza_delivery_notifications
+         WHERE uid = @uid AND (order_id = ANY(@ids::int[]) OR parent_order_number = @parentNo)
+         LIMIT 1`,
+        { uid: req.user.uid, ids: siblings.map((s) => Number(s.id)), parentNo }
+      );
+      if (!hasNotif) {
+        return { error: 'WAIT_FOR_DISPATCH_WINDOW' };
+      }
     }
     const siblingIds = siblings.map((s) => Number(s.id));
     await t.exec(
@@ -1577,6 +1664,13 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
       status: 'false',
       code: 'ORDER_ALREADY_ASSIGNED',
       message: 'Order already picked by another delivery partner',
+    });
+  }
+  if (txResult.error === 'WAIT_FOR_DISPATCH_WINDOW') {
+    return res.status(409).json({
+      status: 'false',
+      code: 'WAIT_FOR_DISPATCH_WINDOW',
+      message: 'This order is currently open to shop and franchise riders first.',
     });
   }
   if (!txResult.ok) {
@@ -1631,10 +1725,40 @@ router.post('/api/delivery/orders/:id/accept', ...guard, asyncHandler(async (req
   res.json({ status: 'true', data: formatted });
 }));
 
+router.post('/api/delivery/orders/:id/decline', ...guard, asyncHandler(async (req, res) => {
+  await ensureDeliveryColumns();
+  const id = parseInt(req.params.id, 10);
+  const reason = String(req.body?.reason || '').trim();
+  const result = await recordRiderDeclineAndMaybeEscalate(id, req.user.uid, reason);
+  if (!result.ok && result.reason === 'not_found') {
+    return res.status(404).json({ status: 'false', message: 'Order not found' });
+  }
+  res.json({
+    status: 'true',
+    declined: true,
+    alreadyAssigned: Boolean(result.alreadyAssigned),
+    escalatedToPartTime: Boolean(result.escalatedToPartTime),
+    notifiedPartTimeCount: Number(result.notifiedPartTimeCount || 0),
+  });
+}));
+
 router.patch('/api/delivery/orders/:id/status', ...guard, asyncHandler(async (req, res) => {
   await ensureDeliveryColumns();
   const id = parseInt(req.params.id, 10);
   const appStatus = String(req.body?.status || '').trim();
+  // Backwards compatibility: if a rider declines an unassigned order via status='cancelled'/'declined',
+  // record the rider decline (and escalate to part-time if all declined) without cancelling the customer's order.
+  if (appStatus === 'declined' || appStatus === 'cancelled') {
+    const existing = await db.queryOne(
+      DB,
+      'SELECT assigned_delivery_user_id FROM dbo.commerza_orders WHERE id = @id LIMIT 1',
+      { id }
+    );
+    if (existing && existing.assigned_delivery_user_id == null) {
+      const dec = await recordRiderDeclineAndMaybeEscalate(id, req.user.uid, req.body?.reason || '');
+      return res.json({ status: 'true', declined: true, ...dec });
+    }
+  }
   const mapToDb = {
     headingToPickup: 'accepted',
     atPickup: 'preparing',
@@ -1934,7 +2058,7 @@ router.get('/api/delivery/notifications', ...guard, asyncHandler(async (req, res
   const rows = await db.query(
     DB,
     `SELECT n.id, n.order_id, n.order_number, n.order_source, n.title, n.body,
-    n.distance_km, n.is_read, n.created_at,
+    n.distance_km, n.is_read, n.declined_at, n.created_at,
     o.assigned_delivery_user_id, o.fulfillment_status
      FROM dbo.commerza_delivery_notifications n
      LEFT JOIN dbo.commerza_orders o ON o.id = n.order_id
@@ -1950,19 +2074,20 @@ router.get('/api/delivery/notifications', ...guard, asyncHandler(async (req, res
       const pickedByOther =
         r.assigned_delivery_user_id != null &&
         Number(r.assigned_delivery_user_id) !== Number(req.user.uid);
+      const declinedByMe = r.declined_at != null;
       return {
         id: String(r.id),
-        title: pickedByOther ? `${ r.title }(Picked)` : r.title,
+        title: pickedByOther ? `${r.title} (Picked)` : (declinedByMe ? `${r.title} (Declined)` : r.title),
         body: pickedByOther
           ? `Already picked by another delivery partner.`
-          : r.body,
+          : (declinedByMe ? 'Declined by you.' : r.body),
         timestamp: r.created_at,
         category: 'order',
-        isRead: Boolean(r.is_read) || pickedByOther,
+        isRead: Boolean(r.is_read) || pickedByOther || declinedByMe,
         relatedOrderId: String(r.order_id),
         orderSource: r.order_source,
         distanceKm: Number(r.distance_km || 0),
-        isAvailable: !pickedByOther && r.assigned_delivery_user_id == null,
+        isAvailable: !pickedByOther && !declinedByMe && r.assigned_delivery_user_id == null,
       };
     }),
   });

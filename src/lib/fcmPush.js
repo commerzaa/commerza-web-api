@@ -85,10 +85,31 @@ async function sendToTokens(tokens, title, body, data = {}, fcmOpts = {}) {
   for (const token of cleanTokens) {
     try {
       const isDataOnly = stringData.type === 'order_picked' || stringData.dataOnly === 'true';
-      const isRiderAlert =
-        stringData.type === 'new_local_order' ||
+      const isNewOrderAlert = stringData.type === 'new_local_order' || stringData.type === 'new_order';
+      const isEarningAlert =
         stringData.type === 'delivery_earning' ||
         stringData.type === 'earning';
+      const androidNotification = isNewOrderAlert
+        ? {
+            channel_id: 'zzoon_rider_high_alert_v4',
+            sound: 'rider_high_alert',
+            default_vibrate_timings: false,
+            vibrate_timings: ['0s', '0.5s', '0.2s', '0.5s', '0.2s', '0.5s'],
+            notification_priority: 'PRIORITY_MAX',
+          }
+        : isEarningAlert
+          ? {
+              channel_id: 'zzoon_rider_alerts_v2',
+              default_sound: true,
+              default_vibrate_timings: true,
+              notification_priority: 'PRIORITY_HIGH',
+            }
+          : {
+              channel_id: 'commerzaa_alerts',
+              default_sound: true,
+              default_vibrate_timings: true,
+              notification_priority: 'PRIORITY_HIGH',
+            };
       const payload = isDataOnly
         ? {
             message: {
@@ -100,19 +121,19 @@ async function sendToTokens(tokens, title, body, data = {}, fcmOpts = {}) {
         : {
             message: {
               token,
-              notification: { title: String(title || 'ZzOON'), body: String(body || '') },
+              notification: { title: String(title || 'Commerzaa'), body: String(body || '') },
               data: stringData,
-              android: isRiderAlert
-                ? {
-                    priority: 'high',
-                    notification: {
-                      channel_id: 'zzoon_rider_alerts_v2',
-                      default_sound: true,
-                      default_vibrate_timings: true,
-                      notification_priority: 'PRIORITY_MAX',
-                    },
-                  }
-                : { priority: 'high' },
+              android: {
+                priority: 'high',
+                notification: androidNotification,
+              },
+              apns: {
+                payload: {
+                  aps: {
+                    sound: 'default',
+                  },
+                },
+              },
             },
           };
       const res = await axios.post(fcmUrlFor(targetProjectId), payload, {
@@ -247,6 +268,50 @@ async function sendTestCustomerNotification(identifier, {
   };
 }
 
+async function notifyMemberByRegno(regno, title, body, data = {}) {
+  const r = Number(regno || 0);
+  if (!Number.isInteger(r) || r <= 0) return 0;
+  try {
+    await ensureFcmColumns();
+    const rows = await db.query(
+      DB,
+      `SELECT clid, fcm_token FROM dbo.tbl_customerlogin
+       WHERE member_regno = @r AND COALESCE(active, 1) = 1`,
+      { r }
+    );
+    let sent = 0;
+    for (const row of rows) {
+      await saveCustomerNotification(row.clid, title, body, data);
+      if (row.fcm_token) {
+        sent += await sendToTokens([row.fcm_token], title, body, data);
+      }
+    }
+    return sent;
+  } catch (e) {
+    console.error('[fcm] notifyMemberByRegno:', e.message);
+    return 0;
+  }
+}
+
+async function notifyAllCustomers(title, body, data = {}) {
+  try {
+    await ensureFcmColumns();
+    const rows = await db.query(
+      DB,
+      `SELECT DISTINCT fcm_token
+       FROM dbo.tbl_customerlogin
+       WHERE COALESCE(active, 1) = 1 AND COALESCE(fcm_token, '') <> ''
+       LIMIT 1000`
+    );
+    const tokens = rows.map((r) => r.fcm_token).filter(Boolean);
+    if (!tokens.length) return 0;
+    return sendToTokens(tokens, title, body, data);
+  } catch (e) {
+    console.error('[fcm] notifyAllCustomers:', e.message);
+    return 0;
+  }
+}
+
 module.exports = {
   ensureFcmColumns,
   saveCustomerNotification,
@@ -254,6 +319,8 @@ module.exports = {
   sendToTokens,
   notifyCustomerOrderStatus,
   notifyCustomerClid,
+  notifyMemberByRegno,
+  notifyAllCustomers,
   notifyRiderIds,
   sendTestCustomerNotification,
 };

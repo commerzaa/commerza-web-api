@@ -387,6 +387,7 @@ async function memberAccountLoginState(m) {
   const expiredPackages = requests.filter((r) => r.status === 'approved' && !r.active);
   return {
     affiliateId: memberLoginId(m),
+    memberName: [m.fname, m.lname].filter(Boolean).join(' ').trim() || memberLoginId(m),
     eligibility,
     activatedShops,
     pendingActivationShops,

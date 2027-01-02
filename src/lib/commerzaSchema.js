@@ -305,8 +305,55 @@ async function _runEnsureCommerzaSchema() {
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_pool_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_paid_amount NUMERIC(12,2) NOT NULL DEFAULT 0;
     ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS generation_admin_remainder NUMERIC(12,2) NOT NULL DEFAULT 0;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS abpid BIGINT;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS sharer_percent NUMERIC(5,2) NOT NULL DEFAULT 50;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS gen_percent NUMERIC(5,2) NOT NULL DEFAULT 40;
+    ALTER TABLE dbo.commerza_share_points ADD COLUMN IF NOT EXISTS admin_percent NUMERIC(5,2) NOT NULL DEFAULT 10;
     ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS member_share_percent NUMERIC(5,2) NOT NULL DEFAULT 50;
     ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS generation_share_percent NUMERIC(5,2) NOT NULL DEFAULT 40;
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS starts_on TIMESTAMP;
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS expires_on TIMESTAMP;
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(150) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS submitted_by_login VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.affiliate_bonus_on_product ADD COLUMN IF NOT EXISTS submitted_by_role VARCHAR(40) NOT NULL DEFAULT '';
+    CREATE TABLE IF NOT EXISTS dbo.affiliate_bonus_history (
+      id SERIAL PRIMARY KEY,
+      abpid BIGINT NOT NULL,
+      sprid BIGINT NOT NULL,
+      merchant_id BIGINT,
+      action VARCHAR(30) NOT NULL,
+      bonus_type VARCHAR(10) NOT NULL DEFAULT 'F',
+      bonus_value NUMERIC(12,2) NOT NULL DEFAULT 0,
+      redeem_after_days INTEGER NOT NULL DEFAULT 15,
+      member_share_percent NUMERIC(5,2) NOT NULL DEFAULT 50,
+      generation_share_percent NUMERIC(5,2) NOT NULL DEFAULT 40,
+      admin_share_percent NUMERIC(5,2) NOT NULL DEFAULT 10,
+      starts_on TIMESTAMP,
+      expires_on TIMESTAMP,
+      actor_name VARCHAR(150) NOT NULL DEFAULT '',
+      actor_login VARCHAR(80) NOT NULL DEFAULT '',
+      actor_role VARCHAR(40) NOT NULL DEFAULT '',
+      remark VARCHAR(250) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS ix_affiliate_bonus_history_abpid ON dbo.affiliate_bonus_history (abpid, id DESC);
+    CREATE INDEX IF NOT EXISTS ix_affiliate_bonus_history_merchant ON dbo.affiliate_bonus_history (merchant_id, id DESC);
+    ALTER TABLE dbo.affiliate_bonus_history ADD COLUMN IF NOT EXISTS starts_on TIMESTAMP;
+    CREATE TABLE IF NOT EXISTS dbo.commerza_share_clicks (
+      id SERIAL PRIMARY KEY,
+      sprid BIGINT NOT NULL,
+      sharer_regno BIGINT,
+      sharer_pmid BIGINT,
+      visitor_clid BIGINT,
+      visitor_name VARCHAR(150) NOT NULL DEFAULT '',
+      visitor_key VARCHAR(80) NOT NULL DEFAULT '',
+      ip_address VARCHAR(64) NOT NULL DEFAULT '',
+      sref VARCHAR(120) NOT NULL DEFAULT '',
+      clicked_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE dbo.commerza_share_clicks ADD COLUMN IF NOT EXISTS visitor_key VARCHAR(80) NOT NULL DEFAULT '';
+    ALTER TABLE dbo.commerza_share_clicks ADD COLUMN IF NOT EXISTS ip_address VARCHAR(64) NOT NULL DEFAULT '';
+    CREATE INDEX IF NOT EXISTS ix_commerza_share_clicks_sharer ON dbo.commerza_share_clicks (sharer_regno, clicked_at DESC);
     DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'dbo'
                    AND table_name = 'commerza_share_points' AND column_name = 'sharer_clid' AND is_nullable = 'NO') THEN

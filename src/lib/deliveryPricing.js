@@ -704,6 +704,16 @@ async function calculateStoreDeliveryQuotes({
               ? `Unable to retrieve a live Shiprocket quote: ${shiprocketQuoteError}`
             : requestedShiprocketOnly
               ? `No Shiprocket courier is available for this route/weight (${Number((chargeableWeightKg || 0).toFixed(2))} kg)`
+            : (shop?.local_delivery_enabled && !shop?.warehouse_location_verified && !shop?.shiprocket_enabled)
+              ? 'Verify the primary warehouse location in Manage Warehouses before enabling local delivery'
+            : (!localDeliveryEnabled && !shop?.shiprocket_enabled)
+              ? 'Delivery is not configured for this store'
+            : (localDeliveryEnabled && !shop?.shiprocket_enabled)
+              ? (distanceKm != null
+                ? `Local delivery is only within ${localRadiusKm} km of ${String(shop?.store_pincode || '').trim() || 'store'} — your address is ${distanceKm} km away (Shiprocket is not enabled for this store)`
+                : `Local delivery is only within ${localRadiusKm} km of ${String(shop?.store_pincode || '').trim() || 'store'} (Shiprocket is not enabled for this store)`)
+            : shiprocketQuoteError
+              ? `Unable to retrieve a live Shiprocket quote: ${shiprocketQuoteError}`
             : 'No eligible local or live Shiprocket delivery quote is available')
         : '',
       localDeliveryEnabled,

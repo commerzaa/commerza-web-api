@@ -323,6 +323,18 @@ async function processWaitingOffers() {
     ids.push(Number(row.id));
   }
   await send(ids);
+  const fcmPush = require('./fcmPush');
+  for (const n of [
+    ...byShop(newRows, (r) => r.pmid).map((list) => buildNewProductNotification(list)),
+    ...byShop(rows, (r) => r.pmid).map((list) => buildNotification(list)),
+    ...byShop(deals, (d) => d.r.pmid).map((list) => buildBulkNotification(list)),
+  ].filter(Boolean)) {
+    fcmPush.notifyAllCustomers(n.title, n.body, {
+      type: 'offer',
+      pmid: n.pmid != null ? String(n.pmid) : '',
+      sprid: n.sprid != null ? String(n.sprid) : '',
+    }).catch(() => {});
+  }
   return ids.length;
 }
 
