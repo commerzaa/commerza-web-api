@@ -687,7 +687,15 @@ router.get('/api/franchise/agents', ...guard, asyncHandler(async (req, res) => {
   const fid = Number(req.user.franchiseId);
   const agents = await db.query(
     DB,
-    'SELECT * FROM dbo.commerza_franchise_agents WHERE franchise_id = @fid ORDER BY is_active DESC, name ASC',
+    `SELECT a.*,
+            COALESCE(ps.email, '') AS email,
+            COALESCE(NULLIF(ps.vehicle_type, ''), 'Bike') AS vehicle_type,
+            COALESCE(ps.license_number, '') AS license_number
+     FROM dbo.commerza_franchise_agents a
+     LEFT JOIN dbo.commerza_partner_staff ps
+       ON ps.franchise_id = a.franchise_id AND ps.phone = a.phone AND ps.user_type = 'delivery_boy'
+     WHERE a.franchise_id = @fid
+     ORDER BY a.is_active DESC, a.id DESC`,
     { fid }
   );
   res.json({ status: 'true', agents });
